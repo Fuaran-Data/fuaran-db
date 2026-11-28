@@ -1,5 +1,83 @@
 # Fuaran.DB — decisions (newest first)
 
+## 2026-11-28 — D23: seeded kmeans and bootstrap steps are ruled on by the rules there are, as a fit is (Phase 45)
+
+D22 refused both `Fuaran.Compute` steps by name because no rule of the policy said what either may read or return,
+and named the reopening: a ruling, per output table of each step, on what each rule says of it. This is that ruling.
+Every one of the five tables is decided by a rule the policy already has, so no output stays refused by name and the
+refusal is removed. No rule is added. Nine rulings.
+
+1. **What each step answers** (Compute 0.47.0, unchanged since 0.45.0 added them). `KMeans` clusters named feature
+   expressions, one clustering per group of its `GroupBy`, and answers `Assignments` (the input rows, in order, with
+   `cluster` appended), `Centres` (a row per group and cluster: the keys, `cluster`, a coordinate per feature, `size`,
+   `withinSS`) or `Summary` (a row per group: the keys, `k`, `restarts`, `iterations`, `withinSS`, `converged`,
+   `seed`, and `silhouette` where asked). `Bootstrap` resamples a group's rows with replacement, or whole units named
+   by its `Cluster` column, and answers `Replicates` (a row per group and replicate: the keys, `replicate`, one column
+   per aggregate) or `Summary` (a row per group and aggregate: the keys, `aggregate`, `estimate`, `std_error`, and
+   `lower` and `upper` where a level is stated). Each is seeded from Compute's pinned generator, group `g` drawing
+   stream `g` of the seed, so the same spec over the same rows in the same order answers the same bytes on every host.
+2. **Grants: every column either step reads is used row by row, as a fit's is** (`Policy.uses`; the fit's ruling is
+   the nearest precedent and is followed, not widened). A clustering reads its keys and every column its features
+   read; a resampling its keys, its cluster column and each aggregate's input. Under a row-level grant each is
+   admitted; under an aggregate grant each is refused `AggregateOnly` (`DB-GRANT-AGGREGATE-ONLY`), usage "a
+   clustering's input" or "a resampling's input"; under a keyed grant `KeyOnly` (`DB-GRANT-KEY-ONLY`), the keys
+   included, as a fit's keys are; with no grant `ColumnNotGranted`. Every value either table states, the keys aside,
+   carries the lineage of every column the step read, because each is computed from all of them: a centre from its
+   cluster's rows, an assignment from every row's distance to every centre, a replicate's aggregate from its draw.
+   The replicate's number and the aggregate's name are the spec's own and carry nothing. A column read after an
+   earlier grouping carries that grouping's lineage, so a clustering of floored aggregates over an aggregate-only
+   column reads what the floor already released and is admitted at the aggregate level.
+3. **The group floor governs neither step** (D21's floor counts a group's contributors to an aggregate input, and
+   these are not aggregates it can bound). `Assignments` returns input rows: one contributor each, so there is no
+   group to count, and the assignment of a row is read from that row. `Centres` is a mean per cluster, and a cluster
+   is not a group of the `GroupBy`: a cluster of one row has that row as its centre, whatever the group's count.
+   `Summary`'s statistics are read from every row of the group, one row's distances among them. `Replicates` repeats
+   a group's rows many times over: each replicate draws as many rows as the group has, with replacement, so a draw
+   of one row every time is a replicate of one contributor, and its aggregate is that row's value; over many
+   replicates such a draw is likely for a small group. A floor counted in contributors over the group therefore
+   bounds no replicate, and `Summary`'s interval is read off the replicates' values. The floor's rewrite (a count and a
+   filter after a `GroupBy`) has nothing to attach to in either step, and inventing a per-cluster or per-replicate
+   floor is a new rule, not taken. So an aggregate-only input is refused by ruling 2, never floored.
+4. **Row policies apply before the step.** Neither step brings in a table, so a row policy of the source is the
+   pipeline's first `Filter`, before the step, as for every other step: the step clusters or resamples only the rows
+   the subject may read. `afterStep` answers no filter for either.
+5. **The limits.** The grouping-key cap counts each step's `GroupBy` (`groupKeys`). Neither is a join. A resampling
+   can return more rows than reach it (`Replicates`: a group's row per replicate; `Summary`: a row per group and
+   aggregate), so it may not follow the bounding `Limit` (`grows`). A clustering cannot: `Assignments` is its input
+   rows, `Summary` a row per group, and `Centres` at most `k` rows per group, the evaluator refusing a group with fewer
+   rows than `k`. The row ceiling and the timeout read the statement and the result, as for a fit; the work a
+   resampling does locally grows with its replicate count, as a fit's with its passes, and no limit here bounds local
+   work. A cap on it would be a new rule, not taken.
+6. **A count or a seed written as a param** (`Slot.Param`). This repository's param rule is that the policy refuses a
+   param only where it must read the value: the bounding `Limit`'s count (`LimitUnbound`) and a sort key, which would
+   name an identifier (`UnboundSortKey`). No rule reads `k`, the replicate count or the seed: a seed decides which
+   rows are drawn, never which columns are read or how many rows return, and ruling 5 holds for any count. So each
+   is admitted as written and the provider binds it from the scalar bindings (`FoldSplit.bind`, an int cell, a seed
+   widened to 64 bits), as it binds a `Limit`'s. One the bindings do not hold stays a param, and the step is refused
+   where it is evaluated, by Compute, naming the slot. A step written with no seed is not expressible in the type
+   (the seed has no default), and its wire form with no `seed` member is refused by Compute's decoder.
+7. **Where each step runs.** No dialect lowers either step: `Lowering.walk` places the fold boundary at it by name
+   (`VerbNotLowered(step, "kmeans")` or `"bootstrap"`), never dropping it, and `FoldSplit.finish` runs it, and every
+   step after it, in the reference evaluator over the statement's rows; `explain` and `describe` say so. A seeded
+   step reads its rows in order, and a statement's rows have none, so a request whose answer must replay sorts on a
+   key that orders every row before the step; that sort does not lower either (`UnpairedSort`), so the order the
+   step reads is the reference's. The conformance fixtures and the seeded session streams are written that way.
+8. **The checks over `Transform`.** Every match in `Policy.fs` and `Pipeline.fs` has the step's real arm, with no
+   wildcard, so the next case the algebra gains stops the build again. The pipeline check's lineage (D19) keeps every
+   column through `Assignments`, which adds `cluster` as a computed column, and keeps only the grouping keys through
+   the other tables, as a grouping does; a grouped operand's provenance (D16) follows the same rule. A clustering's
+   features are unit-checked as a derive's expression is, under the evaluator's label `kmeans feature '<name>'`; a
+   resampling's aggregates read columns by name, as a grouping's do. The session's recording is unchanged (a
+   clustering's features redacted as a fit's terms, its count and seed kept); the AI-tools surface reads and edits the
+   model, never a pipeline, and is unaffected.
+9. **Class: breaking.** `PipelineRefusal.StepNotAdmitted` is removed from a closed union, which breaks every match a
+   consumer wrote naming it; a pipeline D22 refused may now be admitted, or refused by another rule's code. 0.5.0 is
+   tagged, so the standing 0.5.1 draft (the Compute 0.47.0 line, unreleased) advances to 0.6.0. The conformance set
+   gains one fixture per table (117), and the wire corpus five seeded session streams; its two D22 streams are now
+   refused by the grant's code. D22 ruling 6 is closed by this decision. *Reopen* for a ruling that a keyed grant may
+   key a fit, a clustering or a resampling (the three together), or for a floor that counts a cluster's or a
+   replicate's contributors: either is a new rule.
+
 ## 2026-11-24 — D22: Fuaran.Core 0.45.0 and Fuaran.Compute 0.46.0, and kmeans and bootstrap steps refused by name (Phase 44)
 
 `Fuaran.Compute` 0.45.0 added two `Transform` cases, `KMeans` and `Bootstrap` (wire tags `kmeans` and `bootstrap`),
@@ -43,7 +121,8 @@ they are written closed for, and no rule of the policy says what either step may
    know.
 6. **What reopens it.** A ruling, per output table of each step, on what the policy's rules (grants at each level,
    the group floor, row policies, the limits) say of it: then the refusal is narrowed to the outputs no rule
-   decides, or removed. Until then this release admits neither step.
+   decides, or removed. Until then this release admits neither step. *Closed 2026-11-28 by D23: every output is
+   decided by a rule the policy has, and the refusal is removed.*
 
 ## 2026-11-17 — D21: the group floor drops a group for too few contributors, not for none (Phase 43)
 

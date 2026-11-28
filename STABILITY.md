@@ -82,20 +82,36 @@ public feed, names one contract and is never repacked: a change after that point
 
 ## Versions
 
-### 0.5.1 — DRAFT
+### 0.6.0 — DRAFT
 
 Built against `Fuaran.Core.*` 0.45.0 and `Fuaran.Compute.DataFrame` 0.47.0, the newest published line, on which
-Compute is itself built. 0.5.0 is tagged, so the change cannot ride it, and it is additive, so on the `0.x` line it
-advances the patch.
+Compute is itself built. 0.5.0 is tagged, so the change cannot ride it, and it is breaking, so on the `0.x` line it
+advances the minor: the 0.5.1 draft, never tagged, is folded into this slot (DECISIONS.md D23).
 
-- **Additive — the Compute line moves from 0.46.0 to 0.47.0.** Every package here now depends on it. Compute 0.47.0
-  is additive over 0.46.0 (`Fuaran.Compute.Elementary` gains sine, cosine and the two arc tangents, and two new
-  geometric-algebra packages are cut, which nothing here references), and it is built on the same Core, 0.45.0.
-- Unchanged: every type and member this repository publishes, every rule, refusal code and wire spelling that
-  0.5.0 wrote; the dialect conformance fixtures, re-emitted at kit 0.5.1 with only the stamp moving.
+- **Breaking — `PipelineRefusal.StepNotAdmitted` is removed.** A seeded `kmeans` or `bootstrap` step is no longer
+  refused by name: the policy rules on each of the five tables the two steps answer with the rules it already has,
+  every column either step reads used row by row, as a fit's are. A row-level subject's request is admitted; an
+  aggregate-only or keyed input is refused by the grant's code (`DB-GRANT-AGGREGATE-ONLY`, `DB-GRANT-KEY-ONLY`), no
+  longer `DB-PIPELINE`; a resampling may not follow the bounding `Limit`; each step's keys count against the
+  grouping-key cap. A count or a seed written as a param is admitted and bound by the provider. A closed union losing
+  a case breaks every match a consumer wrote naming it.
+- **Additive — the Compute line moves from 0.46.0 to 0.47.0** (the 0.5.1 draft's change). Every package here now
+  depends on it. Compute 0.47.0 is additive over 0.46.0 (`Fuaran.Compute.Elementary` gains sine, cosine and the two
+  arc tangents, and two new geometric-algebra packages are cut, which nothing here references), and it is built on
+  the same Core, 0.45.0.
+- **Behaviour.** No dialect lowers either step: each places the fold boundary by name and runs in the reference
+  evaluator over the statement's rows. The pipeline check walks both steps' tables (the assignments add `cluster`; the
+  other tables keep the grouping keys) and unit-checks a clustering's features.
+- **Corpus.** The conformance set gains five fixtures, one per table (117 in all), and is re-emitted at kit 0.6.0
+  with only the stamp moving in the other 112 files. The wire corpus gains five seeded session streams, and its two
+  streams of Phase 44 are re-emitted refused by `DB-GRANT-AGGREGATE-ONLY` (12 streams).
+- Unchanged: every other type and member this repository publishes, every rule id, every other refusal code, and
+  every wire spelling 0.5.0 wrote.
 
-**What a consumer does.** Raise its own `Fuaran.Compute.*` pins to 0.47.0 with this release, so the restore graph
-holds one Compute. No source changes.
+**What a consumer does.** Remove any arm naming `PipelineRefusal.StepNotAdmitted`. Raise its own `Fuaran.Compute.*`
+pins to 0.47.0 with this release, so the restore graph holds one Compute. A consumer that relied on either step being
+refused gets an admission or a grant refusal instead; one whose answers must replay sorts on a key that orders every
+row before the step.
 
 ### 0.5.0
 
