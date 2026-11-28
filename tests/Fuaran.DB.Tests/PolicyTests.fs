@@ -576,32 +576,214 @@ let private keyedSteps (before: Transform list) : Transform list =
 let private keyedAdmit (subject: Subject) (steps: Transform list) =
     Policy.admitWith model subject [ payroll ] (Ref "depts") steps
 
+/// A seeded clustering of the staff on their salary and id, one per department, answering `output`
+/// (DECISIONS.md D23).
+let private clustering (output: KMeansOutput) : Transform =
+    KMeans
+        { KMeansSpec.create [ "salary", Col "salary"; "staff_id", Col "staff_id" ] 2 7L with
+            GroupBy = [ "dept" ]
+            Output = output }
+
+/// A seeded resampling of the staff, one per department, each region drawn whole, answering `output`
+/// (D23).
+let private resampling (output: BootstrapOutput) : Transform =
+    Bootstrap
+        { BootstrapSpec.create [ agg "pay" Mean "salary"; agg "heads" Count "staff_id" ] 20 7L with
+            GroupBy = [ "dept" ]
+            Cluster = Some "region"
+            Level = Some 0.9
+            Output = output }
+
+/// The staff table's row policy as a northern subject's attributes bind it.
+let private northOnly = Binary(Eq, Col "region", str "north")
+
+/// What each check of an admitted pipeline applied: the columns granted, with their levels; the row
+/// policies, by table, name and admitted step; the group floors; and the cost's rows, joins and keys.
+let private granted (a: Admitted) : Set<ColumnRef * GrantLevel> =
+    a.Applied
+    |> List.collect (function
+        | PolicyRule.ColumnsGranted cs -> cs
+        | _ -> [])
+    |> Set.ofList
+
+let private policiesApplied (a: Admitted) =
+    a.Applied
+    |> List.choose (function
+        | PolicyRule.RowPolicyApplied(t, p, at, _) -> Some(t, p, at)
+        | _ -> None)
+
+let private floorsApplied (a: Admitted) =
+    a.Applied
+    |> List.choose (function
+        | PolicyRule.GroupFloorApplied(step, floor, cs) -> Some(step, floor, cs)
+        | _ -> None)
+
+let private costAdmitted (a: Admitted) =
+    a.Applied
+    |> List.pick (function
+        | PolicyRule.CostAdmitted(rows, joins, keys, _) -> Some(rows, joins, keys)
+        | _ -> None)
+
 [<Tests>]
 let tests =
     testList
         "policy"
-        [ testCase "a kmeans step and a bootstrap step are refused by name before any rule reads them (D22)"
+        [ testCase "a seeded clustering passes for each table it answers, and each check says what it applied (D23)"
           <| fun _ ->
-              // `salary` is aggregate-only for the analyst: were the step walked, a rule would refuse
-              // the column instead of the step.
-              let kmeans = KMeans(KMeansSpec.create [ "salary", Col "salary" ] 2 7L)
+              for output in [ KMeansOutput.Assignments; KMeansOutput.Centres; KMeansOutput.Summary ] do
+                  let a = admitted hr [ clustering output; page 5 ]
+                  let label = sprintf "%A" output
+
+                  // the grants: every column the clustering reads, its keys included, row by row; the
+                  // assignments hand every input column on, the other tables only the keys and statistics
+                  let read =
+                      [ staffCol "dept" "internal"
+                        staffCol "salary" "personal"
+                        staffCol "staff_id" "public" ]
+
+                  let returned =
+                      match output with
+                      | KMeansOutput.Assignments -> read @ [ staffCol "region" "public"; staffCol "email" "personal" ]
+                      | KMeansOutput.Centres
+                      | KMeansOutput.Summary -> read
+
+                  Expect.equal (granted a) (returned |> List.map (fun c -> c, GrantLevel.RowLevel) |> Set.ofList) label
+                  // the row policy: first, for the source, so the clustering sees only the subject's rows
+                  Expect.equal (policiesApplied a) [ "staff", "own region", 1 ] label
+                  // the group floor: none, since no aggregate-only column reaches a grouping
+                  Expect.isEmpty (floorsApplied a) label
+                  // the limits: the page's rows, no join, the clustering's one key
+                  Expect.equal (costAdmitted a) (5, 0, 1) label
+                  Expect.equal a.Pipeline (Filter northOnly :: [ clustering output; page 5 ]) label
+
+          testCase "a seeded resampling passes for each table it answers, and each check says what it applied (D23)"
+          <| fun _ ->
+              for output in [ BootstrapOutput.Replicates; BootstrapOutput.Summary ] do
+                  let a = admitted hr [ resampling output; page 5 ]
+                  let label = sprintf "%A" output
+
+                  let read =
+                      [ staffCol "dept" "internal"
+                        staffCol "region" "public"
+                        staffCol "salary" "personal"
+                        staffCol "staff_id" "public" ]
+
+                  Expect.equal (granted a) (read |> List.map (fun c -> c, GrantLevel.RowLevel) |> Set.ofList) label
+                  Expect.equal (policiesApplied a) [ "staff", "own region", 1 ] label
+                  Expect.isEmpty (floorsApplied a) label
+                  Expect.equal (costAdmitted a) (5, 0, 1) label
+
+          testCase "neither step is an aggregate the floor governs: an aggregate-only or keyed input is refused (D23)"
+          <| fun _ ->
+              let salaryOnly = staffCol "salary" "personal"
+
+              for output in [ KMeansOutput.Assignments; KMeansOutput.Centres; KMeansOutput.Summary ] do
+                  Expect.equal
+                      (refused analyst [ clustering output; page 5 ])
+                      (PolicyRefusal.AggregateOnly(PolicySite.Step 1, salaryOnly, "a clustering's input"))
+                      (sprintf "%A: an aggregate-only feature" output)
+
+              for output in [ BootstrapOutput.Replicates; BootstrapOutput.Summary ] do
+                  Expect.equal
+                      (refused analyst [ resampling output; page 5 ])
+                      (PolicyRefusal.AggregateOnly(PolicySite.Step 1, salaryOnly, "a resampling's input"))
+                      (sprintf "%A: an aggregate-only aggregate input" output)
+
+              // a keyed column may key a grouping, and may not key either step, as it may not key a fit
+              let byDept =
+                  KMeans
+                      { KMeansSpec.create [ "staff_id", Col "staff_id" ] 2 7L with
+                          GroupBy = [ "dept" ] }
+
+              Expect.equal
+                  (refused keyholder [ byDept; page 5 ])
+                  (PolicyRefusal.KeyOnly(PolicySite.Step 1, deptCol "staff", "a clustering's input"))
+                  "a keyed grouping key"
+
+              Expect.equal
+                  (refused outsider [ byDept; page 5 ])
+                  (PolicyRefusal.ColumnNotGranted(PolicySite.Step 1, deptCol "staff", [ "public" ]))
+                  "an ungranted grouping key"
+
+              Expect.equal
+                  (Policy.code (refused analyst [ clustering KMeansOutput.Summary; page 5 ]))
+                  "DB-GRANT-AGGREGATE-ONLY"
+                  "under the grant's own code"
+
+          testCase "a clustering over floored aggregates reads what the floor already released (D23)"
+          <| fun _ ->
+              let a =
+                  admitted
+                      analyst
+                      [ GroupBy([ "dept" ], [ agg "pay" Mean "salary"; agg "heads" Count "staff_id" ])
+                        KMeans(KMeansSpec.create [ "pay", Col "pay"; "heads", Col "heads" ] 2 7L)
+                        page 5 ]
+
+              Expect.equal (floorsApplied a) [ 1, 3, [ staffCol "salary" "personal" ] ] "the grouping is floored"
+
+              Expect.contains
+                  (granted a)
+                  (staffCol "salary" "personal", GrantLevel.Aggregate)
+                  "the salary is read in aggregate"
+
+          testCase "the limits: a resampling may not follow the bounding Limit, a clustering may, and keys count (D23)"
+          <| fun _ ->
+              for output in [ BootstrapOutput.Replicates; BootstrapOutput.Summary ] do
+                  Expect.equal
+                      (refused hr [ page 5; resampling output ])
+                      (PolicyRefusal.LimitMissing 500)
+                      (sprintf "%A can outnumber the rows read" output)
+
+              for output in [ KMeansOutput.Assignments; KMeansOutput.Centres; KMeansOutput.Summary ] do
+                  Expect.equal
+                      (costAdmitted (admitted hr [ page 5; clustering output ]))
+                      (5, 0, 1)
+                      (sprintf "%A returns no more rows than reach it" output)
+
+              let wide =
+                  KMeans
+                      { KMeansSpec.create [ "salary", Col "salary" ] 2 7L with
+                          GroupBy = [ "dept"; "region"; "staff_id" ] }
+
+              Expect.equal
+                  (refused hr [ wide; page 5 ])
+                  (PolicyRefusal.TooManyGroupKeys(1, 3, Some 2))
+                  "a clustering's keys count against the grouping-key cap"
+
+          testCase
+              "a count or a seed written as a param is admitted: the policy reads neither, the provider binds both (D23)"
+          <| fun _ ->
+              let kmeans =
+                  KMeans
+                      { KMeansSpec.create [ "salary", Col "salary" ] 2 7L with
+                          K = Slot.Param "k"
+                          Seed = Slot.Param "seed" }
 
               let bootstrap =
-                  Bootstrap(
-                      BootstrapSpec.create
-                          [ { Name = "pay"
-                              Fn = Mean
-                              Of = "salary" } ]
-                          20
-                          7L
-                  )
+                  Bootstrap
+                      { BootstrapSpec.create [ agg "pay" Mean "salary" ] 20 7L with
+                          Replicates = Slot.Param "replicates"
+                          Seed = Slot.Param "seed" }
 
-              for kind, step in [ "kmeans", kmeans; "bootstrap", bootstrap ] do
-                  let r = refused analyst [ step; page 5 ]
+              for step in [ kmeans; bootstrap ] do
+                  let a = admitted hr [ step; page 5 ]
+                  Expect.equal a.Pipeline [ Filter northOnly; step; page 5 ] "admitted with its params unbound"
 
-                  Expect.equal r (PolicyRefusal.Pipeline(PipelineRefusal.StepNotAdmitted(1, kind))) kind
-                  Expect.equal (Policy.code r) "DB-PIPELINE" "under the pipeline's code"
-                  Expect.stringContains (Policy.describe r) (sprintf "'%s'" kind) "the sentence names the step"
+                  let bound =
+                      FoldSplit.bind
+                          { Bindings.none with
+                              Params = Map.ofList [ "k", Int 2; "seed", Int 7; "replicates", Int 20 ] }
+                          a.Pipeline
+
+                  match bound with
+                  | [ _; KMeans spec; _ ] ->
+                      Expect.equal (spec.K, spec.Seed) (Slot.Lit 2, Slot.Lit 7L) "the count and the seed bound"
+                  | [ _; Bootstrap spec; _ ] ->
+                      Expect.equal
+                          (spec.Replicates, spec.Seed)
+                          (Slot.Lit 20, Slot.Lit 7L)
+                          "the count and the seed bound"
+                  | other -> failtestf "bound as %A" other
 
           testCase "default-deny: a subject with no grants lowers nothing, whatever the pipeline"
           <| fun _ ->

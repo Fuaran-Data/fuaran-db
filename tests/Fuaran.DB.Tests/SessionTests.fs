@@ -415,7 +415,65 @@ let keyedStream () : Session =
 
     s'
 
-/// The two steps this release does not admit (DECISIONS.md D22), each seeded, by their wire tags.
+/// The seeded steps (DECISIONS.md D23), one per table each answers, by the name of its stream.
+let seededSteps: (string * Transform) list =
+    let kmeans (output: KMeansOutput) =
+        KMeans
+            { KMeansSpec.create [ "amount", Col "amount" ] 2 7L with
+                Output = output }
+
+    let bootstrap (output: BootstrapOutput) =
+        Bootstrap
+            { BootstrapSpec.create
+                  [ { Name = "spend"
+                      Fn = Mean
+                      Of = "amount" } ]
+                  20
+                  7L with
+                Level = Some 0.9
+                Output = output }
+
+    [ "kmeans-assignments", kmeans KMeansOutput.Assignments
+      "kmeans-centres", kmeans KMeansOutput.Centres
+      "kmeans-summary", kmeans KMeansOutput.Summary
+      "bootstrap-replicates", bootstrap BootstrapOutput.Replicates
+      "bootstrap-summary", bootstrap BootstrapOutput.Summary ]
+
+/// A session whose one request carries `step` over the orders sorted on their key, so the rows reach
+/// the step in one order whatever order the engine returns them in: admitted, lowered (the statement
+/// reads the table; the sort, the step and the page run locally) and run.
+let seededStream (name: string) (step: Transform) : Session * Table =
+    let now = clock ()
+
+    let s0 =
+        Session.start actor model ReferenceDialect.dialect "1.0" ("session-" + name) "a-secret-the-host-keeps" (now ())
+        |> ok "start"
+
+    let s1, verdict =
+        s0
+        |> Session.request
+            "q1"
+            analyst
+            "orders"
+            [ Sort [ Slot.Lit "order_id", Asc ]; step; Limit(Slot.Lit 100, Slot.Lit 0) ]
+            (now ())
+        |> ok "request"
+
+    match verdict with
+    | Error r -> failtestf "%s: refused: %s" name (Policy.describe r)
+    | Ok _ ->
+        let s2, _ = s1 |> Session.lower "q1" Bindings.none (now ()) |> ok "lower"
+
+        match
+            s2
+            |> Session.run "q1" (engine model (ref 0)) now resolveHeld Bindings.none
+            |> ok "run"
+        with
+        | s3, Ok t -> s3, t
+        | _, Error e -> failtestf "%s: the run failed: %A" name e
+
+/// The two steps over a column the subject reads only in aggregate, by their wire tags: neither is an
+/// aggregate the group floor governs, so each is refused by the grant's own rule (D23).
 let refusedSteps: (string * Transform) list =
     [ "kmeans", KMeans(KMeansSpec.create [ "amount", Col "amount" ] 2 7L)
       "bootstrap",
@@ -428,8 +486,9 @@ let refusedSteps: (string * Transform) list =
               7L
       ) ]
 
-/// A session whose one request carries `step`: refused by name before anything lowers (D22), so the
-/// record holds the pipeline as received and the refusal's code, and nothing after it.
+/// A session whose one request carries `step`, for a subject granted public columns in aggregate only:
+/// refused before anything lowers, so the record holds the pipeline as received and the refusal's
+/// code, and nothing after it.
 let refusedStepStream (kind: string) (step: Transform) : Session =
     let now = clock ()
 
@@ -439,12 +498,12 @@ let refusedStepStream (kind: string) (step: Transform) : Session =
 
     let s1, verdict =
         s0
-        |> Session.request "q1" analyst "orders" [ step; Limit(Slot.Lit 100, Slot.Lit 0) ] (now ())
+        |> Session.request "q1" aggregateOnly "orders" [ step; Limit(Slot.Lit 100, Slot.Lit 0) ] (now ())
         |> ok "request"
 
     match verdict with
-    | Error(PolicyRefusal.Pipeline(PipelineRefusal.StepNotAdmitted(1, k))) when k = kind -> s1
-    | other -> failtestf "%s: expected the step refused by name, got %A" kind other
+    | Error(PolicyRefusal.AggregateOnly(PolicySite.Step 1, c, _)) when c.Column = "amount" -> s1
+    | other -> failtestf "%s: expected the amount refused as aggregate-only, got %A" kind other
 
 /// The keyed join re-aggregated to one row, counting the key and a copy of it no row holds: the floor
 /// counts both, and the copy's count is zero (DECISIONS.md D21).
@@ -475,7 +534,22 @@ let tests =
     testList
         "connection record"
         [ testCase
-              "a request carrying a kmeans or a bootstrap step is recorded as received, then refused by its code (D22)"
+              "a seeded request is admitted, lowered and run for each table its step answers, the same seed the same rows (D23)"
+          <| fun _ ->
+              for name, step in seededSteps do
+                  let s, first = seededStream name step
+                  let _, second = seededStream name step
+                  let tags = opsOf s |> List.map SessionOps.tag
+
+                  for tag in [ "admitted"; "lowered"; "ran"; "finished" ] do
+                      Expect.contains tags tag (sprintf "%s: %s" name tag)
+
+                  Expect.isFalse (List.contains "refused" tags || List.contains "failed" tags) name
+                  Expect.isGreaterThan (Table.rowCount first) 0 (name + ": the run answers rows")
+                  Expect.equal second first (name + ": the same seed, the same rows")
+
+          testCase
+              "a seeded request reading a column only in aggregate is recorded as received, then refused by the grant's code (D23)"
           <| fun _ ->
               for kind, step in refusedSteps do
                   match opsOf (refusedStepStream kind step) with
@@ -484,7 +558,7 @@ let tests =
 
                       Expect.equal
                           refusal
-                          (SessionOp.Refused("q1", "analyst", "DB-PIPELINE"))
+                          (SessionOp.Refused("q1", "aggregator", "DB-GRANT-AGGREGATE-ONLY"))
                           "refused, nothing lowered"
                   | other -> failtestf "%s: %A" kind other
 
@@ -1509,6 +1583,8 @@ let corpusStreams () : (string * string) list =
       "keyed", Export.wire (keyedStream ()).Records ]
     @ (refusedSteps
        |> List.map (fun (kind, step) -> "refused-" + kind, Export.wire (refusedStepStream kind step).Records))
+    @ (seededSteps
+       |> List.map (fun (name, step) -> "seeded-" + name, Export.wire (fst (seededStream name step)).Records))
 
 /// The measured session's `ran` op: a statement record whose result columns carry their fields.
 let corpusMeasuredRan () : string =

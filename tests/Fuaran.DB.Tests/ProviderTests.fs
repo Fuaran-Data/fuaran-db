@@ -77,6 +77,72 @@ let private textOffence (m: ModelNode) (s: Statement) : string option =
             | n :: _ -> Some(sprintf "the text writes the number %s outside a marker" n)
             | [] -> None
 
+// ---- the seeded steps (DECISIONS.md D23) ----
+
+/// The order headers whose spend and units are present: a clustering refuses a null feature.
+let private present =
+    Binary(And, Not(IsNull(Col "spend")), Not(IsNull(Col "units")))
+
+/// Each table a seeded step answers, by label and wire tag, drawn from `seed`, over the order headers.
+let private seeded (seed: int64) : (string * string * Transform) list =
+    let kmeans (output: KMeansOutput) =
+        KMeans
+            { KMeansSpec.create [ "spend", Col "spend"; "units", Col "units" ] 2 seed with
+                Restarts = 2
+                Silhouette = true
+                Output = output }
+
+    let bootstrap (output: BootstrapOutput) =
+        Bootstrap
+            { BootstrapSpec.create
+                  [ { Name = "mean_spend"
+                      Fn = Mean
+                      Of = "spend" }
+                    { Name = "units"
+                      Fn = Sum
+                      Of = "units" } ]
+                  25
+                  seed with
+                GroupBy = [ "store" ]
+                Level = Some 0.9
+                Output = output }
+
+    [ "kmeans assignments", "kmeans", kmeans KMeansOutput.Assignments
+      "kmeans centres", "kmeans", kmeans KMeansOutput.Centres
+      "kmeans summary", "kmeans", kmeans KMeansOutput.Summary
+      "bootstrap replicates", "bootstrap", bootstrap BootstrapOutput.Replicates
+      "bootstrap summary", "bootstrap", bootstrap BootstrapOutput.Summary ]
+
+/// The step with its seed written as the param `seed`.
+let private withSeedParam (step: Transform) : Transform =
+    match step with
+    | KMeans spec -> KMeans { spec with Seed = Slot.Param "seed" }
+    | Bootstrap spec -> Bootstrap { spec with Seed = Slot.Param "seed" }
+    | other -> other
+
+/// The step over the present order headers in one order, whatever order an engine returns them in:
+/// sorted on every column, so two rows the sort cannot tell apart are the same row. A seeded step reads
+/// its rows in order, and a statement's rows have none (D23).
+let private ordered (step: Transform) : Transform list =
+    [ Filter present
+      Sort
+          [ for c in
+                [ "order_key"
+                  "customer_key"
+                  "order_day"
+                  "store"
+                  "spend"
+                  "units"
+                  "first_online"
+                  "counts_toward"
+                  "staff_gift" ] -> Slot.Lit c, Asc ]
+      step
+      Limit(Slot.Lit 100, Slot.Lit 0) ]
+
+/// A table as its canonical bytes: what "the same answer" means here.
+let private bytesOf (t: Table) : string =
+    Canonical.write Rendering.CrossHost (ColumnCodec.encodeJson (Embedded t))
+
 [<Tests>]
 let tests =
     testList
@@ -864,4 +930,121 @@ let tests =
                           | Ok(_, answer) ->
                               Expect.isTrue
                                   (Fuaran.DB.Conformance.Kit.agrees true answer expected)
-                                  (sprintf "%s through %s: %A against %A" name dialect.Name answer expected) ]
+                                  (sprintf "%s through %s: %A against %A" name dialect.Name answer expected)
+          testCase "no dialect lowers a seeded step: each places the boundary by name, and the step runs locally (D23)"
+          <| fun _ ->
+              for dialect in [ d; SqlServer.dialect; PostgreSql.dialect ] do
+                  for label, verb, step in seeded 7L do
+                      let pipeline = [ Filter present; step; Limit(Slot.Lit 100, Slot.Lit 0) ]
+
+                      match Sample.Staged.admit Sample.Staged.rowLevel pipeline with
+                      | Error r -> failtestf "%s: %s" label (Policy.describe r)
+                      | Ok admitted ->
+                          match FoldSplit.lower admitted dialect Bindings.none with
+                          | Error r -> failtestf "%s through %s: %s" label dialect.Name (Refusal.describe r)
+                          | Ok lowered ->
+                              Expect.equal
+                                  lowered.Split.Boundary
+                                  (Some(Refusal.VerbNotLowered(2, verb)))
+                                  (sprintf "%s through %s: the boundary, by name" label dialect.Name)
+
+                              Expect.equal
+                                  lowered.Suffix
+                                  [ step; Limit(Slot.Lit 100, Slot.Lit 0) ]
+                                  (sprintf "%s through %s: the step is kept, locally" label dialect.Name)
+
+                              let said = FoldSplit.describe lowered.Split |> String.concat "\n"
+                              Expect.stringContains said verb (sprintf "%s: explain names the step" label)
+
+          testCase "the same seed answers the same bytes twice, in every dialect, as the reference does (D23)"
+          <| fun _ ->
+              let execute (s: Statement) =
+                  ReferenceDialect.execute s Sample.Staged.physical
+                  |> Result.mapError (sprintf "%A")
+
+              let answer (dialect: Dialect) (seedValue: int64) (step: Transform) =
+                  match Sample.Staged.admit Sample.Staged.rowLevel (ordered step) with
+                  | Error r -> failtestf "refused: %s" (Policy.describe r)
+                  | Ok admitted ->
+                      match Sample.Staged.placed dialect execute admitted with
+                      | Error why -> failtestf "through %s: %s" dialect.Name why
+                      | Ok(_, Error e) ->
+                          failtestf "seed %d through %s: the reference refused: %A" seedValue dialect.Name e
+                      | Ok(_, Ok t) -> admitted, t
+
+              for dialect in [ d; SqlServer.dialect; PostgreSql.dialect ] do
+                  for (label, _, step), (_, _, reseeded) in List.zip (seeded 7L) (seeded 8L) do
+                      let admitted, first = answer dialect 7L step
+                      let _, second = answer dialect 7L step
+                      let _, other = answer dialect 8L reseeded
+                      let what = sprintf "%s through %s" label dialect.Name
+
+                      Expect.isGreaterThan (Table.rowCount first) 0 (what + ": the step answers rows")
+                      Expect.equal (bytesOf second) (bytesOf first) (what + ": the same seed, the same bytes")
+
+                      match Sample.Staged.reference admitted with
+                      | Ok expected ->
+                          Expect.equal (bytesOf first) (bytesOf expected) (what + ": the reference's bytes")
+                      | Error e -> failtestf "%s: the reference refused: %A" what e
+
+                      // a resampling's draws follow the seed; a clustering of two well-parted clouds may not
+                      if label.StartsWith "bootstrap" then
+                          Expect.notEqual (bytesOf other) (bytesOf first) (what + ": another seed, other draws")
+
+          testCase
+              "a seed written as a param is bound from the bindings; a step whose seed is left unbound is refused (D23)"
+          <| fun _ ->
+              let execute (s: Statement) =
+                  ReferenceDialect.execute s Sample.Staged.physical
+                  |> Result.mapError (sprintf "%A")
+
+              let resolve (name: string) =
+                  match Map.tryFind name Sample.Staged.tables with
+                  | Some t -> Ok t
+                  | None -> Error(UnresolvedSource name)
+
+              let run (bindings: Bindings) (admitted: Admitted) =
+                  match FoldSplit.lower admitted d bindings with
+                  | Error r -> failtestf "refused whole: %s" (Refusal.describe r)
+                  | Ok lowered ->
+                      match
+                          execute lowered.Statement
+                          |> Result.bind (fun cells ->
+                              Statement.toTable lowered.Statement cells |> Result.mapError (sprintf "%A"))
+                      with
+                      | Error why -> failtestf "the statement: %s" why
+                      | Ok result -> FoldSplit.finish lowered resolve bindings result
+
+              let bound =
+                  { Bindings.none with
+                      Params = Map.ofList [ "seed", Int 7 ] }
+
+              for (label, _, literal), (_, _, step) in
+                  List.zip (seeded 7L) (seeded 0L |> List.map (fun (l, v, s) -> l, v, withSeedParam s)) do
+                  let admit (s: Transform) =
+                      match Sample.Staged.admit Sample.Staged.rowLevel (ordered s) with
+                      | Ok a -> a
+                      | Error r -> failtestf "%s: %s" label (Policy.describe r)
+
+                  match run bound (admit step), run Bindings.none (admit literal) with
+                  | Ok viaParam, Ok viaLiteral ->
+                      Expect.isGreaterThan (Table.rowCount viaParam) 0 (label + ": the bound step answers rows")
+                      Expect.equal (bytesOf viaParam) (bytesOf viaLiteral) (label + ": a bound seed is the literal")
+                  | other -> failtestf "%s: %A" label other
+
+                  match run Bindings.none (admit step) with
+                  | Error e ->
+                      Expect.stringContains (DataFrame.errorString e) "seed" (label + ": the evaluator names the seed")
+                  | Ok t -> failtestf "%s: an unbound seed answered %d rows" label (Table.rowCount t)
+
+          testCase "a seeded step written with no seed is refused by the wire, as the evaluator's type has none (D23)"
+          <| fun _ ->
+              for label, _, step in seeded 7L do
+                  match DataFrameCodec.encodeTransform step with
+                  | JObj members ->
+                      Expect.isOk (DataFrameCodec.decodeTransform (JObj members)) (label + ": as written")
+
+                      Expect.isError
+                          (DataFrameCodec.decodeTransform (JObj(members |> List.filter (fun (k, _) -> k <> "seed"))))
+                          (label + ": with no seed")
+                  | other -> failtestf "%s encoded as %A" label other ]

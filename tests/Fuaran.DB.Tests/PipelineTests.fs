@@ -290,51 +290,166 @@ let tests =
               | Error(PipelineRefusal.UnknownTable(_, "line_checks", _)) -> ()
               | other -> failtestf "expected UnknownTable, got %A" other
 
-          testCase "a kmeans step and a bootstrap step are each refused by name, before anything is walked (D22)"
+          testCase
+              "a clustering's assignments add 'cluster' to its input; its centres and summary close on its keys (D23)"
           <| fun _ ->
-              let kmeans = KMeans(KMeansSpec.create [ "revenue", Col "revenue" ] 2 7L)
+              let kmeans (output: KMeansOutput) =
+                  KMeans
+                      { KMeansSpec.create [ "revenue", Col "revenue"; "late", Col "customer_id" ] 2 7L with
+                          GroupBy = [ "channel" ]
+                          Output = output }
 
-              let bootstrap =
-                  Bootstrap(
-                      BootstrapSpec.create
-                          [ { Name = "rev"
-                              Fn = Sum
-                              Of = "revenue" } ]
-                          20
-                          7L
-                  )
+              let namesAfter (output: KMeansOutput) =
+                  match check (Ref "orders") [ kmeans output; Transform.limit 10 0 ] with
+                  | Ok k -> SchemaWalk.names k
+                  | Error e -> failtestf "%A refused: %s" output (PipelineCheck.describe e)
 
-              // a step the walk would refuse first, were the step kind not refused before the walk
-              let unknown = Filter(Binary(Gt, Col "no_such_column", Lit(Int 0)))
+              Expect.equal
+                  (namesAfter KMeansOutput.Assignments)
+                  [ "order_id"; "customer_id"; "order_date"; "revenue"; "channel"; "cluster" ]
+                  "the input rows, with their cluster"
 
-              for kind, step in [ "kmeans", kmeans; "bootstrap", bootstrap ] do
-                  Expect.equal
-                      (refused (check (Ref "orders") [ step; Transform.limit 10 0 ]))
-                      (PipelineRefusal.StepNotAdmitted(1, kind))
-                      (sprintf "%s alone" kind)
+              Expect.equal
+                  (namesAfter KMeansOutput.Centres)
+                  [ "channel"; "cluster"; "revenue"; "late"; "size"; "withinSS" ]
+                  "a row per group and cluster"
 
-                  Expect.equal
-                      (refused (check (Ref "orders") [ unknown; step ]))
-                      (PipelineRefusal.StepNotAdmitted(2, kind))
-                      (sprintf "%s, ahead of an earlier step's refusal" kind)
+              Expect.equal
+                  (namesAfter KMeansOutput.Summary)
+                  [ "channel"; "k"; "restarts"; "iterations"; "withinSS"; "converged"; "seed" ]
+                  "a row per group"
 
-                  Expect.stringContains
-                      (PipelineCheck.describe (PipelineRefusal.StepNotAdmitted(2, kind)))
-                      (sprintf "step 2 is a '%s' step" kind)
-                      "the sentence names the step"
+              match
+                  check (Ref "orders") [ kmeans KMeansOutput.Summary; Filter(Binary(Gt, Col "revenue", Lit(Int 0))) ]
+              with
+              | Error(PipelineRefusal.UnknownColumn(2, "revenue", _)) -> ()
+              | other -> failtestf "a column the summary does not state: %A" other
 
-                  let clustered =
-                      { Name = "clustered"
-                        Table = "orders"
-                        Pipeline = [ step ] }
+              match check (Ref "orders") [ KMeans(KMeansSpec.create [ "x", Col "no_such_column" ] 2 7L) ] with
+              | Error(PipelineRefusal.UnknownColumn(1, "no_such_column", _)) -> ()
+              | other -> failtestf "a feature over a column the rows lack: %A" other
 
-                  match
-                      PipelineCheck.checkWith
-                          model
-                          [ clustered ]
-                          (Ref "orders")
-                          [ Join(Ref "clustered", [ "order_id", "order_id" ], Inner) ]
-                  with
-                  | Error(PipelineRefusal.Operand("clustered", PipelineRefusal.StepNotAdmitted(1, k))) when k = kind ->
-                      ()
-                  | other -> failtestf "%s in a grouped operand: %A" kind other ]
+          testCase "a resampling's replicates and summary close on its keys and their columns (D23)"
+          <| fun _ ->
+              let bootstrap (output: BootstrapOutput) =
+                  Bootstrap
+                      { BootstrapSpec.create
+                            [ { Name = "rev"
+                                Fn = Sum
+                                Of = "revenue" } ]
+                            20
+                            7L with
+                          GroupBy = [ "channel" ]
+                          Cluster = Some "customer_id"
+                          Level = Some 0.9
+                          Output = output }
+
+              let namesAfter (output: BootstrapOutput) =
+                  match check (Ref "orders") [ bootstrap output; Transform.limit 10 0 ] with
+                  | Ok k -> SchemaWalk.names k
+                  | Error e -> failtestf "%A refused: %s" output (PipelineCheck.describe e)
+
+              Expect.equal (namesAfter BootstrapOutput.Replicates) [ "channel"; "replicate"; "rev" ] "per replicate"
+
+              Expect.equal
+                  (namesAfter BootstrapOutput.Summary)
+                  [ "channel"; "aggregate"; "estimate"; "std_error"; "lower"; "upper" ]
+                  "per aggregate"
+
+              let unknownCluster =
+                  Bootstrap
+                      { BootstrapSpec.create
+                            [ { Name = "rev"
+                                Fn = Sum
+                                Of = "revenue" } ]
+                            20
+                            7L with
+                          Cluster = Some "no_such_column" }
+
+              match check (Ref "orders") [ unknownCluster ] with
+              | Error(PipelineRefusal.UnknownColumn(1, "no_such_column", _)) -> ()
+              | other -> failtestf "a cluster column the rows lack: %A" other
+
+          testCase "a join after either step follows a kept key to its model column, and refuses a computed one (D23)"
+          <| fun _ ->
+              let toCustomers = Join(Ref "customers", [ "customer_id", "customer_id" ], Inner)
+
+              let summary =
+                  KMeans
+                      { KMeansSpec.create [ "revenue", Col "revenue" ] 2 7L with
+                          GroupBy = [ "customer_id" ]
+                          Output = KMeansOutput.Summary }
+
+              let assignments = KMeans(KMeansSpec.create [ "revenue", Col "revenue" ] 2 7L)
+
+              let replicates =
+                  Bootstrap
+                      { BootstrapSpec.create
+                            [ { Name = "rev"
+                                Fn = Sum
+                                Of = "revenue" } ]
+                            20
+                            7L with
+                          GroupBy = [ "customer_id" ] }
+
+              for step in [ summary; assignments; replicates ] do
+                  Expect.isOk (check (Ref "orders") [ step; toCustomers ]) (sprintf "%A keeps the key" step)
+
+              match
+                  check (Ref "orders") [ assignments; Join(Ref "customers", [ "cluster", "customer_id" ], Inner) ]
+              with
+              | Error(PipelineRefusal.UnresolvedJoinKey(2, "customers", "cluster", why)) ->
+                  Expect.stringContains why "clustering's output at step 1" "names what the key resolved to"
+              | other -> failtestf "a cluster joined as a key: %A" other
+
+              // in a grouped operand, the operand's keys are followed through it as through a grouping
+              let clustered =
+                  { Name = "clustered"
+                    Table = "orders"
+                    Pipeline = [ summary ] }
+
+              Expect.isOk
+                  (PipelineCheck.checkWith
+                      model
+                      [ clustered ]
+                      (Ref "customers")
+                      [ Join(Ref "clustered", [ "customer_id", "customer_id" ], Inner) ])
+                  "a join to a clustering's summary on its key"
+
+          testCase "a clustering's features are unit-checked as a derive's expression is (D23)"
+          <| fun _ ->
+              let unitOf (u: string) =
+                  match Unit.parse u with
+                  | Ok unit -> unit
+                  | Error e -> failtestf "unit '%s' refused: %A" u e
+
+              let measured (id: string) (name: string) (u: string) =
+                  leaf
+                      id
+                      (NodeKind.Column
+                          { ColumnSpec.create name (name.ToUpperInvariant()) FloatType "public" with
+                              Field = Field.create name FloatType |> Field.withUnit (unitOf u) })
+
+              let freight =
+                  { model with
+                      Children =
+                          [ { Id = "s:freight"
+                              Kind = NodeKind.Source { Name = "freight"; Fingerprint = None }
+                              Children =
+                                [ table
+                                      "t:parcels"
+                                      "parcels"
+                                      [ measured "c:parcels.kg" "kg" "kg"; measured "c:parcels.lb" "lb" "[lb_av]" ] ] } ] }
+
+              let mixed =
+                  KMeans(KMeansSpec.create [ "weight", Binary(Add, Col "kg", Col "lb") ] 2 7L)
+
+              match PipelineCheck.check freight (Ref "parcels") [ mixed ] with
+              | Error(PipelineRefusal.UnitMismatch(1, at, "kg", "[lb_av]")) ->
+                  Expect.stringContains at "kmeans feature 'weight'" "names the feature"
+              | other -> failtestf "expected a unit refusal, got %A" other
+
+              let converted =
+                  KMeans(KMeansSpec.create [ "weight", Binary(Add, Col "kg", Convert(Col "lb", unitOf "kg")) ] 2 7L)
+
+              Expect.isOk (PipelineCheck.check freight (Ref "parcels") [ converted ]) "one unit" ]

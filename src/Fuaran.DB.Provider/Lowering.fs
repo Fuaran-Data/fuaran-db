@@ -1002,8 +1002,8 @@ module internal Lowering =
                 | Define _ -> b, lowered, Some(Refusal.VerbNotLowered(step, "define"))
                 | Fit _ -> b, lowered, Some(Refusal.VerbNotLowered(step, "fit"))
                 | Predict _ -> b, lowered, Some(Refusal.VerbNotLowered(step, "predict"))
-                // The policy refuses both before a statement is built (DECISIONS.md D22); a dialect
-                // refuses each by name, never drops it.
+                // No dialect lowers a seeded step (DECISIONS.md D23): each places the boundary by name,
+                // never dropped, and runs in the reference evaluator over the statement's rows.
                 | KMeans _ -> b, lowered, Some(Refusal.VerbNotLowered(step, "kmeans"))
                 | Bootstrap _ -> b, lowered, Some(Refusal.VerbNotLowered(step, "bootstrap"))
 

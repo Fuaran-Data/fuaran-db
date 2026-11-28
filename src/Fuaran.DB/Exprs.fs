@@ -75,8 +75,7 @@ module Reads =
         // model's source is `ofPredictModel`.
         | Predict spec -> Ok(spec.Fit.GroupBy @ (FitSpec.exprs spec.Fit |> List.collect ofExpr))
         // A clustering reads its keys and every column its features read; a resampling its keys, its
-        // cluster column and every aggregate's input. Both are refused by name before any policy rule
-        // reads this (`PipelineRefusal.StepNotAdmitted`, DECISIONS.md D22); what they read is stated anyway.
+        // cluster column and every aggregate's input (DECISIONS.md D23).
         | KMeans spec -> Ok(spec.GroupBy @ (KMeansSpec.exprs spec |> List.collect ofExpr))
         | Bootstrap spec -> Ok(spec.GroupBy @ Option.toList spec.Cluster @ (spec.Aggregates |> List.map _.Of))
 

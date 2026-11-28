@@ -888,6 +888,58 @@ module Fixtures =
                 Join(Ref "customers", [ "cust", "id" ], Left)
                 GroupBy([ "tier" ], [ agg "total" Sum "spend"; agg "buyers" CountDistinct "cust" ]) ] ]
 
+    /// The seeded steps (DECISIONS.md D23): a clustering for each table it answers and a resampling for
+    /// each of its two, over the orders whose quantity and price are present, sorted on their unique key
+    /// so the rows reach the step in one order whatever order an engine returns them in. No dialect lowers
+    /// the step, nor the sort before it: the statement reads the filtered table, and the reference runs
+    /// the rest over its rows, so the same seed answers the same rows on every host.
+    let seeded: Fixture list =
+        let present = Binary(And, Not(IsNull(Col "qty")), Not(IsNull(Col "price")))
+
+        let over (step: Transform) =
+            [ Filter present; Sort [ Slot.Lit "id", Asc ]; step ]
+
+        let kmeans (output: KMeansOutput) =
+            KMeans
+                { KMeansSpec.create [ "qty", Col "qty"; "price", Col "price" ] 2 7L with
+                    Standardise = true
+                    Restarts = 3
+                    Silhouette = true
+                    Output = output }
+
+        let bootstrap (output: BootstrapOutput) =
+            Bootstrap
+                { BootstrapSpec.create [ agg "spend" Sum "amount"; agg "orders" Count "id" ] 10 7L with
+                    GroupBy = [ "channel" ]
+                    Level = Some 0.8
+                    Output = output }
+
+        [ fixture
+              "seeded-kmeans-assignments"
+              "a seeded clustering of the orders on quantity and price, standardised: every input row with its cluster"
+              "orders"
+              (over (kmeans KMeansOutput.Assignments))
+          fixture
+              "seeded-kmeans-centres"
+              "the same clustering's centres: a row per cluster, its coordinates, size and within-cluster sum of squares"
+              "orders"
+              (over (kmeans KMeansOutput.Centres))
+          fixture
+              "seeded-kmeans-summary"
+              "the same clustering's summary: one row, its passes, convergence, seed and mean silhouette width"
+              "orders"
+              (over (kmeans KMeansOutput.Summary))
+          fixture
+              "seeded-bootstrap-replicates"
+              "a seeded resampling of the orders per channel: a row per channel and replicate, each aggregate over its draw"
+              "orders"
+              (over (bootstrap BootstrapOutput.Replicates))
+          fixture
+              "seeded-bootstrap-summary"
+              "the same resampling's summary: per channel and aggregate, the estimate, its standard error and an 80% interval"
+              "orders"
+              (over (bootstrap BootstrapOutput.Summary)) ]
+
     /// Every fixture of the kit.
     let all: Fixture list =
-        subset @ differences @ refusals @ derives @ grouped @ counts @ staged
+        subset @ differences @ refusals @ derives @ grouped @ counts @ staged @ seeded
