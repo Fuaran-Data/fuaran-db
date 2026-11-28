@@ -1,7 +1,7 @@
 # Fuaran.DB — API stability
 
 **Status:** pre-release, on the `0.x` line. The package version is single-sourced from `<Version>` in
-`Directory.Build.props` (which `pack.ps1` reads). 0.1.0, 0.2.0, 0.3.0 and 0.4.0 are tagged and published on nuget.org, so each
+`Directory.Build.props` (which `pack.ps1` reads). 0.1.0, 0.2.0, 0.3.0, 0.4.0 and 0.5.0 are tagged and published on nuget.org, so each
 names one contract and is never repacked. A version headed DRAFT below, when there is one, is untagged and pinned by
 no public consumer: it is a **draft slot**, which an additive change rides and a change of a higher class
 advances.
