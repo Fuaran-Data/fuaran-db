@@ -559,6 +559,15 @@ module Policy =
                 @ within els
             | InList(x, items) -> within x @ (items |> List.collect within)
 
+    /// A step whose every statistic is computed from every column it reads (a fit, a clustering, a
+    /// resampling): the lineage of everything it read, its grouping keys, each with its own, the grain they
+    /// set, and its statistics' names, each carrying what it read.
+    let private computed (flow: Flow) (step: Transform) (groupBy: string list) =
+        let read = linOfAll flow (Reads.ofStep step |> Result.defaultValue [])
+        let keys = groupBy |> List.map (fun k -> k, linOf flow k)
+        let stats (names: string list) = names |> List.map (fun n -> n, read)
+        read, keys, keys |> List.map (snd >> asKey) |> Set.unionMany, stats
+
     /// The lineage flowing out of one step.
     let private advance
         (mark: string option)
@@ -675,10 +684,7 @@ module Policy =
         // `term` names carry its levels, which are row values: each output column carries the lineage of
         // everything the fit read. Its tables are closed, so the column names are the evaluator's own.
         | Fit spec ->
-            let read = linOfAll flow (Reads.ofStep step |> Result.defaultValue [])
-            let keys = spec.GroupBy |> List.map (fun k -> k, linOf flow k)
-            let grain = keys |> List.map (snd >> asKey) |> Set.unionMany
-            let stats (names: string list) = names |> List.map (fun n -> n, read)
+            let read, keys, grain, stats = computed flow step spec.GroupBy
 
             match spec.Output with
             | FitOutput.Coefficients ->
@@ -746,10 +752,7 @@ module Policy =
         // are the evaluator's own; the replicate's number and the aggregate's name are the spec's, and
         // carry nothing.
         | KMeans spec ->
-            let read = linOfAll flow (Reads.ofStep step |> Result.defaultValue [])
-            let keys = spec.GroupBy |> List.map (fun k -> k, linOf flow k)
-            let grain = keys |> List.map (snd >> asKey) |> Set.unionMany
-            let stats (names: string list) = names |> List.map (fun n -> n, read)
+            let read, keys, grain, stats = computed flow step spec.GroupBy
 
             match spec.Output with
             | KMeansOutput.Assignments ->
@@ -771,10 +774,7 @@ module Policy =
                   Rest = None
                   Keys = grain }
         | Bootstrap spec ->
-            let read = linOfAll flow (Reads.ofStep step |> Result.defaultValue [])
-            let keys = spec.GroupBy |> List.map (fun k -> k, linOf flow k)
-            let grain = keys |> List.map (snd >> asKey) |> Set.unionMany
-            let stats (names: string list) = names |> List.map (fun n -> n, read)
+            let _, keys, grain, stats = computed flow step spec.GroupBy
 
             match spec.Output with
             | BootstrapOutput.Replicates ->
