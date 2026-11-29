@@ -19,7 +19,7 @@
          from the public feed alone, and so does every consumer of its packages. The pair is the newest
          published line, and Compute 0.47.0 is itself built on Core 0.45.0; a consumer raises to it, so a module
          consuming them and this repository restores one Core and one Compute. -->
-    <FuaranCoreVersion>0.45.0</FuaranCoreVersion>
+    <FuaranCoreVersion>0.46.0</FuaranCoreVersion>
     <FuaranComputeVersion>0.47.0</FuaranComputeVersion>
   </PropertyGroup>
 </Project>
