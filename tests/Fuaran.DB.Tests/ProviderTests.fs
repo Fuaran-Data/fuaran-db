@@ -530,6 +530,25 @@ let tests =
                   [ "id"; "fk"; "amt"; "s"; "b"; "d"; "big" ]
                   "a derive over a carried name replaces it in place"
 
+          testCase "a curve whose knots are a parameter stays local: unbound by its name, bound or not as a curve"
+          <| fun _ ->
+              let boundary (lists: Map<string, Cell list>) =
+                  let curve = InterpolateParam(Col "fk", "k", InterpKind.Linear, InterpOutside.Clamp)
+
+                  (lower [ Derive("x", curve) ] { Bindings.none with Lists = lists }).Split.Boundary
+
+              Expect.equal (boundary Map.empty) (Some(Refusal.UnboundParam(1, "k"))) "an unbound knot list"
+
+              Expect.equal
+                  (boundary (Map.ofList [ "k", [ Int 0; Int 0; Int 10; Int 1 ] ]))
+                  (Some(Refusal.ConstructExcluded(1, Construct.Interpolation)))
+                  "knots bound as a curve"
+
+              Expect.equal
+                  (boundary (Map.ofList [ "k", [ Str "zq-a"; Str "zq-b" ] ]))
+                  (Some(Refusal.ConstructExcluded(1, Construct.Interpolation)))
+                  "cells that are no knots"
+
           testCase "a clock lowers only when pinned, and then as a parameter"
           <| fun _ ->
               let pipeline = [ Filter(Binary(Le, Col "d", Now NowGrain.Date)) ]

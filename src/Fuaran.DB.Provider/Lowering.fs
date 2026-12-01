@@ -97,7 +97,9 @@ module internal Lowering =
         | Convert(x, _)
         | Rounded(x, _)
         | InParam(x, _)
-        | Interpolate(x, _, _, _) -> [ x ]
+        | Interpolate(x, _, _, _)
+        | InterpolateParam(x, _, _, _)
+        | InterpolateBound(x, _, _, _, _) -> [ x ]
         | Arg _ -> []
         | Coalesce xs
         | ApplyFn(_, xs)
@@ -147,7 +149,11 @@ module internal Lowering =
         | Quotient(_, _, r)
         | Rounded(_, r) -> Some(Construct.Rounding r.Mode)
         | InList(_, []) -> Some Construct.EmptyList
-        | Interpolate _ -> Some Construct.Interpolation
+        // A curve is outside the subset however its knots are given; one whose knots are a parameter
+        // the binding left unformed (`InterpolateBound`) is the reference's to refuse.
+        | Interpolate _
+        | InterpolateParam _
+        | InterpolateBound _ -> Some Construct.Interpolation
         // The planner expands every call before lowering (Compute D48); one left unexpanded is a
         // pipeline whose definitions the reference refuses, and the totality verdict keeps it local.
         | Call _
@@ -186,6 +192,8 @@ module internal Lowering =
         | Quotient _
         | InParam _
         | Interpolate _
+        | InterpolateParam _
+        | InterpolateBound _
         | Call _
         | Arg _
         | Coalesce _
@@ -260,7 +268,8 @@ module internal Lowering =
         // The checks before lowering refuse each of these; the arms say what they would refuse, so
         // the lowering is total on its own.
         | Param n
-        | InParam(_, n) -> Error(Refusal.UnboundParam(step, n))
+        | InParam(_, n)
+        | InterpolateParam(_, n, _, _) -> Error(Refusal.UnboundParam(step, n))
         | Cast(ty, x) ->
             match castForm schema ty x with
             | Some CastForm.Retyped -> go (Some ty) x
@@ -270,7 +279,8 @@ module internal Lowering =
         | Convert _ -> Error(Refusal.ConstructExcluded(step, Construct.Cast FloatType))
         | Quotient(_, _, r)
         | Rounded(_, r) -> Error(Refusal.ConstructExcluded(step, Construct.Rounding r.Mode))
-        | Interpolate _ -> Error(Refusal.ConstructExcluded(step, Construct.Interpolation))
+        | Interpolate _
+        | InterpolateBound _ -> Error(Refusal.ConstructExcluded(step, Construct.Interpolation))
         | Call(name, _) -> Error(Refusal.MayRefuse(step, "the call of '" + name + "' reached the lowering unexpanded"))
         | Arg name -> Error(Refusal.MayRefuse(step, "the parameter '" + name + "' is read outside a function body"))
 
@@ -313,7 +323,8 @@ module internal Lowering =
                   |> List.tryPick (fun n ->
                       match n with
                       | Param name
-                      | InParam(_, name) -> Some(Refusal.UnboundParam(step, name))
+                      | InParam(_, name)
+                      | InterpolateParam(_, name, _, _) -> Some(Refusal.UnboundParam(step, name))
                       | _ -> None)
               fun () ->
                   all

@@ -10,7 +10,7 @@ type Bindings =
     {
         /// Scalar parameters: `ColExpr.Param`, and the `Slot.Param`s of `Sort` and `Limit`.
         Params: Map<string, Cell>
-        /// List parameters: `ColExpr.InParam`.
+        /// List parameters: `ColExpr.InParam`, and `ColExpr.InterpolateParam`'s knots.
         Lists: Map<string, Cell list>
         /// The pinned clock, read at most once per grain.
         Clock: ClockWitness option

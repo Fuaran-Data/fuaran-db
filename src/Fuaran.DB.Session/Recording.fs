@@ -60,8 +60,11 @@ module Recording =
         | InList(x, items) -> InList(go x, List.map go items)
         | Quotient(a, b, r) -> Quotient(go a, go b, r)
         // A curve's knots stay: they are the curve's constants, never a value bound for a source (an
-        // interpolation is evaluated locally, never lowered), as a `Limit`'s count stays.
+        // interpolation is evaluated locally, never lowered), as a `Limit`'s count stays. So do a knot
+        // parameter's name and the cells a binding left unformed as knots, which are the same constants.
         | Interpolate(x, knots, kind, outside) -> Interpolate(go x, knots, kind, outside)
+        | InterpolateParam(x, n, kind, outside) -> InterpolateParam(go x, n, kind, outside)
+        | InterpolateBound(x, n, value, kind, outside) -> InterpolateBound(go x, n, value, kind, outside)
         | Call(name, args) -> Call(name, List.map go args)
         | Arg _ -> e
 

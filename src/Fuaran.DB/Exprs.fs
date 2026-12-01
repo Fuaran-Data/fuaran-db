@@ -27,8 +27,11 @@ module Reads =
         | Case(cases, els) -> (cases |> List.collect (fun (w, t) -> ofExpr w @ ofExpr t)) @ ofExpr els
         | InList(x, items) -> ofExpr x @ (items |> List.collect ofExpr)
         | Quotient(a, b, _) -> ofExpr a @ ofExpr b
-        // A curve's knots are data, never a column: only the operand reads.
-        | Interpolate(x, _, _, _) -> ofExpr x
+        // A curve's knots are data, never a column, whether written, named as a parameter or bound
+        // from one: only the operand reads.
+        | Interpolate(x, _, _, _)
+        | InterpolateParam(x, _, _, _)
+        | InterpolateBound(x, _, _, _, _) -> ofExpr x
         // A defined function's body reads no column (Compute D48), so a call reads exactly what its
         // arguments read, and a parameter reads nothing.
         | Call(_, args) -> args |> List.collect ofExpr

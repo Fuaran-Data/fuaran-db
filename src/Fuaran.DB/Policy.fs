@@ -550,7 +550,9 @@ module Policy =
             | Convert(x, _)
             | Rounded(x, _)
             | InParam(x, _)
-            | Interpolate(x, _, _, _) -> within x
+            | Interpolate(x, _, _, _)
+            | InterpolateParam(x, _, _, _)
+            | InterpolateBound(x, _, _, _, _) -> within x
             | Coalesce xs
             | ApplyFn(_, xs)
             | Call(_, xs) -> xs |> List.collect within
@@ -1242,6 +1244,8 @@ module Policy =
         | InList(x, items) -> InList(go x, List.map go items)
         | Quotient(a, b, r) -> Quotient(go a, go b, r)
         | Interpolate(x, knots, kind, outside) -> Interpolate(go x, knots, kind, outside)
+        | InterpolateParam(x, n, kind, outside) -> InterpolateParam(go x, n, kind, outside)
+        | InterpolateBound(x, n, value, kind, outside) -> InterpolateBound(go x, n, value, kind, outside)
         | Call(name, args) -> Call(name, List.map go args)
         | Arg _ -> e
 
