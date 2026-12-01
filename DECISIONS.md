@@ -1,5 +1,34 @@
 # Fuaran.DB — decisions (newest first)
 
+## 2026-12-01 — D24: Fuaran.Core 0.46.0 and Fuaran.Compute 0.50.1, and a curve whose knots are a parameter (Phase 48)
+
+The 0.6.0 draft was built against Core 0.45.0 and Compute 0.47.0, and a later commit raised Core alone to 0.46.0, so
+the restore graph held Compute 0.47.0, built on Core 0.45.0, beside Core 0.46.0: two Cores for a consumer that pins
+this repository's line. This entry moves Compute to the release built on Core 0.46.0 before 0.6.0 is cut. Four
+rulings.
+
+1. **The line.** `FuaranCoreVersion` stays 0.46.0 and `FuaranComputeVersion` moves from 0.47.0 to 0.50.1, the newest
+   published Compute; nuget.org serves 0.50.1 with every `Fuaran.Core.*` dependency at 0.46.0, so a consumer that
+   raises to the pair restores one of each (D14). 0.49.0 is built on the same Core and was considered; it is not the
+   newest, and 0.50.0 was tagged and never published. Core 0.46.0's breaks are in its interface-description layer,
+   which nothing here references, and needed no repair.
+2. **Two `ColExpr` cases.** Compute 0.49.0 adds `InterpolateParam` (a curve whose knots are a list parameter) and
+   0.50.0 adds `InterpolateBound` (that parameter bound to cells that are no knot list, which evaluation refuses as a
+   type error naming it). Every closed match over `ColExpr` here (`Exprs.fs`, `Policy.fs`, the provider's
+   `Lowering.fs`, the session's `Recording.fs`) names both, with no wildcard arm. Each reads its operand and no other
+   column, as the literal curve does: knots are data, never a column. Under the provider, a curve is outside the
+   declared subset however its knots are given, so both stay local (`ConstructExcluded Interpolation`), and an unbound
+   knot parameter is refused by its name (`UnboundParam`) as an unbound list parameter is. The binding the provider
+   already makes (`Transform.substituteListParams`) binds the knots, so a bound curve is the literal one. The
+   recording keeps a curve's knot parameter and its bound cells, as it keeps a literal curve's knots.
+3. **Class: breaking, and it rides 0.6.0.** The raised Compute types are in the public surface (`Reads.ofExpr` takes
+   a `ColExpr`), and a closed union gaining cases breaks every exhaustive match a consumer wrote over it. 0.6.0 is an
+   untagged draft that already advances the minor past `v0.5.0`, so the change rides it. No type or member this
+   repository publishes moves, no rule id or refusal code moves, and the conformance set and the wire corpus are
+   byte-identical: no fixture or stream holds a curve.
+4. **What a consumer does.** Raise its own `Fuaran.Compute.*` pins to 0.50.1 and its `Fuaran.Core.*` pins to 0.46.0
+   with 0.6.0, and add the two cases to any exhaustive match it wrote over `ColExpr`.
+
 ## 2026-11-28 — D23: seeded kmeans and bootstrap steps are ruled on by the rules there are, as a fit is (Phase 45)
 
 D22 refused both `Fuaran.Compute` steps by name because no rule of the policy said what either may read or return,

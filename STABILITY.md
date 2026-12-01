@@ -84,8 +84,8 @@ public feed, names one contract and is never repacked: a change after that point
 
 ### 0.6.0 — DRAFT
 
-Built against `Fuaran.Core.*` 0.45.0 and `Fuaran.Compute.DataFrame` 0.47.0, the newest published line, on which
-Compute is itself built. 0.5.0 is tagged, so the change cannot ride it, and it is breaking, so on the `0.x` line it
+Built against `Fuaran.Core.*` 0.46.0 and `Fuaran.Compute.DataFrame` 0.50.1, the newest published line, on which
+Compute is itself built (DECISIONS.md D24). 0.5.0 is tagged, so the change cannot ride it, and it is breaking, so on the `0.x` line it
 advances the minor: the 0.5.1 draft, never tagged, is folded into this slot (DECISIONS.md D23).
 
 - **Breaking — `PipelineRefusal.StepNotAdmitted` is removed.** A seeded `kmeans` or `bootstrap` step is no longer
@@ -95,10 +95,13 @@ advances the minor: the 0.5.1 draft, never tagged, is folded into this slot (DEC
   longer `DB-PIPELINE`; a resampling may not follow the bounding `Limit`; each step's keys count against the
   grouping-key cap. A count or a seed written as a param is admitted and bound by the provider. A closed union losing
   a case breaks every match a consumer wrote naming it.
-- **Additive — the Compute line moves from 0.46.0 to 0.47.0** (the 0.5.1 draft's change). Every package here now
-  depends on it. Compute 0.47.0 is additive over 0.46.0 (`Fuaran.Compute.Elementary` gains sine, cosine and the two
-  arc tangents, and two new geometric-algebra packages are cut, which nothing here references), and it is built on
-  the same Core, 0.45.0.
+- **Breaking — the Core and Compute line moves from 0.45.0 and 0.46.0 to 0.46.0 and 0.50.1** (DECISIONS.md D24;
+  the 0.5.1 draft's move to Compute 0.47.0 is folded into it). Every package here now depends on the new line, and
+  Compute 0.50.1 is itself built on Core 0.46.0. Compute 0.49.0 and 0.50.0 each add a `ColExpr` case
+  (`InterpolateParam`, a curve whose knots are a list parameter, and `InterpolateBound`, that parameter bound to
+  cells that are no knot list), so an exhaustive match over `ColExpr` breaks. Here each reads its operand alone, as
+  the literal curve does; the provider keeps either local (`ConstructExcluded Interpolation`), and refuses an unbound
+  knot parameter by its name (`UnboundParam`).
 - **Behaviour.** No dialect lowers either step: each places the fold boundary by name and runs in the reference
   evaluator over the statement's rows. The pipeline check walks both steps' tables (the assignments add `cluster`; the
   other tables keep the grouping keys) and unit-checks a clustering's features.
@@ -108,8 +111,9 @@ advances the minor: the 0.5.1 draft, never tagged, is folded into this slot (DEC
 - Unchanged: every other type and member this repository publishes, every rule id, every other refusal code, and
   every wire spelling 0.5.0 wrote.
 
-**What a consumer does.** Remove any arm naming `PipelineRefusal.StepNotAdmitted`. Raise its own `Fuaran.Compute.*`
-pins to 0.47.0 with this release, so the restore graph holds one Compute. A consumer that relied on either step being
+**What a consumer does.** Remove any arm naming `PipelineRefusal.StepNotAdmitted`. Raise its own `Fuaran.Core.*`
+pins to 0.46.0 and its `Fuaran.Compute.*` pins to 0.50.1 with this release, so the restore graph holds one Core and
+one Compute, and add `InterpolateParam` and `InterpolateBound` to any exhaustive match it wrote over `ColExpr`. A consumer that relied on either step being
 refused gets an admission or a grant refusal instead; one whose answers must replay sorts on a key that orders every
 row before the step.
 
