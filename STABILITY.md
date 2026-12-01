@@ -1,7 +1,7 @@
 # Fuaran.DB — API stability
 
 **Status:** pre-release, on the `0.x` line. The package version is single-sourced from `<Version>` in
-`Directory.Build.props` (which `pack.ps1` reads). 0.1.0, 0.2.0, 0.3.0, 0.4.0 and 0.5.0 are tagged and published on nuget.org, so each
+`Directory.Build.props` (which `pack.ps1` reads). 0.1.0, 0.2.0, 0.3.0, 0.4.0, 0.5.0 and 0.6.0 are tagged and published on nuget.org, so each
 names one contract and is never repacked. A version headed DRAFT below, when there is one, is untagged and pinned by
 no public consumer: it is a **draft slot**, which an additive change rides and a change of a higher class
 advances.
@@ -82,7 +82,7 @@ public feed, names one contract and is never repacked: a change after that point
 
 ## Versions
 
-### 0.6.0 — DRAFT
+### 0.6.0
 
 Built against `Fuaran.Core.*` 0.46.0 and `Fuaran.Compute.DataFrame` 0.50.1, the newest published line, on which
 Compute is itself built (DECISIONS.md D24). 0.5.0 is tagged, so the change cannot ride it, and it is breaking, so on the `0.x` line it
