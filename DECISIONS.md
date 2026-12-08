@@ -1,5 +1,55 @@
 # Fuaran.DB — decisions (newest first)
 
+## 2026-12-08 — D25: a host states which tables sit in a named schema, and the provider names them in two parts (Phase 65)
+
+Through 0.6.0 a statement named a table by its physical identifier quoted as one identifier, so a table outside the
+engine's default schema could not be read: a physical identifier `sales.orders` was sent as `[sales.orders]`, which
+SQL Server answers with "Invalid object name" and PostgreSQL with "relation does not exist". `Dialect.QuoteIdentifier`
+is `string -> string` and is called for tables, columns and minted aliases alike, so the dialect cannot tell a
+table's position from any other. The provider can: a statement names a table in exactly two places, the `Scan` arm of
+`Render` and the probe's `FROM`. Six rulings.
+
+1. **The shape.** `Fuaran.DB.Provider` gains a record `SchemaTable` (`Physical`, `Schema`, `Name`), a sealed class
+   `SchemaQuoting` and a module `SchemaTables`. `SchemaTables.state tables d` answers `d` with its `QuoteIdentifier`
+   replaced by a `SchemaQuoting`, which IS a `string -> string` (it inherits `FSharpFunc<string, string>`): called, it
+   quotes one identifier exactly as `d` did, and it carries the stated tables. `SchemaTables.quoteTable d physical`
+   is a table as a statement names it: `Schema` and `Name`, each quoted by the dialect and joined by a dot, for a
+   stated table, and the dialect's one identifier for any other. `Render` and `Probe` call it at their two table
+   positions and nowhere else. It works over any dialect value, so neither dialect package changes; SQL Server
+   renders `[sales].[orders]` and PostgreSQL `"sales"."orders"`, each part escaped as the dialect escapes it.
+2. **Position safety, by construction.** Every position that is not a table's goes through the dialect's own
+   quoting, unchanged, so a column, an output alias or a minted alias whose text equals a stated table's is one
+   identifier. The suite states a scanned column, a minted output alias, a minted derived-table alias and the probe's
+   change column and aliases as tables, and every kit statement and probe still differs from the unstated one only
+   where the stated table is named. Nothing has to be refused for it. `PlacementLaws.requestTextIn` reads
+   `QuoteIdentifier` as the single quoted form of a name, which this keeps exact.
+3. **Stated by the host, never inferred.** Which table sits in which schema is the host's statement when it builds
+   the dialect, as plan D7 has it: never read from a request, and never found by splitting an identifier on a dot,
+   since a physical identifier may hold one. `Physical` is the model's identifier, so a model whose physical names are
+   already `sales.orders` needs no change, and two tables of one name in two schemas are told apart. A statement with
+   an empty part, or one physical identifier stated twice (in one call or over a dialect already stating it), is
+   refused when it is built, with the reason. A second call adds to the first; a record copy of a stated dialect
+   (`{ d with ... }`) keeps the statement, and a host that wraps `QuoteIdentifier` in a function of its own drops it.
+4. **Additive, so a released consumer takes it without rebuilding.** No record gains a field, no union a case, and no
+   signature changes: the surface guard reads the change against 0.6.0 as a contract that grew, non-breaking, in
+   `Fuaran.DB.Provider` alone, and every other package's surface unchanged. A consumer compiled against 0.6.0 that is
+   handed a stated dialect runs on the newer provider its host restores, which reads the statement off the value. The
+   suite holds that with an executor compiled against the released 0.6.0 provider package and never against this
+   source (`tests/Fuaran.DB.Tests.Released`). A host that states nothing holds the value it held, and its statement
+   text is 0.6.0's byte for byte: a digest over every kit statement and every probe, per dialect, was taken before the
+   change and is pinned.
+5. **Why schema is not a model field yet, and when it is.** A `Schema` on `TableSpec`, or a field on `Dialect`, is the
+   direct statement, and both are breaking: a record gaining a field breaks every full-literal construction of it, and
+   released consumers construct both. The model's wire form would move too. So it waits for the next breaking version,
+   where `TableSpec` may carry the schema and the host's statement become the default for a model that names none.
+   Three-part (catalog-qualified) and cross-database names are not part of this ruling.
+6. **The staging helpers stay single-part, and the legs are armed in CI.** `createTable`, `dropTable` and `insertRow`
+   in each dialect module name a table too, but the provider never issues them; the suite's hosts seed fixtures
+   through them, and a host that stages into a schema writes its own DDL, as both legs now do. The legs create a
+   schema `sales` with a table `orders` and a table `orders` in the default schema by plain DDL, read both through the
+   provider with `sales.orders` stated, and show the one-identifier name refused by the engine. CI runs both legs on
+   every push against SQL Server 2022 and PostgreSQL 17 service containers; until this entry it ran neither.
+
 ## 2026-12-01 — D24: Fuaran.Core 0.46.0 and Fuaran.Compute 0.50.1, and a curve whose knots are a parameter (Phase 48)
 
 The 0.6.0 draft was built against Core 0.45.0 and Compute 0.47.0, and a later commit raised Core alone to 0.46.0, so

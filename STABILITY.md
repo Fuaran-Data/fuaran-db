@@ -25,8 +25,8 @@ public feed, names one contract and is never repacked: a change after that point
   `Drift`, `ModelWire` and `AiTools`.
 - **The public F# surface of `Fuaran.DB.Provider`**: `Construct`, `Scalar`, `Output`, `Pick`,
   `Relation`, `Parameter`, `Statement`, `Dialect`, `Refusal`, `Bindings`, `SplitReport`, `Lowered`,
-  `PlacementCase`, `TableProbe`, `Probe`, `ProbeRefusal`, and the functions of `Relation`, `Statement`,
-  `Render`, `Refusal`, `Bindings`, `FoldSplit`, `PlacementLaws` and `Probe`. Every package in the repository is cut at the one version.
+  `PlacementCase`, `TableProbe`, `Probe`, `ProbeRefusal`, `SchemaTable`, `SchemaQuoting`, and the functions of
+  `Relation`, `Statement`, `Render`, `Refusal`, `Bindings`, `FoldSplit`, `PlacementLaws`, `Probe` and `SchemaTables`. Every package in the repository is cut at the one version.
 - **The public F# surface of `Fuaran.DB.Session`**: `ResultDigest`, `SessionHeader`, `StatementRecord`,
   `WithheldPart`, `OperandRecord`, `SessionOp`, `SchemaEntry`, `Guard`, `Verdict`, `Split`, `Recorded`, `Outcome`,
   `RequestRecord`, `SessionState`, `SessionRejection`, `StatementIdentity`, `SessionReadFault`, `Execute`,
@@ -81,6 +81,36 @@ public feed, names one contract and is never repacked: a change after that point
   to the text a form renders to is classed with the form's own changes.
 
 ## Versions
+
+### 0.6.1 — DRAFT
+
+A host reads a table that sits in a named schema (Phase 65, DECISIONS.md D25). 0.6.0 is tagged, so the change cannot
+ride it, and it is additive, so on the `0.x` line it opens this slot. Built against the same line as 0.6.0,
+`Fuaran.Core.*` 0.46.0 and `Fuaran.Compute.DataFrame` 0.50.1.
+
+- **Additive — `Fuaran.DB.Provider` gains `SchemaTable`, `SchemaQuoting` and the `SchemaTables` module**
+  (`state`, `stated`, `quoteTable`). The surface guard reads it against 0.6.0 as a contract that grew, non-breaking,
+  in this package alone; the other five packages' surfaces are unchanged.
+- **Behaviour.** A table a host states is named as its schema and its name, each quoted and escaped by the dialect,
+  in a scan and in the probe's statement: `[sales].[orders]` on SQL Server, `"sales"."orders"` on PostgreSQL. Every
+  other identifier, and every other position, is quoted as before. A host that states nothing gets 0.6.0's statement
+  text byte for byte, so a statement's hash in a recorded session moves only where a schema is stated.
+- **Corpus.** The conformance set is re-emitted at kit 0.6.1 with only the stamp moving. The wire corpus does not move.
+- Unchanged: every other type and member, every rule id, refusal code and wire spelling 0.6.0 wrote.
+
+**What a consumer does.** Nothing, unless it reads a table outside the engine's default schema. A host that does
+takes `Fuaran.DB.Provider` 0.6.1 (with `Fuaran.DB` 0.6.1, which it brings) and states each such table over the
+dialect value it already builds, before handing it on:
+
+```fsharp
+let dialect =
+    SchemaTables.state [ { Physical = "sales.orders"; Schema = "sales"; Name = "orders" } ] SqlServer.dialect
+```
+
+`Physical` is the table's physical identifier in the model. A consumer compiled against 0.6.0 that is handed the
+value needs no rebuild; it must run on the 0.6.1 provider, which the host's restore gives it, and a host that pins
+`Fuaran.DB.Provider` directly raises that pin. Taking the dialect packages at 0.6.1 keeps every package on one
+version.
 
 ### 0.6.0
 

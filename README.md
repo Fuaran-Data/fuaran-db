@@ -47,6 +47,10 @@ exact or heuristic and what it can miss; the provider writes each dialect's prob
 `Fuaran.DB.Provider` lowers an admitted pipeline, and nothing else: the dialect seam, the fold split that
 lowers the longest reducing prefix to one parameterised statement and runs the rest locally, the named
 refusals that set where the split falls, and the placement laws a dialect is certified against.
+A table outside the engine's default schema is read by stating it: the host that builds the dialect states each
+such table's schema and name, and the provider names it in two parts wherever a statement names a table, each quoted
+by the dialect (`SchemaTables.state`, [`STABILITY.md`](STABILITY.md) 0.6.1). Nothing infers a schema by splitting a
+physical identifier on a dot.
 `Fuaran.DB.Dialect.SqlServer` is the first dialect, T-SQL, its refusals and pinned differences named in
 [its README](src/Fuaran.DB.Dialect.SqlServer/README.md). `Fuaran.DB.Dialect.PostgreSql` is the second,
 written to find what the first left in the provider; it reads every string under the `C` collation through
@@ -75,8 +79,10 @@ Requires the .NET SDK pinned in [`global.json`](global.json).
 ./gates/check-publication-boundary.ps1 -History   # the publication sweep, every commit included
 ```
 
-The suite runs the conformance kit against a real SQL Server only when `FUARAN_DB_SQLSERVER` holds a
-connection string to one it may create and drop a database on; without it, that leg reports Pending.
+The suite runs the conformance kit, the staged shapes and a table in a second schema against a real SQL Server
+only when `FUARAN_DB_SQLSERVER` holds a connection string to one it may create and drop a database on, and against a
+real PostgreSQL only when `FUARAN_DB_POSTGRESQL` does; without one, that leg reports Pending. CI sets both, against
+SQL Server and PostgreSQL service containers.
 
 ## Licence
 
