@@ -45,11 +45,11 @@ jobs:
     steps:
       # The whole history: the boundary sweep below reads every commit, and a shallow clone would
       # sweep one and call it the history.
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           fetch-depth: 0
 
-      - uses: actions/setup-dotnet@v4
+      - uses: actions/setup-dotnet@v5
         with:
           global-json-file: global.json
 
