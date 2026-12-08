@@ -378,6 +378,33 @@ let tests =
               Expect.equal (PostgreSql.marker 3) "$4" "ordinal three"
               Expect.stringContains (text "project-bracket") "\"ORD_NOTE]X\"" "the physical identifier"
 
+          testCase
+              "a table stated in a schema is \"schema\".\"name\", each part escaped, and a dot is never split (D25)"
+          <| fun _ ->
+              let stated =
+                  match
+                      SchemaTables.state
+                          [ { Physical = "CK_ORDER"
+                              Schema = "sa\"les"
+                              Name = "CK\"ORDER" }
+                            { Physical = "sales.orders"
+                              Schema = "sales"
+                              Name = "orders" } ]
+                          PostgreSql.dialect
+                  with
+                  | Ok d -> d
+                  | Error why -> failtest why
+
+              Expect.equal
+                  (SchemaTables.quoteTable stated "CK_ORDER")
+                  "\"sa\"\"les\".\"CK\"\"ORDER\""
+                  "each part escaped"
+
+              Expect.equal (SchemaTables.quoteTable stated "sales.orders") "\"sales\".\"orders\"" "as stated"
+              Expect.equal (SchemaTables.quoteTable stated "staging.orders") "\"staging.orders\"" "never split"
+
+              Expect.equal (SchemaTables.quoteTable PostgreSql.dialect "sales.orders") "\"sales.orders\"" "as at 0.6.0"
+
           testCase "a string is read under the C collation, a column at its scan and a parameter at its marker"
           <| fun _ ->
               let t = text "filter-param"
@@ -771,6 +798,29 @@ let tests =
                                   | Error why -> "DIFFERED: " + why)
 
                              Expect.isOk verdict name
+
+                     // A table outside the default schema (D25): created by plain DDL, read through the
+                     // provider with its schema stated, beside a table of the same name in `public`.
+                     testCase "a table in a second schema and one in the default schema read through the provider"
+                     <| fun _ ->
+                         withDatabase "fuaran_db_schema_" false connectionString (fun conn ->
+                             let version, _ = describeEngine conn
+
+                             for ddl in ProviderTests.schemaLegDdl do
+                                 nonQuery conn ddl
+
+                             let host = pgHost conn
+
+                             let execute (s: Statement) =
+                                 host.Execute s
+                                 |> Result.mapError (function
+                                     | HostFailure.Failed detail -> detail
+                                     | HostFailure.Refused e -> sprintf "refused %A" e)
+
+                             printfn "schema leg (postgresql): ARMED — engine %s" version
+
+                             ProviderTests.schemaLegChecks PostgreSql.dialect execute
+                             |> List.iter (printfn "schema leg (postgresql): %s"))
 
                      // The falsifier's converse (Phase 4): over the same linguistic database the certified
                      // dialect still agrees, so it is the re-declared `COLLATE "C"` that turns the run green,

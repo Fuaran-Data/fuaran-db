@@ -121,7 +121,7 @@ module Probe =
                     + " AS "
                     + q "maxChange"
                     + " FROM "
-                    + q physical }
+                    + SchemaTables.quoteTable d physical }
 
     /// The probe for one source of the model, through `d`. Total: a source that cannot be probed is
     /// a named refusal.

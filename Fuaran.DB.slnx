@@ -9,5 +9,6 @@
   </Folder>
   <Folder Name="/tests/">
     <Project Path="tests/Fuaran.DB.Tests/Fuaran.DB.Tests.fsproj" />
+    <Project Path="tests/Fuaran.DB.Tests.Released/Fuaran.DB.Tests.Released.fsproj" />
   </Folder>
 </Solution>

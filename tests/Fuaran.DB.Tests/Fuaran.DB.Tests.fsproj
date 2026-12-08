@@ -53,6 +53,8 @@
     <ProjectReference Include="..\..\src\Fuaran.DB.Conformance\Fuaran.DB.Conformance.fsproj" />
     <ProjectReference Include="..\..\src\Fuaran.DB.Session\Fuaran.DB.Session.fsproj" />
     <ProjectReference Include="..\..\src\Fuaran.DB.Dialect.PostgreSql\Fuaran.DB.Dialect.PostgreSql.fsproj" />
+    <!-- An executor compiled against the released 0.6.0 provider, handed the source's values (DECISIONS.md D25). -->
+    <ProjectReference Include="..\Fuaran.DB.Tests.Released\Fuaran.DB.Tests.Released.fsproj" />
   </ItemGroup>
 
 </Project>

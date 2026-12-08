@@ -360,6 +360,28 @@ let tests =
               let text = textOf SqlServer.dialect "project-bracket"
               Expect.stringContains text "[ORD_NOTE]]X]" "the physical identifier, escaped"
 
+          testCase "a table stated in a schema is [schema].[name], each part escaped, and a dot is never split (D25)"
+          <| fun _ ->
+              let stated =
+                  match
+                      SchemaTables.state
+                          [ { Physical = "CK_ORDER"
+                              Schema = "sa]les"
+                              Name = "CK]ORDER" }
+                            { Physical = "sales.orders"
+                              Schema = "sales"
+                              Name = "orders" } ]
+                          SqlServer.dialect
+                  with
+                  | Ok d -> d
+                  | Error why -> failtest why
+
+              Expect.equal (SchemaTables.quoteTable stated "CK_ORDER") "[sa]]les].[CK]]ORDER]" "each part escaped"
+              Expect.equal (SchemaTables.quoteTable stated "sales.orders") "[sales].[orders]" "as stated"
+              Expect.equal (SchemaTables.quoteTable stated "staging.orders") "[staging.orders]" "never split"
+              Expect.equal (SchemaTables.quoteTable SqlServer.dialect "sales.orders") "[sales.orders]" "as at 0.6.0"
+              Expect.stringContains (textOf stated "project-bracket") " FROM [sa]]les].[CK]]ORDER]" "in a scan"
+
           testCase "a boolean column read as a condition is compared, and a condition read as a value is a CASE"
           <| fun _ ->
               Expect.stringContains
@@ -734,6 +756,29 @@ let tests =
                                   | Error why -> "DIFFERED: " + why)
 
                              Expect.isOk verdict name
+
+                     // A table outside the default schema (D25): created by plain DDL, read through the
+                     // provider with its schema stated, beside a table of the same name in `dbo`.
+                     testCase "a table in a second schema and one in the default schema read through the provider"
+                     <| fun _ ->
+                         withDatabase "fuaran_db_schema_" connectionString (fun conn ->
+                             let version, _ = describeEngine conn
+
+                             for ddl in ProviderTests.schemaLegDdl do
+                                 nonQuery conn ddl
+
+                             let host = sqlHost conn
+
+                             let execute (s: Statement) =
+                                 host.Execute s
+                                 |> Result.mapError (function
+                                     | HostFailure.Failed detail -> detail
+                                     | HostFailure.Refused e -> sprintf "refused %A" e)
+
+                             printfn "schema leg (sqlserver): ARMED — engine %s" version
+
+                             ProviderTests.schemaLegChecks SqlServer.dialect execute
+                             |> List.iter (printfn "schema leg (sqlserver): %s"))
 
                      // The falsifier: a dialect that reads a bit as a condition is caught by the engine.
                      testCase "the kit goes red over the engine for a dialect that reads a bit as a condition"

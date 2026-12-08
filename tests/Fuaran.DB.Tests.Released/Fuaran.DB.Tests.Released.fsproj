@@ -1,0 +1,25 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- An executor compiled against the RELEASED Fuaran.DB.Provider 0.6.0 from nuget.org, and never against
+       this repository's source (DECISIONS.md D25). The suite references it and hands it values the source
+       builds, so at run time it calls the source's provider through the 0.6.0 signatures: what a released
+       consumer that is not rebuilt does when its host takes a newer package. Not packed. -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <LangVersion>latest</LangVersion>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Include="Executor.fs" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Update="FSharp.Core" Version="10.1.300" />
+    <!-- The released contract, compiled against. A project in a referencing graph that produces the same id
+         stands in for it there, which is the point. -->
+    <PackageReference Include="Fuaran.DB.Provider" Version="0.6.0" />
+  </ItemGroup>
+
+</Project>

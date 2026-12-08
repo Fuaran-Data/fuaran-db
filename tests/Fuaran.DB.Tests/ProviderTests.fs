@@ -10,6 +10,7 @@ open Fuaran.Compute
 open Fuaran.DB
 open Fuaran.DB.Provider
 open Fuaran.DB.Dialect
+open Fuaran.DB.Conformance
 
 let private seed = 19000
 let private iterations = 600
@@ -142,6 +143,149 @@ let private ordered (step: Transform) : Transform list =
 /// A table as its canonical bytes: what "the same answer" means here.
 let private bytesOf (t: Table) : string =
     Canonical.write Rendering.CrossHost (ColumnCodec.encodeJson (Embedded t))
+
+// ---- a table in a named schema (DECISIONS.md D25) ----
+
+/// `dialect`, with each `(physical, name)` stated in the schema `schema`.
+let inSchema (schema: string) (tables: (string * string) list) (dialect: Dialect) : Dialect =
+    match
+        SchemaTables.state
+            [ for physical, name in tables ->
+                  { Physical = physical
+                    Schema = schema
+                    Name = name } ]
+            dialect
+    with
+    | Ok d -> d
+    | Error why -> failwithf "the statement was refused: %s" why
+
+/// Every kit fixture's statement through a dialect, in fixture order: its id and its text, or its refusal.
+let private kitTexts (dialect: Dialect) : (string * string) list =
+    [ for f in Fixtures.all ->
+          f.Id,
+          match Policy.admitWith Fixtures.model Kit.subject f.Operands (Ref f.Source) f.Pipeline with
+          | Error r -> "refused by the policy: " + Policy.describe r
+          | Ok admitted ->
+              match FoldSplit.lower admitted dialect f.Bindings with
+              | Ok l -> l.Statement.Text
+              | Error r -> "refused: " + Refusal.describe r ]
+
+/// The kit's model with its source fingerprinted by row count and maximum change, over every table.
+let private fingerprinted: ModelNode =
+    { Fixtures.model with
+        Children =
+            Fixtures.model.Children
+            |> List.map (fun n ->
+                match n.Kind with
+                | NodeKind.Source s ->
+                    { n with
+                        Kind =
+                            NodeKind.Source
+                                { s with
+                                    Fingerprint =
+                                        Some(
+                                            FingerprintMethod.RowCountMaxChange
+                                                [ "t:orders", "c:o:at"
+                                                  "t:customers", "c:c:id"
+                                                  "t:points", "c:p:id"
+                                                  "t:readings", "c:r:id"
+                                                  "t:words", "c:w:id" ]
+                                        ) } }
+                | _ -> n) }
+
+/// The probe's statements through a dialect, one per fingerprinted table.
+let private probeTexts (dialect: Dialect) : string list =
+    match Probe.forSource dialect "s:conformance" fingerprinted with
+    | Ok(Probe.Tables ps) -> ps |> List.map _.Text
+    | other -> failwithf "expected table probes, got %A" other
+
+/// One SHA-256, lowercase hex, over every kit statement's text and every probe's text through a dialect.
+let private textDigest (dialect: Dialect) : string =
+    (kitTexts dialect |> List.map (fun (id, text) -> id + "\n" + text))
+    @ probeTexts dialect
+    |> String.concat "\n\n"
+    |> System.Text.Encoding.UTF8.GetBytes
+    |> System.Security.Cryptography.SHA256.HashData
+    |> System.Convert.ToHexStringLower
+
+/// The engine legs' DDL (D25), written as plain text and never through a dialect's quoting: a second schema
+/// `sales` holding a table `orders`, and a table of the same name in the engine's default schema, each with
+/// its own rows. Both engines read it as written; unquoted, PostgreSQL folds it to lower case.
+let schemaLegDdl: string list =
+    [ "CREATE SCHEMA sales"
+      "CREATE TABLE sales.orders (id int NULL, units int NULL)"
+      "INSERT INTO sales.orders (id, units) VALUES (1, 100), (2, 200), (3, 300)"
+      "CREATE TABLE orders (id int NULL, units int NULL)"
+      "INSERT INTO orders (id, units) VALUES (1, 10), (2, 20)" ]
+
+/// The model over the legs' tables: `sales_orders`, whose physical identifier `sales.orders` the host states
+/// in the schema `sales` as `orders`, and `orders`, in the default schema and stated nowhere.
+let private schemaLegModel: ModelNode =
+    let column (id: string) (physical: string) =
+        { Id = id
+          Kind = NodeKind.Column(ColumnSpec.create physical physical IntType "public")
+          Children = [] }
+
+    let table (id: string) (name: string) (physical: string) =
+        { Id = id
+          Kind = NodeKind.Table { Name = name; Physical = physical }
+          Children = [ column (id + ":id") "id"; column (id + ":units") "units" ] }
+
+    { Id = "m:schemas"
+      Kind =
+        NodeKind.Model
+            { Name = "schemas"
+              Classifications = [ "public" ]
+              Recordable = [] }
+      Children =
+        [ { Id = "s:schemas"
+            Kind = NodeKind.Source { Name = "schemas"; Fingerprint = None }
+            Children =
+              [ table "t:sales" "sales_orders" "sales.orders"
+                table "t:default" "orders" "orders" ] } ] }
+
+/// `dialect` with the legs' `sales.orders` stated in the schema `sales`.
+let schemaLegDialect (dialect: Dialect) : Dialect =
+    inSchema "sales" [ "sales.orders", "orders" ] dialect
+
+/// The rows each model table of the legs holds, as `(id, units)`.
+let schemaLegRows: (string * Cell list list) list =
+    [ "sales_orders", [ [ Int 1; Int 100 ]; [ Int 2; Int 200 ]; [ Int 3; Int 300 ] ]
+      "orders", [ [ Int 1; Int 10 ]; [ Int 2; Int 20 ] ] ]
+
+/// The model table `source` of the legs read through `dialect` by `execute`: a filtered scan, its rows in
+/// `id` order.
+let schemaLegRead
+    (dialect: Dialect)
+    (execute: Statement -> Result<Cell list list, string>)
+    (source: string)
+    : Result<Cell list list, string> =
+    match
+        FoldSplit.lowerUnchecked
+            schemaLegModel
+            dialect
+            []
+            (Ref source)
+            [ Filter(Binary(Gt, Col "units", Lit(Int 0))) ]
+            Bindings.none
+            None
+    with
+    | Error r -> Error(Refusal.describe r)
+    | Ok l -> execute l.Statement |> Result.map (List.sortBy (fun row -> sprintf "%A" row))
+
+/// The legs' checks, given an engine's executor (D25): each table read through the stated dialect is its own
+/// rows, the default schema's included, and the stated table read through the dialect as shipped is refused
+/// by the engine, as it was at 0.6.0. Answers a line per check for the run's record.
+let schemaLegChecks (dialect: Dialect) (execute: Statement -> Result<Cell list list, string>) : string list =
+    let stated = schemaLegDialect dialect
+
+    [ for source, rows in schemaLegRows do
+          Expect.equal (schemaLegRead stated execute source) (Ok rows) (source + ", read through the stated dialect")
+          yield sprintf "%s read as %d row(s) through the stated dialect" source (List.length rows)
+
+      match schemaLegRead dialect execute "sales_orders" with
+      | Error why -> yield "sales.orders as one identifier, as at 0.6.0, refused by the engine: " + why
+      | Ok rows -> failtestf "the engine read the one-identifier name as %A" rows ]
 
 [<Tests>]
 let tests =
@@ -1066,4 +1210,202 @@ let tests =
                       Expect.isError
                           (DataFrameCodec.decodeTransform (JObj(members |> List.filter (fun (k, _) -> k <> "seed"))))
                           (label + ": with no seed")
-                  | other -> failtestf "%s encoded as %A" label other ]
+                  | other -> failtestf "%s encoded as %A" label other
+
+          // ---- a table in a named schema (DECISIONS.md D25) ----
+
+          testCase
+              "a table stated in a schema is named as two quoted parts in every scan and probe, through each dialect"
+          <| fun _ ->
+              for dialect, one, two in
+                  [ d, "\"CK_ORDER\"", "\"sales\".\"CK_ORDER\""
+                    SqlServer.dialect, "[CK_ORDER]", "[sales].[CK_ORDER]"
+                    PostgreSql.dialect, "\"CK_ORDER\"", "\"sales\".\"CK_ORDER\"" ] do
+                  let stated = inSchema "sales" [ "CK_ORDER", "CK_ORDER" ] dialect
+
+                  let pairs = List.zip (kitTexts dialect) (kitTexts stated)
+
+                  for (id, plain), (_, text) in pairs do
+                      Expect.equal
+                          text
+                          (plain.Replace(" FROM " + one, " FROM " + two))
+                          (sprintf "%s through %s: only the stated table's name moves" id dialect.Name)
+
+                  Expect.isGreaterThan
+                      (pairs |> List.filter (fun ((_, a), (_, b)) -> a <> b) |> List.length)
+                      100
+                      (dialect.Name + ": the scans of the stated table are named in its schema")
+
+                  match probeTexts stated, probeTexts dialect with
+                  | orders :: others, plain :: plainOthers ->
+                      Expect.equal orders (plain.Replace(" FROM " + one, " FROM " + two)) (dialect.Name + ": the probe")
+                      Expect.stringEnds orders (" FROM " + two) (dialect.Name + ": the stated table's probe")
+                      Expect.equal others plainOthers (dialect.Name + ": every other table's probe")
+                  | other -> failtestf "probes expected: %A" other
+
+          testCase "a host that states no schema gets the statement text 0.6.0 gave, byte for byte"
+          <| fun _ ->
+              // One digest over the 117 kit statements and both probes, per dialect, taken at 0.6.0.
+              let at060 =
+                  [ d, "fa5ab6b183be9ed19777722343685f50b0895822875464304212fe78700ee149"
+                    SqlServer.dialect, "d16a303558d889ba045669583aff2801cbb2b055363628b604fad059b3da5010"
+                    PostgreSql.dialect, "37229fbd1888d80c1ea4d69c041fc8386dc5ad24df0d21824b1944a56b10d50d" ]
+
+              for dialect, digest in at060 do
+                  Expect.equal (textDigest dialect) digest (dialect.Name + ": as 0.6.0 rendered it")
+
+                  Expect.isTrue
+                      (obj.ReferenceEquals(SchemaTables.state [] dialect |> Result.defaultValue d, dialect))
+                      (dialect.Name + ": stating no table answers the dialect itself")
+
+                  Expect.equal
+                      (textDigest (inSchema "sales" [ "NOT_A_TABLE", "NOT_A_TABLE" ] dialect))
+                      digest
+                      (dialect.Name + ": stating a table no statement names moves no text")
+
+          testCase "a column or a minted alias whose text equals a stated table's is quoted as one identifier"
+          <| fun _ ->
+              // Stated as tables: a scanned column, a minted output alias, a minted derived-table alias,
+              // the probe's change column and its two aliases. Only the scan's and the probe's table
+              // position reads a statement; every other position is the dialect's own quoting.
+              let decoys = [ "ORD_ID"; "c1"; "t1"; "ORD_AT"; "rows"; "maxChange" ]
+
+              for dialect in [ d; SqlServer.dialect; PostgreSql.dialect ] do
+                  let q = dialect.QuoteIdentifier
+                  let one, two = q "CK_ORDER", q "sales" + "." + q "CK_ORDER"
+
+                  let stated =
+                      inSchema "sales" (("CK_ORDER", "CK_ORDER") :: (decoys |> List.map (fun x -> x, x))) dialect
+
+                  let plain = kitTexts dialect |> List.map snd
+
+                  for decoy in decoys |> List.except [ "ORD_AT"; "rows"; "maxChange" ] do
+                      Expect.exists plain (fun t -> t.Contains(q decoy)) (decoy + " is in some statement")
+
+                  for (id, text), before in List.zip (kitTexts stated) plain do
+                      Expect.equal
+                          text
+                          (before.Replace(" FROM " + one, " FROM " + two))
+                          (sprintf "%s through %s: no decoy is two parts" id dialect.Name)
+
+                  for text, before in List.zip (probeTexts stated) (probeTexts dialect) do
+                      Expect.equal
+                          text
+                          (before.Replace(" FROM " + one, " FROM " + two))
+                          (dialect.Name + ": the probe's column and aliases stay one identifier")
+
+                  Expect.equal (stated.QuoteIdentifier "t1") (q "t1") "called, the quoting is the dialect's"
+
+          testCase "the engine legs' statements name sales.orders as two parts and orders as one, through each dialect"
+          <| fun _ ->
+              for dialect in [ SqlServer.dialect; PostgreSql.dialect ] do
+                  let q = dialect.QuoteIdentifier
+
+                  let textOf source =
+                      schemaLegRead (schemaLegDialect dialect) (fun s -> Ok [ [ Str s.Text ] ]) source
+
+                  match textOf "sales_orders", textOf "orders" with
+                  | Ok [ [ Str sales ] ], Ok [ [ Str plain ] ] ->
+                      Expect.stringContains sales (" FROM " + q "sales" + "." + q "orders") dialect.Name
+                      Expect.stringContains plain (" FROM " + q "orders" + ")") dialect.Name
+                  | other -> failtestf "%A" other
+
+          testCase "an executor compiled against 0.6.0 and not rebuilt, handed a stated dialect, names the schema"
+          <| fun _ ->
+              // `Released.Executor` restores Fuaran.DB.Provider 0.6.0 and is compiled against it; here it runs
+              // on this source's provider, as a released consumer does when its host takes the next package.
+              let referenced =
+                  System.Reflection.Assembly.Load("Fuaran.DB.Tests.Released").GetReferencedAssemblies()
+                  |> Array.find (fun a -> a.Name = "Fuaran.DB.Provider")
+
+              Expect.equal (referenced.Version.ToString 3) "0.6.0" "the executor was compiled against 0.6.0"
+
+              Expect.notEqual
+                  (typeof<SchemaTable>.Assembly.GetName().Version.ToString 3)
+                  "0.6.0"
+                  "and runs on the source's provider"
+
+              let admitted id =
+                  let f = Fixtures.all |> List.find (fun f -> f.Id = id)
+
+                  match Policy.admitWith Fixtures.model Kit.subject f.Operands (Ref f.Source) f.Pipeline with
+                  | Ok a -> a
+                  | Error r -> failtestf "%s: %s" id (Policy.describe r)
+
+              let ofSource id dialect =
+                  match FoldSplit.lower (admitted id) dialect Bindings.none with
+                  | Ok l -> Ok l.Statement.Text
+                  | Error r -> Error(Refusal.describe r)
+
+              for dialect, two in
+                  [ SqlServer.dialect, "[sales].[CK_ORDER]"
+                    PostgreSql.dialect, "\"sales\".\"CK_ORDER\"" ] do
+                  let stated = inSchema "sales" [ "CK_ORDER", "CK_ORDER" ] dialect
+
+                  for id in [ "filter-compare-int"; "project-bracket" ] do
+                      match Released.Executor.statementText (admitted id) stated with
+                      | Ok text ->
+                          Expect.stringContains text (" FROM " + two) (id + " through " + dialect.Name)
+                          Expect.equal (Ok text) (ofSource id stated) (id + ": the source's own text")
+                      | Error why -> failtestf "%s: %s" id why
+
+                      Expect.equal
+                          (Released.Executor.statementText (admitted id) dialect)
+                          (ofSource id dialect)
+                          (id + ": the shipped dialect, as the source renders it")
+
+                  match Released.Executor.probeTexts stated "s:conformance" fingerprinted with
+                  | Ok(orders :: _) -> Expect.stringEnds orders (" FROM " + two) (dialect.Name + ": the probe")
+                  | other -> failtestf "%A" other
+
+          testCase "a host's statement of schemas is refused when it is built, with the reason"
+          <| fun _ ->
+              let table physical schema name =
+                  { Physical = physical
+                    Schema = schema
+                    Name = name }
+
+              let refusal tables dialect =
+                  match SchemaTables.state tables dialect with
+                  | Error why -> why
+                  | Ok _ -> failtestf "%A was admitted" tables
+
+              Expect.stringContains
+                  (refusal [ table "CK_ORDER" "" "CK_ORDER" ] SqlServer.dialect)
+                  "empty"
+                  "an empty schema"
+
+              Expect.stringContains (refusal [ table "CK_ORDER" "sales" "" ] SqlServer.dialect) "empty" "an empty name"
+
+              Expect.stringContains
+                  (refusal [ table "CK_ORDER" "sales" "a"; table "CK_ORDER" "staging" "a" ] SqlServer.dialect)
+                  "twice"
+                  "one table stated in two schemas"
+
+              let once = inSchema "sales" [ "CK_ORDER", "CK_ORDER" ] SqlServer.dialect
+
+              Expect.stringContains
+                  (refusal [ table "CK_ORDER" "staging" "CK_ORDER" ] once)
+                  "twice"
+                  "a table restated over a dialect that already states it"
+
+          testCase "a stated dialect keeps its tables through a record copy, and a second statement adds to them"
+          <| fun _ ->
+              let once = inSchema "sales" [ "CK_ORDER", "CK_ORDER" ] SqlServer.dialect
+
+              let copied =
+                  { once with
+                      Name = "sqlserver-copied"
+                      ValueAsCondition = id }
+
+              let both = inSchema "staging" [ "CK_CUSTOMER", "customers" ] copied
+
+              Expect.equal (SchemaTables.quoteTable copied "CK_ORDER") "[sales].[CK_ORDER]" "a record copy keeps them"
+
+              Expect.equal
+                  (SchemaTables.stated both |> List.map (fun t -> t.Physical, t.Schema, t.Name))
+                  [ "CK_CUSTOMER", "staging", "customers"; "CK_ORDER", "sales", "CK_ORDER" ]
+                  "both statements, by physical identifier"
+
+              Expect.equal (SchemaTables.stated SqlServer.dialect) [] "the shipped dialect states none"
+              Expect.equal (SchemaTables.quoteTable both "CK_POINTS") "[CK_POINTS]" "an unstated table is one part" ]

@@ -57,6 +57,94 @@ type Dialect =
         ChangeCounter: string option
     }
 
+/// A table a host states sits in a named schema (DECISIONS.md D25): the model's physical identifier for
+/// it, and the two parts a statement names it by. The host that builds the dialect states it. It is never
+/// read from a request, and never found by splitting an identifier on a dot: a physical identifier may
+/// hold one.
+type SchemaTable =
+    {
+        /// The table's physical identifier in the model (`TableSpec.Physical`).
+        Physical: string
+        /// The schema the table sits in.
+        Schema: string
+        /// The table's name in that schema.
+        Name: string
+    }
+
+/// A dialect's identifier quoting, carrying the tables a host stated in a schema (DECISIONS.md D25). It
+/// IS the dialect's `QuoteIdentifier`: called, it quotes one identifier exactly as the dialect does, in
+/// every position. The provider reads the stated tables only where a statement names a table
+/// (`SchemaTables.quoteTable`), so a column or an alias whose text equals a stated table's is never
+/// rendered as two parts. Built by `SchemaTables.state`.
+[<Sealed>]
+type SchemaQuoting internal (quote: string -> string, tables: Map<string, SchemaTable>) =
+    inherit FSharpFunc<string, string>()
+
+    /// The dialect's own quoting of one identifier.
+    member _.Quote: string -> string = quote
+
+    /// The stated tables, by physical identifier.
+    member _.Tables: Map<string, SchemaTable> = tables
+
+    override _.Invoke(identifier: string) : string = quote identifier
+
+/// Where a dialect's tables sit (DECISIONS.md D25): stated by the host over any dialect value, and read
+/// by the provider wherever a statement names a table.
+[<RequireQualifiedAccess>]
+module SchemaTables =
+
+    /// The tables a host stated for `d`, in physical-identifier order: none for a dialect no host stated
+    /// any for.
+    let stated (d: Dialect) : SchemaTable list =
+        match box d.QuoteIdentifier with
+        | :? SchemaQuoting as s -> s.Tables |> Map.toList |> List.map snd
+        | _ -> []
+
+    /// `d`, with each of `tables` named in a statement as its schema and its name, each quoted by `d` as
+    /// one identifier and so escaped as `d` escapes it. Every other identifier, and every position but a
+    /// table's, is quoted as `d` quotes it. Stating no table answers `d` itself, so its text does not
+    /// move. Refused, with the reason, when a part is empty or a physical identifier is stated twice
+    /// (here, or already on `d`).
+    let state (tables: SchemaTable list) (d: Dialect) : Result<Dialect, string> =
+        let quote, already =
+            match box d.QuoteIdentifier with
+            | :? SchemaQuoting as s -> s.Quote, s.Tables
+            | _ -> d.QuoteIdentifier, Map.empty
+
+        let add (acc: Result<Map<string, SchemaTable>, string>) (t: SchemaTable) =
+            acc
+            |> Result.bind (fun m ->
+                if [ t.Physical; t.Schema; t.Name ] |> List.exists System.String.IsNullOrEmpty then
+                    Error(
+                        sprintf "the table '%s' is stated with an empty physical identifier, schema or name" t.Physical
+                    )
+                elif Map.containsKey t.Physical m then
+                    Error(sprintf "the table '%s' is stated twice" t.Physical)
+                else
+                    Ok(Map.add t.Physical t m))
+
+        if List.isEmpty tables then
+            Ok d
+        else
+            tables
+            |> List.fold add (Ok already)
+            |> Result.map (fun m ->
+                // F# does not read a subclass of `FSharpFunc` as its function type statically; the value
+                // IS one at run time, so the unbox cannot fail.
+                { d with
+                    QuoteIdentifier = unbox<string -> string> (box (SchemaQuoting(quote, m))) })
+
+    /// A table as a statement names it through `d`: its schema and its name, each quoted as one
+    /// identifier and joined by a dot, for a table the host stated; `d.QuoteIdentifier physical` for any
+    /// other.
+    let quoteTable (d: Dialect) (physical: string) : string =
+        match box d.QuoteIdentifier with
+        | :? SchemaQuoting as s ->
+            match Map.tryFind physical s.Tables with
+            | Some t -> s.Quote t.Schema + "." + s.Quote t.Name
+            | None -> s.Quote physical
+        | _ -> d.QuoteIdentifier physical
+
 /// Rendering a statement's abstract form through a dialect: nested selects, one per relation.
 [<RequireQualifiedAccess>]
 module Render =
@@ -158,7 +246,7 @@ module Render =
                |> List.map (fun (p, o) -> d.ReadValue o.Type (q p) + " AS " + q o.Alias)
                |> String.concat ", ")
             + " FROM "
-            + q table
+            + SchemaTables.quoteTable d table
         | Relation.Where(input, predicate) ->
             let src, _ = from input
             "SELECT " + columnsOf input + " FROM " + src + " WHERE " + condition predicate
