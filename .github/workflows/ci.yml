@@ -15,6 +15,33 @@ permissions:
 jobs:
   verify:
     runs-on: ubuntu-latest
+    # The two real engines the dialect legs run against (DECISIONS D25): each a throwaway service container
+    # for this job alone, holding nothing and reachable from nowhere else, so its password is no secret.
+    # PostgreSQL 17, since the leg reads `datlocale`.
+    services:
+      sqlserver:
+        image: mcr.microsoft.com/mssql/server:2022-latest
+        env:
+          ACCEPT_EULA: "Y"
+          MSSQL_SA_PASSWORD: "Fuaran-DB-ci-1"
+        ports:
+          - 1433:1433
+        options: >-
+          --health-cmd "/opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P Fuaran-DB-ci-1 -C -Q 'SELECT 1' -b"
+          --health-interval 10s
+          --health-timeout 10s
+          --health-retries 30
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: "Fuaran-DB-ci-1"
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 30
     steps:
       # The whole history: the boundary sweep below reads every commit, and a shallow clone would
       # sweep one and call it the history.
@@ -32,9 +59,13 @@ jobs:
         shell: pwsh
         run: ./gates/check-publication-boundary.ps1 -History
 
-      # Format, build, the Expecto suite. Every package restores from nuget.org. The engine-backed
-      # dialect legs report Pending: no FUARAN_DB_SQLSERVER or FUARAN_DB_POSTGRESQL is set here, so
-      # no database is created and none is needed.
+      # Format, build, the Expecto suite. Every package restores from nuget.org. Both engine-backed
+      # dialect legs are ARMED here, against the service containers above: each creates a database of
+      # its own on its engine, runs the kit and the schema leg in it, and drops it. A run whose output
+      # says either leg is PENDING did not reach its engine.
       - name: Verify
         shell: pwsh
+        env:
+          FUARAN_DB_SQLSERVER: "Server=localhost,1433;User ID=sa;Password=Fuaran-DB-ci-1;TrustServerCertificate=True"
+          FUARAN_DB_POSTGRESQL: "Host=localhost;Port=5432;Username=postgres;Password=Fuaran-DB-ci-1;Database=postgres"
         run: ./verify.ps1
