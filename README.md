@@ -22,12 +22,12 @@ No package here opens a connection: the host supplies the executor.
 
 ## Status
 
-Pre-release, on the `0.x` line. 0.1.0, 0.2.0 and 0.3.0 of the six packages (`Fuaran.DB`, `Fuaran.DB.Provider`,
+Pre-release, on the `0.x` line. 0.1.0, 0.2.0, 0.3.0, 0.4.0, 0.5.0, 0.6.0 and 0.6.1 of the six packages (`Fuaran.DB`, `Fuaran.DB.Provider`,
 `Fuaran.DB.Dialect.SqlServer`, `Fuaran.DB.Dialect.PostgreSql`, `Fuaran.DB.Conformance` and
 `Fuaran.DB.Session`) are tagged and on nuget.org, pushed from their `v*` tags by
-[`publish-packages.yml`](.github/workflows/publish-packages.yml); the standing version is the draft
-[`STABILITY.md`](STABILITY.md) heads. Every dependency restores from nuget.org, at `Fuaran.Core.*` 0.42.0 and
-`Fuaran.Compute.DataFrame` 0.44.0.
+[`publish-packages.yml`](.github/workflows/publish-packages.yml); the standing version is the one
+[`STABILITY.md`](STABILITY.md) heads, marked DRAFT while it is an untagged draft slot. Every dependency restores from nuget.org, at `Fuaran.Core.*` 0.46.0 and
+`Fuaran.Compute.DataFrame` 0.50.1.
 
 `Fuaran.DB` holds the dataset model: its node kinds and op vocabulary, the model rules, the
 check of a pipeline against a model (which follows each join key through renames, joins and the groupings that

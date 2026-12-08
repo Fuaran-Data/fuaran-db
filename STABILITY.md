@@ -1,7 +1,7 @@
 # Fuaran.DB — API stability
 
 **Status:** pre-release, on the `0.x` line. The package version is single-sourced from `<Version>` in
-`Directory.Build.props` (which `pack.ps1` reads). 0.1.0, 0.2.0, 0.3.0, 0.4.0, 0.5.0 and 0.6.0 are tagged and published on nuget.org, so each
+`Directory.Build.props` (which `pack.ps1` reads). 0.1.0, 0.2.0, 0.3.0, 0.4.0, 0.5.0, 0.6.0 and 0.6.1 are tagged and published on nuget.org, so each
 names one contract and is never repacked. A version headed DRAFT below, when there is one, is untagged and pinned by
 no public consumer: it is a **draft slot**, which an additive change rides and a change of a higher class
 advances.
@@ -82,11 +82,11 @@ public feed, names one contract and is never repacked: a change after that point
 
 ## Versions
 
-### 0.6.1 — DRAFT
+### 0.6.1
 
 A host reads a table that sits in a named schema (Phase 65, DECISIONS.md D25). 0.6.0 is tagged, so the change cannot
 ride it, and it is additive, so on the `0.x` line it opens this slot. Built against the same line as 0.6.0,
-`Fuaran.Core.*` 0.46.0 and `Fuaran.Compute.DataFrame` 0.50.1.
+`Fuaran.Core.*` 0.46.0 and `Fuaran.Compute.DataFrame` 0.50.1. Tagged `v0.6.1` and published on nuget.org.
 
 - **Additive — `Fuaran.DB.Provider` gains `SchemaTable`, `SchemaQuoting` and the `SchemaTables` module**
   (`state`, `stated`, `quoteTable`). The surface guard reads it against 0.6.0 as a contract that grew, non-breaking,
@@ -116,7 +116,8 @@ version.
 
 Built against `Fuaran.Core.*` 0.46.0 and `Fuaran.Compute.DataFrame` 0.50.1, the newest published line, on which
 Compute is itself built (DECISIONS.md D24). 0.5.0 is tagged, so the change cannot ride it, and it is breaking, so on the `0.x` line it
-advances the minor: the 0.5.1 draft, never tagged, is folded into this slot (DECISIONS.md D23).
+advances the minor: the 0.5.1 draft, never tagged, is folded into this slot (DECISIONS.md D23). Tagged `v0.6.0` and
+published on nuget.org.
 
 - **Breaking — `PipelineRefusal.StepNotAdmitted` is removed.** A seeded `kmeans` or `bootstrap` step is no longer
   refused by name: the policy rules on each of the five tables the two steps answer with the rules it already has,
