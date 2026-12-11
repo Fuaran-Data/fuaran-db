@@ -1,7 +1,7 @@
 # Fuaran.DB — API stability
 
 **Status:** pre-release, on the `0.x` line. The package version is single-sourced from `<Version>` in
-`Directory.Build.props` (which `pack.ps1` reads). 0.1.0, 0.2.0, 0.3.0, 0.4.0, 0.5.0, 0.6.0 and 0.6.1 are tagged and published on nuget.org, so each
+`Directory.Build.props` (which `pack.ps1` reads). 0.1.0, 0.2.0, 0.3.0, 0.4.0, 0.5.0, 0.6.0, 0.6.1 and 0.7.0 are tagged and published on nuget.org, so each
 names one contract and is never repacked. A version headed DRAFT below, when there is one, is untagged and pinned by
 no public consumer: it is a **draft slot**, which an additive change rides and a change of a higher class
 advances.
@@ -82,9 +82,9 @@ public feed, names one contract and is never repacked: a change after that point
 
 ## Versions
 
-### 0.7.0 — DRAFT
+### 0.7.0
 
-Draft slot opened ahead of `v0.6.1` for breaking policy tightening (Phase 56) and subsequent additive hardening and SQL Server lowering improvements (Phases 57, 94). Untagged and pinned by no public consumer; entries grow here as each phase lands.
+Draft slot opened ahead of `v0.6.1` for breaking policy tightening (Phase 56) and subsequent additive hardening and SQL Server lowering improvements (Phases 57, 94). Tagged `v0.7.0` and published on nuget.org.
 
 - **Breaking — `PolicyRefusal` gains `UnresolvedColumnLineage of site: PolicySite * column: string`, and `Policy.codes` gains `"DB-GRANT-LINEAGE-UNRESOLVED"` (Phase 56, DECISIONS.md D26).** `Policy.linOf` now fails closed with `UnresolvedColumnLineage` whenever a column name is absent from `flow.Cols` and `flow.Rest` is `None` rather than defaulting to empty lineage. Adding a case to the closed union `PolicyRefusal` breaks exhaustive matches written by consumers.
 - **Breaking — privacy policy tightening in `Policy.admit` (Phase 56, DECISIONS.md D26):**
