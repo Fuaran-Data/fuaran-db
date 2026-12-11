@@ -25,8 +25,8 @@ public feed, names one contract and is never repacked: a change after that point
   `Drift`, `ModelWire` and `AiTools`.
 - **The public F# surface of `Fuaran.DB.Provider`**: `Construct`, `Scalar`, `Output`, `Pick`,
   `Relation`, `Parameter`, `Statement`, `Dialect`, `Refusal`, `Bindings`, `SplitReport`, `Lowered`,
-  `PlacementCase`, `TableProbe`, `Probe`, `ProbeRefusal`, `SchemaTable`, `SchemaQuoting`, and the functions of
-  `Relation`, `Statement`, `Render`, `Refusal`, `Bindings`, `FoldSplit`, `PlacementLaws`, `Probe` and `SchemaTables`. Every package in the repository is cut at the one version.
+  `PlacementCase`, `TableProbe`, `Probe`, `ProbeRefusal`, `SchemaTable`, `SchemaQuoting`, `ValueTypeMap`, and the functions of
+  `Relation`, `Statement`, `Render`, `Refusal`, `Bindings`, `FoldSplit`, `PlacementLaws`, `Probe`, `SchemaTables` and `ParameterTypes`. Every package in the repository is cut at the one version.
 - **The public F# surface of `Fuaran.DB.Session`**: `ResultDigest`, `SessionHeader`, `StatementRecord`,
   `WithheldPart`, `OperandRecord`, `SessionOp`, `SchemaEntry`, `Guard`, `Verdict`, `Split`, `Recorded`, `Outcome`,
   `RequestRecord`, `SessionState`, `SessionRejection`, `StatementIdentity`, `SessionReadFault`, `Execute`,
@@ -100,6 +100,11 @@ Draft slot opened ahead of `v0.6.1` for breaking policy tightening (Phase 56) an
   - `SqlServer.parameterValue` and `PostgreSql.parameterValue` return typed `Error` values instead of throwing on malformed dates or out-of-range timestamps, reject >28-digit silent decimal rounding/underflow, and reject `NaN`/`Infinity` floats (`Lowering.binder` also places the boundary on non-finite float literals).
   - `FoldSplit.sourceTable` and `Lowering.join` reject duplicate table column names with `Refusal.RepeatedName`.
 - **Additive — `Fuaran.DB.Conformance` gains the `ReferenceDialect` module** (`dialect`, `Wrong`, `right`, `executeAs`, `execute`), moved out of the test project with no database driver dependency (Phase 57, DECISIONS.md D27).
+- **Additive — value-aware parameter typing and bounded T-SQL string parameter helpers (Phase 94, DECISIONS.md D28):**
+  - `Fuaran.DB.Provider` gains `ValueTypeMap` and the `ParameterTypes` module (`withValue`, `forValue`), following the D25 `SchemaQuoting` pattern on `Dialect.MapType` with no new field on `Dialect`. `FoldSplit.lower` now populates `Parameter.DialectType` through `ParameterTypes.forValue`.
+  - `Fuaran.DB.Dialect.SqlServer` gains `maxBoundedStringLength` (`4000`), `parameterType`, `parameterTypeWithWidth`, and `parameterSize`, and wires `SqlServer.dialect` through `ParameterTypes.withValue parameterType`. Strings of length `<= 4000` (including empty strings and `Null`s of `StringType`) now emit `DialectType = "nvarchar(4000)"` (or `nvarchar(w)` when a host supplies a valid declared width `1 <= w <= 4000`) and bind with `Size = 4000` (or `w`), falling back to `"nvarchar(max)"` / `Size = -1` only past `4000` characters. `SqlServer.mapType StringType` remains `"nvarchar(max)"` for DDL compatibility.
+- **Behavioural — target-key CTE semi-join pushdown for grouped operands (Phase 94, DECISIONS.md D28):**
+  - `Render.text` now emits a top-level `WITH` CTE chain pushing `WHERE EXISTS (SELECT 1 FROM <outer_cte> WHERE ...)` into a grouped operand's base scan before `GROUP BY` whenever the join kind is `Inner`, `Left`, `Semi`, or `Anti`, the operand ends in a keyed `Aggregate` whose `GROUP BY` keys are covered by (equal to) the join equality keys, and all join keys trace unchanged to the operand's base `Scan`. Chained grouped operands share the same outer CTE (`O(K)` SQL size), parameter ordinals remain single-occurrence in render order, and uncovered groupings, keyless aggregates, derived grouping keys, and `Right`/`Outer` joins stay untouched.
 
 ### 0.6.1
 

@@ -98,12 +98,16 @@ let private sqlType (t: ColumnType) : SqlDbType =
 let private addParameter (cmd: SqlCommand) (name: string) (ty: ColumnType) (value: Cell) =
     let p = SqlParameter(name, sqlType ty)
 
+    match SqlServer.parameterSize None ty value with
+    | Some sz -> p.Size <- sz
+    | None -> ()
+
     match ty with
-    | StringType -> p.Size <- -1
     | TimestampType _ -> p.Scale <- 0uy
     | DecimalType ->
         p.Precision <- 38uy
         p.Scale <- 10uy
+    | StringType
     | IntType
     | FloatType
     | BoolType
@@ -747,6 +751,158 @@ let tests =
               Expect.isOk (SqlServer.parameterValue (Decimal "12345.6789")) "exact decimal"
               Expect.isOk (SqlServer.parameterValue (Float 3.14)) "finite float"
 
+          testCase
+              "Phase 94: SQL Server binds bounded nvarchar(4000) for strings <= 4000 chars and nvarchar(max) only past 4000"
+          <| fun _ ->
+              let lowerStringLiteral (s: string) =
+                  let pipeline =
+                      [ Filter(Binary(Eq, Col "channel", Lit(Str s)))
+                        Limit(Slot.Lit 10, Slot.Lit 0) ]
+
+                  match Policy.admit Fixtures.model Kit.subject (Ref "orders") pipeline with
+                  | Error r -> failtestf "admit: %s" (Policy.describe r)
+                  | Ok admitted ->
+                      match FoldSplit.lower admitted SqlServer.dialect Bindings.none with
+                      | Error r -> failtestf "lower: %s" (Refusal.describe r)
+                      | Ok l -> l.Statement.Parameters |> List.find (fun p -> p.Type = StringType)
+
+              let shortParam = lowerStringLiteral "web"
+              Expect.equal shortParam.DialectType "nvarchar(4000)" "short string binds as bounded nvarchar(4000)"
+
+              let emptyParam = lowerStringLiteral ""
+              Expect.equal emptyParam.DialectType "nvarchar(4000)" "empty string binds with non-zero bounded length"
+
+              let maxBoundedParam = lowerStringLiteral (String('a', 4000))
+
+              Expect.equal
+                  maxBoundedParam.DialectType
+                  "nvarchar(4000)"
+                  "4000-char string binds as bounded nvarchar(4000)"
+
+              let overflowParam = lowerStringLiteral (String('a', 4001))
+              Expect.equal overflowParam.DialectType "nvarchar(max)" "4001-char string falls back to nvarchar(max)"
+
+              // Null string parameter (typed via Cast(StringType, Lit Null) in Coalesce) binds bounded nvarchar(4000).
+              let nullPipeline =
+                  [ Filter(Binary(Eq, Coalesce [ Col "channel"; Cast(StringType, Lit Null) ], Lit(Str "web")))
+                    Limit(Slot.Lit 10, Slot.Lit 0) ]
+
+              match Policy.admit Fixtures.model Kit.subject (Ref "orders") nullPipeline with
+              | Error r -> failtestf "admit null: %s" (Policy.describe r)
+              | Ok admitted ->
+                  match FoldSplit.lower admitted SqlServer.dialect Bindings.none with
+                  | Error r -> failtestf "lower null: %s" (Refusal.describe r)
+                  | Ok l ->
+                      let nullStr =
+                          l.Statement.Parameters
+                          |> List.find (fun p -> p.Type = StringType && p.Value = Null)
+
+                      Expect.equal nullStr.DialectType "nvarchar(4000)" "null string binds as bounded nvarchar(4000)"
+
+              // Direct helper surface: parameterTypeWithWidth and parameterSize honour declared width without truncation or zero size.
+              Expect.equal
+                  (SqlServer.parameterTypeWithWidth (Some 50) StringType (Str "web"))
+                  "nvarchar(50)"
+                  "declared width 50"
+
+              Expect.equal (SqlServer.parameterSize (Some 50) StringType (Str "web")) (Some 50) "size 50"
+
+              Expect.equal
+                  (SqlServer.parameterTypeWithWidth (Some 50) StringType (Str ""))
+                  "nvarchar(50)"
+                  "empty string keeps non-zero declared width"
+
+              Expect.equal
+                  (SqlServer.parameterSize (Some 50) StringType (Str ""))
+                  (Some 50)
+                  "empty string non-zero size"
+
+              Expect.equal
+                  (SqlServer.parameterTypeWithWidth (Some 50) StringType (Str(String('x', 80))))
+                  "nvarchar(4000)"
+                  "value wider than declared width widens to 4000 instead of truncating"
+
+              Expect.equal
+                  (SqlServer.parameterSize (Some 50) StringType (Str(String('x', 80))))
+                  (Some 4000)
+                  "widens size to 4000"
+
+              Expect.equal
+                  (SqlServer.parameterTypeWithWidth (Some 0) StringType (Str ""))
+                  "nvarchar(4000)"
+                  "zero declared width falls back to 4000"
+
+              Expect.equal
+                  (SqlServer.parameterSize (Some 0) StringType (Str ""))
+                  (Some 4000)
+                  "zero declared width size falls back to 4000"
+
+              Expect.equal
+                  (SqlServer.parameterSize (Some 50) StringType (Str(String('x', 4001))))
+                  (Some -1)
+                  ">4000 falls back to -1 (max)"
+
+              Expect.equal (SqlServer.parameterSize None StringType Null) (Some 4000) "null string size is 4000"
+              Expect.equal (SqlServer.parameterSize None IntType (Int 7)) None "non-string returns None"
+              Expect.equal (SqlServer.parameterType IntType (Int 7)) "int" "non-string uses mapType"
+
+              // Actual SqlParameter binding surface (addParameter) emits Size=4000 for <=4000 / empty / null, Size=-1 only for >4000.
+              use cmd = new SqlCommand()
+              addParameter cmd "@p0" StringType (Str "web")
+              addParameter cmd "@p1" StringType (Str "")
+              addParameter cmd "@p2" StringType Null
+              addParameter cmd "@p3" StringType (Str(String('a', 4000)))
+              addParameter cmd "@p4" StringType (Str(String('a', 4001)))
+              Expect.equal cmd.Parameters["@p0"].Size 4000 "short SqlParameter.Size"
+              Expect.equal cmd.Parameters["@p1"].Size 4000 "empty SqlParameter.Size is non-zero bounded"
+              Expect.equal cmd.Parameters["@p2"].Size 4000 "null string SqlParameter.Size"
+              Expect.equal cmd.Parameters["@p3"].Size 4000 "4000-char SqlParameter.Size"
+              Expect.equal cmd.Parameters["@p4"].Size -1 "4001-char SqlParameter.Size is -1 (max)"
+
+              // SchemaTables.state composes with SqlServer.dialect without dropping bounded string parameter typing.
+              match
+                  SchemaTables.state
+                      [ { Physical = "ORDERS"
+                          Schema = "sales"
+                          Name = "ORDERS" } ]
+                      SqlServer.dialect
+              with
+              | Error e -> failtest e
+              | Ok stated ->
+                  let p =
+                      match
+                          Policy.admit
+                              Fixtures.model
+                              Kit.subject
+                              (Ref "orders")
+                              [ Filter(Binary(Eq, Col "channel", Lit(Str "web")))
+                                Limit(Slot.Lit 5, Slot.Lit 0) ]
+                      with
+                      | Ok a ->
+                          match FoldSplit.lower a stated Bindings.none with
+                          | Ok l -> l.Statement.Parameters |> List.find (fun p -> p.Type = StringType)
+                          | Error e -> failtestf "%A" e
+                      | Error e -> failtestf "%A" e
+
+                  Expect.equal p.DialectType "nvarchar(4000)" "SchemaTables.state preserves bounded parameter typing"
+
+              // PostgreSQL continues emitting text for all string lengths.
+              match
+                  Policy.admit
+                      Fixtures.model
+                      Kit.subject
+                      (Ref "orders")
+                      [ Filter(Binary(Eq, Col "channel", Lit(Str "web")))
+                        Limit(Slot.Lit 5, Slot.Lit 0) ]
+              with
+              | Ok a ->
+                  match FoldSplit.lower a PostgreSql.dialect Bindings.none with
+                  | Ok l ->
+                      let pgStr = l.Statement.Parameters |> List.find (fun p -> p.Type = StringType)
+                      Expect.equal pgStr.DialectType "text" "PostgreSQL unchanged"
+                  | Error e -> failtestf "%A" e
+              | Error e -> failtestf "%A" e
+
           // THE ARMED LEG. With a server configured it runs the kit against it and fails on any
           // unexpected difference; with none it is Pending — reported as ignored, never failed — and the
           // run's output says which it was.
@@ -816,6 +972,350 @@ let tests =
 
                              ProviderTests.schemaLegChecks SqlServer.dialect execute
                              |> List.iter (printfn "schema leg (sqlserver): %s"))
+
+                     testCase
+                         "Phase 94: live SQL Server parity for pushed semi-joins, MinGroupSize floors, and bounded nvarchar execution plan"
+                     <| fun _ ->
+                         withDatabase "fuaran_db_p94_" connectionString (fun conn ->
+                             let makeModel (floor: int) : ModelNode =
+                                 { Id = "m:p94live"
+                                   Kind =
+                                     NodeKind.Model
+                                         { Name = "p94live"
+                                           Classifications = [ "public"; "agg" ]
+                                           Recordable = [ "public" ] }
+                                   Children =
+                                     [ { Id = "s:p94live"
+                                         Kind = NodeKind.Source { Name = "p94live"; Fingerprint = None }
+                                         Children =
+                                           [ { Id = "t:facts"
+                                               Kind = NodeKind.Table { Name = "facts"; Physical = "FACTS" }
+                                               Children =
+                                                 [ { Id = "c:facts.id"
+                                                     Kind =
+                                                       NodeKind.Column(
+                                                           ColumnSpec.create "fact_id" "FACT_ID" IntType "public"
+                                                       )
+                                                     Children = [] }
+                                                   { Id = "c:facts.ent"
+                                                     Kind =
+                                                       NodeKind.Column(
+                                                           ColumnSpec.create "entity_id" "ENTITY_ID" IntType "public"
+                                                       )
+                                                     Children = [] }
+                                                   { Id = "c:facts.day"
+                                                     Kind =
+                                                       NodeKind.Column(ColumnSpec.create "day" "DAY" DateType "public")
+                                                     Children = [] }
+                                                   { Id = "c:facts.tag"
+                                                     Kind =
+                                                       NodeKind.Column(
+                                                           ColumnSpec.create "tag" "TAG" StringType "public"
+                                                       )
+                                                     Children = [] } ] }
+                                             { Id = "t:events"
+                                               Kind = NodeKind.Table { Name = "events"; Physical = "EVENTS" }
+                                               Children =
+                                                 [ { Id = "c:ev.ent"
+                                                     Kind =
+                                                       NodeKind.Column(
+                                                           ColumnSpec.create "entity_id" "ENTITY_ID" IntType "public"
+                                                       )
+                                                     Children = [] }
+                                                   { Id = "c:ev.val"
+                                                     Kind =
+                                                       NodeKind.Column(ColumnSpec.create "val" "VAL" FloatType "agg")
+                                                     Children = [] } ] } ] }
+                                       { Id = "j:facts_ev"
+                                         Kind =
+                                           NodeKind.Join
+                                               { Name = "facts_events"
+                                                 Left = "t:facts"
+                                                 Right = "t:events"
+                                                 On = [ "c:facts.ent", "c:ev.ent" ] }
+                                         Children = [] }
+                                       { Id = "l:p94live"
+                                         Kind =
+                                           NodeKind.Limit
+                                               { Name = "p94live"
+                                                 MaxRows = 100
+                                                 MaxJoins = Some 4
+                                                 MaxGroupKeys = Some 4
+                                                 MinGroupSize = Some floor
+                                                 TimeoutSeconds = Some 30 }
+                                         Children = [] } ] }
+
+                             let longStr = String('z', 4001)
+
+                             let factsTable =
+                                 { Schema =
+                                     [ Field.create "fact_id" IntType
+                                       Field.create "entity_id" IntType
+                                       Field.create "day" DateType
+                                       Field.create "tag" StringType ]
+                                   Columns =
+                                     [ Sample.column
+                                           "fact_id"
+                                           IntType
+                                           [ Int 1; Int 2; Int 3; Int 4; Int 5; Int 6; Int 7 ]
+                                       Sample.column
+                                           "entity_id"
+                                           IntType
+                                           [ Int 1; Int 1; Int 1; Int 2; Int 3; Null; Int 99 ]
+                                       Sample.column
+                                           "day"
+                                           DateType
+                                           [ Date "2026-06-02"
+                                             Date "2026-06-02"
+                                             Date "2026-06-02"
+                                             Date "2026-06-02"
+                                             Date "2026-06-02"
+                                             Date "2026-06-02"
+                                             Date "2026-06-01" ]
+                                       Sample.column
+                                           "tag"
+                                           StringType
+                                           [ Str "web"
+                                             Str ""
+                                             Str "store"
+                                             Str "web"
+                                             Str longStr
+                                             Str "web"
+                                             Str "old" ] ] }
+
+                             let eventsTable =
+                                 { Schema = [ Field.create "entity_id" IntType; Field.create "val" FloatType ]
+                                   Columns =
+                                     [ Sample.column
+                                           "entity_id"
+                                           IntType
+                                           [ Int 1
+                                             Int 1
+                                             Int 2
+                                             Int 2
+                                             Int 2
+                                             Int 2
+                                             Null
+                                             Null
+                                             Null
+                                             Null
+                                             Int 99
+                                             Int 99
+                                             Int 99
+                                             Int 99 ]
+                                       Sample.column
+                                           "val"
+                                           FloatType
+                                           [ Float 10.0
+                                             Float 20.0
+                                             Float 5.0
+                                             Float 15.0
+                                             Float 25.0
+                                             Float 35.0
+                                             Float 1.0
+                                             Float 2.0
+                                             Float 3.0
+                                             Float 4.0
+                                             Float 9.0
+                                             Float 9.0
+                                             Float 9.0
+                                             Float 9.0 ] ] }
+
+                             let host = sqlHost conn
+
+                             let physicalSeed =
+                                 Map.ofList
+                                     [ "FACTS",
+                                       { factsTable with
+                                           Schema =
+                                               [ Field.create "FACT_ID" IntType
+                                                 Field.create "ENTITY_ID" IntType
+                                                 Field.create "DAY" DateType
+                                                 Field.create "TAG" StringType ] }
+                                       "EVENTS",
+                                       { eventsTable with
+                                           Schema = [ Field.create "ENTITY_ID" IntType; Field.create "VAL" FloatType ] } ]
+
+                             match host.Seed physicalSeed with
+                             | Error e -> failtestf "seed: %s" e
+                             | Ok() -> ()
+
+                             let tables = Map.ofList [ "facts", factsTable; "events", eventsTable ]
+
+                             let aggOp: Operand =
+                                 { Name = "ev_agg"
+                                   Table = "events"
+                                   Pipeline =
+                                     [ GroupBy(
+                                           [ "entity_id" ],
+                                           [ { Name = "total_val"
+                                               Fn = Sum
+                                               Of = "val" }
+                                             { Name = "n_val"
+                                               Fn = Count
+                                               Of = "val" } ]
+                                       ) ] }
+
+                             let subject: Subject =
+                                 { Principal = "analyst"
+                                   Attributes = Map.empty
+                                   Grants =
+                                     [ { Classification = "public"
+                                         Level = GrantLevel.RowLevel }
+                                       { Classification = "agg"
+                                         Level = GrantLevel.Aggregate } ] }
+
+                             let execLive (stmt: Statement) (_: Map<string, Table>) =
+                                 match host.Execute stmt with
+                                 | Ok rows -> Ok rows
+                                 | Error(HostFailure.Refused e) -> Error e
+                                 | Error(HostFailure.Failed detail) ->
+                                     failtestf "SQL Server failed: %s\nSQL: %s" detail stmt.Text
+
+                             for floor in [ 1; 3 ] do
+                                 let m = makeModel floor
+
+                                 for kind in [ Left; Inner ] do
+                                     let pipeline =
+                                         [ Filter(Binary(Eq, Col "day", Lit(Date "2026-06-02")))
+                                           Join(Ref "ev_agg", [ "entity_id", "entity_id" ], kind)
+                                           Sort [ Slot.Lit "fact_id", Asc ]
+                                           Limit(Slot.Lit 50, Slot.Lit 0) ]
+
+                                     match Policy.admitWith m subject [ aggOp ] (Ref "facts") pipeline with
+                                     | Error r -> failtestf "admit: %s" (Policy.describe r)
+                                     | Ok admitted ->
+                                         match FoldSplit.lower admitted SqlServer.dialect Bindings.none with
+                                         | Error r -> failtestf "lower: %s" (Refusal.describe r)
+                                         | Ok l ->
+                                             let case: PlacementCase =
+                                                 { Model = m
+                                                   Source = Ref "facts"
+                                                   Pipeline = admitted.Pipeline
+                                                   Operands = admitted.Operands
+                                                   Bindings = Bindings.none
+                                                   Tables = tables }
+
+                                             match PlacementLaws.placed execLive case l with
+                                             | PlacementLaws.Answered actual ->
+                                                 Expect.equal
+                                                     actual
+                                                     (PlacementLaws.reference case)
+                                                     (sprintf
+                                                         "live SQL Server floor=%d kind=%A exact parity"
+                                                         floor
+                                                         kind)
+                                             | other -> failtestf "live unexpected %A" other
+
+                             // String length boundary round-trip on live SQL Server: "", "web", and 4001-char string.
+                             let m1 = makeModel 1
+
+                             for needle in [ ""; "web"; longStr ] do
+                                 let pipeline =
+                                     [ Filter(Binary(Eq, Col "tag", Lit(Str needle)))
+                                       Sort [ Slot.Lit "fact_id", Asc ]
+                                       Limit(Slot.Lit 50, Slot.Lit 0) ]
+
+                                 match Policy.admit m1 subject (Ref "facts") pipeline with
+                                 | Error r -> failtestf "admit str: %s" (Policy.describe r)
+                                 | Ok admitted ->
+                                     match FoldSplit.lower admitted SqlServer.dialect Bindings.none with
+                                     | Error r -> failtestf "lower str: %s" (Refusal.describe r)
+                                     | Ok l ->
+                                         let case: PlacementCase =
+                                             { Model = m1
+                                               Source = Ref "facts"
+                                               Pipeline = admitted.Pipeline
+                                               Operands = []
+                                               Bindings = Bindings.none
+                                               Tables = tables }
+
+                                         match PlacementLaws.placed execLive case l with
+                                         | PlacementLaws.Answered actual ->
+                                             Expect.equal
+                                                 actual
+                                                 (PlacementLaws.reference case)
+                                                 (sprintf "live SQL Server string len=%d parity" needle.Length)
+                                         | other -> failtestf "live str unexpected %A" other
+
+                             // Verify real SQL Server SHOWPLAN_XML on an indexed nvarchar(50) column has NO PlanAffectingConvert warning.
+                             nonQuery conn "CREATE TABLE [IDX_CODES] ([ID] int NOT NULL, [CODE] nvarchar(50) NOT NULL)"
+                             nonQuery conn "CREATE INDEX [IX_IDX_CODES_CODE] ON [IDX_CODES] ([CODE]) INCLUDE ([ID])"
+
+                             nonQuery
+                                 conn
+                                 "INSERT INTO [IDX_CODES] ([ID], [CODE]) VALUES (1, N'alpha'), (2, N'beta'), (3, N'gamma')"
+
+                             let showplan (sql: string) (ps: (string * ColumnType * Cell) list) : string =
+                                 nonQuery conn "SET STATISTICS XML ON"
+
+                                 try
+                                     use cmd = new SqlCommand(sql, conn)
+
+                                     for name, ty, cell in ps do
+                                         addParameter cmd name ty cell
+
+                                     use reader = cmd.ExecuteReader()
+                                     let plans = ResizeArray<string>()
+
+                                     let rec drain () =
+                                         while reader.Read() do
+                                             if reader.FieldCount = 1 && not (reader.IsDBNull 0) then
+                                                 let v = string (reader.GetValue 0)
+
+                                                 if v.Contains("<ShowPlanXML") then
+                                                     plans.Add v
+
+                                         if reader.NextResult() then
+                                             drain ()
+
+                                     drain ()
+                                     String.concat "\n" plans
+                                 finally
+                                     nonQuery conn "SET STATISTICS XML OFF"
+
+                             let seekPlan =
+                                 showplan
+                                     "SELECT [ID] FROM [IDX_CODES] WHERE [CODE] = @p0"
+                                     [ "@p0", StringType, Str "beta" ]
+
+                             Expect.isNonEmpty seekPlan "SHOWPLAN_XML returned a plan"
+
+                             Expect.isFalse
+                                 (seekPlan.Contains("PlanAffectingConvert"))
+                                 (sprintf "bounded nvarchar(4000) must not trigger PlanAffectingConvert:\n%s" seekPlan)
+
+                             Expect.stringContains seekPlan "Index Seek" "bounded nvarchar parameter uses Index Seek"
+
+                             Expect.stringContains
+                                 seekPlan
+                                 "nvarchar(4000)"
+                                 "plan declares bounded nvarchar(4000) parameter"
+
+                             // Also verify SHOWPLAN_XML on the pushed semi-join grouped operand query shows a Semi Join.
+                             let semiPlanPipeline =
+                                 [ Filter(Binary(Eq, Col "day", Lit(Date "2026-06-02")))
+                                   Join(Ref "ev_agg", [ "entity_id", "entity_id" ], Left)
+                                   Sort [ Slot.Lit "fact_id", Asc ]
+                                   Limit(Slot.Lit 50, Slot.Lit 0) ]
+
+                             match Policy.admitWith m1 subject [ aggOp ] (Ref "facts") semiPlanPipeline with
+                             | Error r -> failtestf "admit semi plan: %s" (Policy.describe r)
+                             | Ok admitted ->
+                                 match FoldSplit.lower admitted SqlServer.dialect Bindings.none with
+                                 | Error r -> failtestf "lower semi plan: %s" (Refusal.describe r)
+                                 | Ok l ->
+                                     let semiPlan =
+                                         showplan
+                                             l.Statement.Text
+                                             (l.Statement.Parameters |> List.map (fun p -> p.Marker, p.Type, p.Value))
+
+                                     Expect.isNonEmpty semiPlan "SHOWPLAN_XML returned a semi-join plan"
+
+                                     Expect.stringContains
+                                         semiPlan
+                                         "Semi Join"
+                                         "SQL Server compiles pushed EXISTS into a physical Semi Join")
 
                      // The falsifier: a dialect that reads a bit as a condition is caught by the engine.
                      testCase "the kit goes red over the engine for a dialect that reads a bit as a condition"

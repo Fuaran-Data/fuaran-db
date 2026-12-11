@@ -1804,4 +1804,480 @@ let tests =
                               Expect.isLessThanOrEqual
                                   (List.length rows)
                                   3
-                                  (sprintf "%s: SQL statement returned %d rows (> MaxRows=3)" label (List.length rows)) ]
+                                  (sprintf "%s: SQL statement returned %d rows (> MaxRows=3)" label (List.length rows))
+
+          testCase
+              "Phase 94: filtered 1-day fact extract LEFT JOINing two grouped operands pushes key semi-joins before GROUP BY"
+          <| fun _ ->
+              let semiModel: ModelNode =
+                  { Id = "m:semi"
+                    Kind =
+                      NodeKind.Model
+                          { Name = "semi"
+                            Classifications = [ "public" ]
+                            Recordable = [ "public" ] }
+                    Children =
+                      [ { Id = "s:semi"
+                          Kind = NodeKind.Source { Name = "semi"; Fingerprint = None }
+                          Children =
+                            [ { Id = "t:facts"
+                                Kind = NodeKind.Table { Name = "facts"; Physical = "FACTS" }
+                                Children =
+                                  [ { Id = "c:facts.id"
+                                      Kind = NodeKind.Column(ColumnSpec.create "fact_id" "FACT_ID" IntType "public")
+                                      Children = [] }
+                                    { Id = "c:facts.ent"
+                                      Kind = NodeKind.Column(ColumnSpec.create "entity_id" "ENTITY_ID" IntType "public")
+                                      Children = [] }
+                                    { Id = "c:facts.day"
+                                      Kind = NodeKind.Column(ColumnSpec.create "day" "DAY" DateType "public")
+                                      Children = [] }
+                                    { Id = "c:facts.amt"
+                                      Kind = NodeKind.Column(ColumnSpec.create "amount" "AMOUNT" FloatType "public")
+                                      Children = [] } ] }
+                              { Id = "t:events_a"
+                                Kind =
+                                  NodeKind.Table
+                                      { Name = "events_a"
+                                        Physical = "EVENTS_A" }
+                                Children =
+                                  [ { Id = "c:ea.ent"
+                                      Kind = NodeKind.Column(ColumnSpec.create "entity_id" "ENTITY_ID" IntType "public")
+                                      Children = [] }
+                                    { Id = "c:ea.score"
+                                      Kind = NodeKind.Column(ColumnSpec.create "score" "SCORE" FloatType "public")
+                                      Children = [] } ] }
+                              { Id = "t:events_b"
+                                Kind =
+                                  NodeKind.Table
+                                      { Name = "events_b"
+                                        Physical = "EVENTS_B" }
+                                Children =
+                                  [ { Id = "c:eb.ent"
+                                      Kind = NodeKind.Column(ColumnSpec.create "entity_id" "ENTITY_ID" IntType "public")
+                                      Children = [] }
+                                    { Id = "c:eb.weight"
+                                      Kind = NodeKind.Column(ColumnSpec.create "weight" "WEIGHT" FloatType "public")
+                                      Children = [] } ] } ] }
+                        { Id = "j:facts_ea"
+                          Kind =
+                            NodeKind.Join
+                                { Name = "facts_events_a"
+                                  Left = "t:facts"
+                                  Right = "t:events_a"
+                                  On = [ "c:facts.ent", "c:ea.ent" ] }
+                          Children = [] }
+                        { Id = "j:facts_eb"
+                          Kind =
+                            NodeKind.Join
+                                { Name = "facts_events_b"
+                                  Left = "t:facts"
+                                  Right = "t:events_b"
+                                  On = [ "c:facts.ent", "c:eb.ent" ] }
+                          Children = [] }
+                        { Id = "l:semi"
+                          Kind =
+                            NodeKind.Limit
+                                { Name = "semi"
+                                  MaxRows = 100
+                                  MaxJoins = Some 4
+                                  MaxGroupKeys = Some 4
+                                  MinGroupSize = Some 1
+                                  TimeoutSeconds = Some 30 }
+                          Children = [] } ] }
+
+              let opA: Operand =
+                  { Name = "agg_a"
+                    Table = "events_a"
+                    Pipeline =
+                      [ GroupBy(
+                            [ "entity_id" ],
+                            [ { Name = "max_score"
+                                Fn = Max
+                                Of = "score" } ]
+                        ) ] }
+
+              let opB: Operand =
+                  { Name = "agg_b"
+                    Table = "events_b"
+                    Pipeline =
+                      [ GroupBy(
+                            [ "entity_id" ],
+                            [ { Name = "sum_weight"
+                                Fn = Sum
+                                Of = "weight" } ]
+                        ) ] }
+
+              let pipeline =
+                  [ Filter(Binary(Eq, Col "day", Lit(Date "2026-06-02")))
+                    Join(Ref "agg_a", [ "entity_id", "entity_id" ], Left)
+                    Join(Ref "agg_b", [ "entity_id", "entity_id" ], Left)
+                    Limit(Slot.Lit 50, Slot.Lit 0) ]
+
+              let subject: Subject =
+                  { Principal = "analyst"
+                    Attributes = Map.empty
+                    Grants =
+                      [ { Classification = "public"
+                          Level = GrantLevel.RowLevel } ] }
+
+              match Policy.admitWith semiModel subject [ opA; opB ] (Ref "facts") pipeline with
+              | Error r -> failtestf "admit: %s" (Policy.describe r)
+              | Ok admitted ->
+                  match FoldSplit.lower admitted SqlServer.dialect Bindings.none with
+                  | Error r -> failtestf "lower: %s" (Refusal.describe r)
+                  | Ok l ->
+                      let sql = l.Statement.Text
+                      Expect.stringStarts sql "WITH " "uses a CTE chain to share the filtered outer source"
+
+                      let existsMatches =
+                          System.Text.RegularExpressions.Regex.Matches(
+                              sql,
+                              @"WHERE EXISTS \(SELECT 1 FROM \[t\d+\] WHERE "
+                          )
+
+                      Expect.equal
+                          existsMatches.Count
+                          2
+                          (sprintf
+                              "expected 2 pushed semi-joins (one per grouped operand), got %d in:\n%s"
+                              existsMatches.Count
+                              sql)
+
+                      let firstGroupBy = sql.IndexOf("GROUP BY", System.StringComparison.Ordinal)
+                      let firstExists = sql.IndexOf("WHERE EXISTS", System.StringComparison.Ordinal)
+                      Expect.isGreaterThan firstExists 0 "EXISTS present"
+                      Expect.isLessThan firstExists firstGroupBy "semi-join scopes operand scan before GROUP BY"
+
+                      // Both operands must share the SAME outer filtered CTE (O(K), not nested O(2^K)).
+                      let targets =
+                          [ for m in existsMatches ->
+                                System.Text.RegularExpressions.Regex.Match(m.Value, @"\[t\d+\]").Value ]
+
+                      Expect.equal
+                          (targets |> List.distinct |> List.length)
+                          1
+                          (sprintf "both grouped operands must semi-join against the same outer CTE, got %A" targets)
+
+                      Expect.isNone
+                          (PlacementLaws.requestTextIn SqlServer.dialect semiModel l.Statement)
+                          "single-occurrence parameters and no request text"
+
+          testCase
+              "Phase 94: differential parity across LEFT/INNER/SEMI/ANTI joins, NULL keys, duplicate left keys, missing right groups, and MinGroupSize 1 vs 3"
+          <| fun _ ->
+              let makeModel (floor: int) : ModelNode =
+                  { Id = "m:p94"
+                    Kind =
+                      NodeKind.Model
+                          { Name = "p94"
+                            Classifications = [ "public"; "agg" ]
+                            Recordable = [ "public" ] }
+                    Children =
+                      [ { Id = "s:p94"
+                          Kind = NodeKind.Source { Name = "p94"; Fingerprint = None }
+                          Children =
+                            [ { Id = "t:facts"
+                                Kind = NodeKind.Table { Name = "facts"; Physical = "FACTS" }
+                                Children =
+                                  [ { Id = "c:facts.id"
+                                      Kind = NodeKind.Column(ColumnSpec.create "fact_id" "FACT_ID" IntType "public")
+                                      Children = [] }
+                                    { Id = "c:facts.ent"
+                                      Kind = NodeKind.Column(ColumnSpec.create "entity_id" "ENTITY_ID" IntType "public")
+                                      Children = [] }
+                                    { Id = "c:facts.day"
+                                      Kind = NodeKind.Column(ColumnSpec.create "day" "DAY" DateType "public")
+                                      Children = [] } ] }
+                              { Id = "t:events"
+                                Kind = NodeKind.Table { Name = "events"; Physical = "EVENTS" }
+                                Children =
+                                  [ { Id = "c:ev.ent"
+                                      Kind = NodeKind.Column(ColumnSpec.create "entity_id" "ENTITY_ID" IntType "public")
+                                      Children = [] }
+                                    { Id = "c:ev.val"
+                                      Kind = NodeKind.Column(ColumnSpec.create "val" "VAL" FloatType "agg")
+                                      Children = [] } ] } ] }
+                        { Id = "j:facts_ev"
+                          Kind =
+                            NodeKind.Join
+                                { Name = "facts_events"
+                                  Left = "t:facts"
+                                  Right = "t:events"
+                                  On = [ "c:facts.ent", "c:ev.ent" ] }
+                          Children = [] }
+                        { Id = "l:p94"
+                          Kind =
+                            NodeKind.Limit
+                                { Name = "p94"
+                                  MaxRows = 100
+                                  MaxJoins = Some 4
+                                  MaxGroupKeys = Some 4
+                                  MinGroupSize = Some floor
+                                  TimeoutSeconds = Some 30 }
+                          Children = [] } ] }
+
+              // Dataset covers:
+              // - entity_id = 1: 3 duplicate rows on left (same day), 2 rows on right -> suppressed at MinGroupSize = 3, kept at 1
+              // - entity_id = 2: 1 row on left, 4 rows on right -> kept at both floors
+              // - entity_id = 3: 1 row on left, 0 rows on right (missing right group)
+              // - entity_id = NULL: 1 row on left AND 5 rows on right with NULL key -> never matches
+              // - entity_id = 99: off-day row on left, 6 rows on right -> scoped out by 1-day semi-join
+              let factsTable =
+                  { Schema =
+                      [ Field.create "fact_id" IntType
+                        Field.create "entity_id" IntType
+                        Field.create "day" DateType ]
+                    Columns =
+                      [ Sample.column "fact_id" IntType [ Int 1; Int 2; Int 3; Int 4; Int 5; Int 6; Int 7 ]
+                        Sample.column "entity_id" IntType [ Int 1; Int 1; Int 1; Int 2; Int 3; Null; Int 99 ]
+                        Sample.column
+                            "day"
+                            DateType
+                            [ Date "2026-06-02"
+                              Date "2026-06-02"
+                              Date "2026-06-02"
+                              Date "2026-06-02"
+                              Date "2026-06-02"
+                              Date "2026-06-02"
+                              Date "2026-06-01" ] ] }
+
+              let eventsTable =
+                  { Schema = [ Field.create "entity_id" IntType; Field.create "val" FloatType ]
+                    Columns =
+                      [ Sample.column
+                            "entity_id"
+                            IntType
+                            [ Int 1
+                              Int 1
+                              Int 2
+                              Int 2
+                              Int 2
+                              Int 2
+                              Null
+                              Null
+                              Null
+                              Null
+                              Null
+                              Int 99
+                              Int 99
+                              Int 99
+                              Int 99
+                              Int 99
+                              Int 99 ]
+                        Sample.column
+                            "val"
+                            FloatType
+                            [ Float 10.0
+                              Float 20.0
+                              Float 5.0
+                              Float 15.0
+                              Float 25.0
+                              Float 35.0
+                              Float 1.0
+                              Float 2.0
+                              Float 3.0
+                              Float 4.0
+                              Float 5.0
+                              Float 9.0
+                              Float 9.0
+                              Float 9.0
+                              Float 9.0
+                              Float 9.0
+                              Float 9.0 ] ] }
+
+              let tables = Map.ofList [ "facts", factsTable; "events", eventsTable ]
+
+              let aggOp: Operand =
+                  { Name = "ev_agg"
+                    Table = "events"
+                    Pipeline =
+                      [ GroupBy(
+                            [ "entity_id" ],
+                            [ { Name = "total_val"
+                                Fn = Sum
+                                Of = "val" }
+                              { Name = "n_val"
+                                Fn = Count
+                                Of = "val" } ]
+                        ) ] }
+
+              let subject: Subject =
+                  { Principal = "analyst"
+                    Attributes = Map.empty
+                    Grants =
+                      [ { Classification = "public"
+                          Level = GrantLevel.RowLevel }
+                        { Classification = "agg"
+                          Level = GrantLevel.Aggregate } ] }
+
+              for floor in [ 1; 3 ] do
+                  let m = makeModel floor
+
+                  for kind in [ Left; Inner; Semi; Anti ] do
+                      let pipeline =
+                          [ Filter(Binary(Eq, Col "day", Lit(Date "2026-06-02")))
+                            Join(Ref "ev_agg", [ "entity_id", "entity_id" ], kind)
+                            Sort [ Slot.Lit "fact_id", Asc ]
+                            Limit(Slot.Lit 50, Slot.Lit 0) ]
+
+                      match Policy.admitWith m subject [ aggOp ] (Ref "facts") pipeline with
+                      | Error r -> failtestf "floor=%d kind=%A admit: %s" floor kind (Policy.describe r)
+                      | Ok admitted ->
+                          for dialect in [ SqlServer.dialect; PostgreSql.dialect; ReferenceDialect.dialect ] do
+                              match FoldSplit.lower admitted dialect Bindings.none with
+                              | Error r -> failtestf "floor=%d kind=%A lower: %s" floor kind (Refusal.describe r)
+                              | Ok l ->
+                                  Expect.isNone l.Split.Boundary "all steps lower"
+                                  Expect.stringStarts l.Statement.Text "WITH " "CTE emitted"
+
+                                  Expect.stringContains
+                                      l.Statement.Text
+                                      "WHERE EXISTS (SELECT 1 FROM "
+                                      "semi-join pushed into grouped operand"
+
+                                  Expect.isNone
+                                      (PlacementLaws.requestTextIn dialect m l.Statement)
+                                      "no request text and single-occurrence parameters"
+
+                                  let case: PlacementCase =
+                                      { Model = m
+                                        Source = Ref "facts"
+                                        Pipeline = admitted.Pipeline
+                                        Operands = admitted.Operands
+                                        Bindings = Bindings.none
+                                        Tables = tables }
+
+                                  match PlacementLaws.placed ReferenceDialect.execute case l with
+                                  | PlacementLaws.Answered actual ->
+                                      Expect.equal
+                                          actual
+                                          (PlacementLaws.reference case)
+                                          (sprintf "floor=%d kind=%A dialect=%s exact parity" floor kind dialect.Name)
+                                  | other -> failtestf "unexpected placement %A" other
+
+          testCase
+              "Phase 94: uncovered groupings, keyless aggregates, derived keys, and RIGHT/FULL joins never receive semi-join pushdown"
+          <| fun _ ->
+              let col alias name ty =
+                  { Alias = alias
+                    Field = Field.create name ty }
+
+              let leftScan = Relation.Scan("FACTS", [ "ENTITY_ID", col "c1" "entity_id" IntType ])
+
+              let rightScan =
+                  Relation.Scan(
+                      "EVENTS",
+                      [ "ENTITY_ID", col "c2" "entity_id" IntType
+                        "BUCKET", col "c3" "bucket" IntType
+                        "VAL", col "c4" "val" FloatType ]
+                  )
+
+              let sumOut = col "c5" "total" FloatType
+
+              // 1. Uncovered grouping: GROUP BY (c2, c3) joined only on (c1 = c2) -> must NOT push semi-join.
+              let partialAgg =
+                  Relation.Aggregate(
+                      rightScan,
+                      [ "c2", col "c2" "entity_id" IntType; "c3", col "c3" "bucket" IntType ],
+                      [ Sum, "c4", sumOut ],
+                      false
+                  )
+
+              let partialJoin =
+                  Relation.Join(
+                      leftScan,
+                      partialAgg,
+                      Left,
+                      [ "c1", "c2" ],
+                      [ Pick.Left "c1", col "c1" "entity_id" IntType; Pick.Right "c5", sumOut ]
+                  )
+
+              let partialSql = Render.text SqlServer.dialect [] partialJoin
+              Expect.isFalse (partialSql.Contains("WHERE EXISTS")) "uncovered partial-key grouping stays untouched"
+
+              // 2. Keyless aggregate: GROUP BY () -> must NOT push semi-join.
+              let keylessAgg = Relation.Aggregate(rightScan, [], [ Sum, "c4", sumOut ], true)
+
+              let keylessJoin =
+                  Relation.Join(
+                      leftScan,
+                      keylessAgg,
+                      Left,
+                      [ "c1", "c5" ],
+                      [ Pick.Left "c1", col "c1" "entity_id" IntType; Pick.Right "c5", sumOut ]
+                  )
+
+              let keylessSql = Render.text SqlServer.dialect [] keylessJoin
+              Expect.isFalse (keylessSql.Contains("WHERE EXISTS")) "keyless aggregate stays untouched"
+
+              // 3. Derived grouping key: key computed via Derive (not traceable to Scan) -> must NOT push semi-join.
+              let derivedKey = col "c6" "shifted" IntType
+
+              let derivedRel =
+                  Relation.Derive(
+                      rightScan,
+                      [ Scalar.Operator(Add, Scalar.Column "c2", Scalar.Parameter 0), derivedKey
+                        Scalar.Column "c4", col "c4" "val" FloatType ]
+                  )
+
+              let derivedAgg =
+                  Relation.Aggregate(derivedRel, [ "c6", derivedKey ], [ Sum, "c4", sumOut ], false)
+
+              let derivedJoin =
+                  Relation.Join(
+                      leftScan,
+                      derivedAgg,
+                      Left,
+                      [ "c1", "c6" ],
+                      [ Pick.Left "c1", col "c1" "entity_id" IntType; Pick.Right "c5", sumOut ]
+                  )
+
+              let derivedSql = Render.text SqlServer.dialect [ IntType ] derivedJoin
+              Expect.isFalse (derivedSql.Contains("WHERE EXISTS")) "derived grouping key stays untouched"
+
+              // 4. RIGHT JOIN and FULL OUTER JOIN over covered grouping -> must NOT push semi-join (would drop unmatched right groups).
+              let coveredAgg =
+                  Relation.Aggregate(rightScan, [ "c2", col "c2" "entity_id" IntType ], [ Sum, "c4", sumOut ], false)
+
+              for outerKind in [ Right; Outer ] do
+                  let outerJoin =
+                      Relation.Join(
+                          leftScan,
+                          coveredAgg,
+                          outerKind,
+                          [ "c1", "c2" ],
+                          [ Pick.Left "c1", col "c1" "entity_id" IntType; Pick.Right "c5", sumOut ]
+                      )
+
+                  let outerSql = Render.text SqlServer.dialect [] outerJoin
+
+                  Expect.isFalse
+                      (outerSql.Contains("WHERE EXISTS"))
+                      (sprintf "%A join must not push semi-join into right operand" outerKind)
+
+              // 5. Composite covered keys: GROUP BY (c2, c3) joined on (c1 = c2 AND c7 = c3) -> DOES push composite semi-join!
+              let leftComposite =
+                  Relation.Scan(
+                      "FACTS",
+                      [ "ENTITY_ID", col "c1" "entity_id" IntType
+                        "BUCKET", col "c7" "bucket" IntType ]
+                  )
+
+              let compositeJoin =
+                  Relation.Join(
+                      leftComposite,
+                      partialAgg,
+                      Left,
+                      [ "c1", "c2"; "c7", "c3" ],
+                      [ Pick.Left "c1", col "c1" "entity_id" IntType; Pick.Right "c5", sumOut ]
+                  )
+
+              let compositeSql = Render.text SqlServer.dialect [] compositeJoin
+
+              Expect.stringContains
+                  compositeSql
+                  "WHERE EXISTS (SELECT 1 FROM [t1] WHERE "
+                  "composite covered keys push semi-join"
+
+              Expect.stringContains compositeSql " AND " "composite semi-join compares both keys" ]

@@ -145,6 +145,43 @@ module SchemaTables =
             | None -> s.Quote physical
         | _ -> d.QuoteIdentifier physical
 
+/// A dialect's type map carrying value-aware parameter typing (DECISIONS.md D28). It IS the dialect's
+/// `MapType`: called on a `ColumnType`, it answers the dialect's column type as before; read through
+/// `ParameterTypes.forValue`, it answers the engine type for a bound parameter value without adding a
+/// member to the `Dialect` record.
+[<Sealed>]
+type ValueTypeMap internal (mapType: ColumnType -> string, mapParameter: ColumnType -> Cell -> string) =
+    inherit FSharpFunc<ColumnType, string>()
+
+    /// The dialect's own column type map.
+    member _.MapType: ColumnType -> string = mapType
+
+    /// The dialect's parameter type map for a column type and bound cell.
+    member _.MapParameter: ColumnType -> Cell -> string = mapParameter
+
+    override _.Invoke(ty: ColumnType) : string = mapType ty
+
+/// Value-aware parameter typing over any dialect value (DECISIONS.md D28).
+[<RequireQualifiedAccess>]
+module ParameterTypes =
+
+    /// `d`, with bound parameter types decided by `mapParameter` when `forValue` reads them. Calling
+    /// `d.MapType ty` directly keeps the dialect's column type map unchanged.
+    let withValue (mapParameter: ColumnType -> Cell -> string) (d: Dialect) : Dialect =
+        let baseMap =
+            match box d.MapType with
+            | :? ValueTypeMap as v -> v.MapType
+            | _ -> d.MapType
+
+        { d with
+            MapType = unbox<ColumnType -> string> (box (ValueTypeMap(baseMap, mapParameter))) }
+
+    /// The engine type name for a parameter of column type `ty` bound to `value`.
+    let forValue (d: Dialect) (ty: ColumnType) (value: Cell) : string =
+        match box d.MapType with
+        | :? ValueTypeMap as v -> v.MapParameter ty value
+        | _ -> d.MapType ty
+
 /// Rendering a statement's abstract form through a dialect: nested selects, one per relation.
 [<RequireQualifiedAccess>]
 module Render =
@@ -159,7 +196,114 @@ module Render =
         | Semi
         | Anti -> "INNER JOIN"
 
-    /// The text of one relation, delegating sub-relation placement to `place` (inline derived table or
+    /// Trace join equality pairs `(leftKeyAlias, rightKeyAlias)` down through a grouped operand relation
+    /// `right` to its base `Scan`, returning `Some scanPairs` ONLY when:
+    ///   1. `kind` discards unmatched right-hand rows (`Inner`, `Left`, `Semi`, `Anti` — never `Right`/`Outer`),
+    ///   2. `on` is non-empty,
+    ///   3. `right` ends in a keyed `Aggregate` (under zero or more `Where`/`Select` steps) whose `GROUP BY`
+    ///      keys are non-empty and covered by (equal to) `on`'s right-side equality keys, so restricting which
+    ///      groups are computed cannot alter any matching group's contributor count or `MinGroupSize` floor
+    ///      (DECISIONS.md D28),
+    ///   4. every tracked join key flows unchanged from the base `Scan` through any inner `Where`, `Select`,
+    ///      pass-through `Derive`, or key-preserving `Aggregate` (with no nested `Join` or `Ordered`).
+    let private trySemiJoinScanPairs
+        (kind: JoinKind)
+        (on: (string * string) list)
+        (right: Relation)
+        : (string * string) list option =
+        match kind with
+        | Right
+        | Outer -> None
+        | Inner
+        | Left
+        | Semi
+        | Anti ->
+            if List.isEmpty on then
+                None
+            else
+                let rec walk (seenOuterAgg: bool) (pairs: (string * string) list) (r: Relation) =
+                    match r with
+                    | Relation.Scan(_, columns) ->
+                        if not seenOuterAgg then
+                            None
+                        else
+                            let scanAliases = columns |> List.map (fun (_, o) -> o.Alias) |> Set.ofList
+
+                            if pairs |> List.forall (fun (_, ra) -> Set.contains ra scanAliases) then
+                                Some pairs
+                            else
+                                None
+                    | Relation.Where(input, _) -> walk seenOuterAgg pairs input
+                    | Relation.Select(input, columns) ->
+                        let mapOut = columns |> List.map (fun (src, o) -> o.Alias, src) |> Map.ofList
+
+                        let mapped =
+                            pairs
+                            |> List.map (fun (la, ra) -> Map.tryFind ra mapOut |> Option.map (fun src -> la, src))
+
+                        if mapped |> List.forall Option.isSome then
+                            walk seenOuterAgg (mapped |> List.map Option.get) input
+                        else
+                            None
+                    | Relation.Derive(input, columns) ->
+                        if not seenOuterAgg then
+                            None
+                        else
+                            let passThrough =
+                                columns
+                                |> List.choose (fun (s, o) ->
+                                    match s with
+                                    | Scalar.Column src -> Some(o.Alias, src)
+                                    | _ -> None)
+                                |> Map.ofList
+
+                            let mapped =
+                                pairs
+                                |> List.map (fun (la, ra) ->
+                                    Map.tryFind ra passThrough |> Option.map (fun src -> la, src))
+
+                            if mapped |> List.forall Option.isSome then
+                                walk true (mapped |> List.map Option.get) input
+                            else
+                                None
+                    | Relation.Aggregate(input, keys, _, _) ->
+                        if List.isEmpty keys then
+                            None
+                        else
+                            let keyOutSet = keys |> List.map (fun (_, o) -> o.Alias) |> Set.ofList
+                            let keyMap = keys |> List.map (fun (src, o) -> o.Alias, src) |> Map.ofList
+                            let rightSet = pairs |> List.map snd |> Set.ofList
+
+                            let covered =
+                                if not seenOuterAgg then
+                                    keyOutSet = rightSet
+                                else
+                                    Set.isSubset rightSet keyOutSet
+
+                            if not covered then
+                                None
+                            else
+                                let mapped = pairs |> List.map (fun (la, ra) -> la, Map.find ra keyMap)
+                                walk true mapped input
+                    | Relation.Join _
+                    | Relation.Ordered _ -> None
+
+                walk false on right
+
+    let rec private hasPushableGroupedJoin (r: Relation) : bool =
+        match r with
+        | Relation.Scan _ -> false
+        | Relation.Where(input, _)
+        | Relation.Select(input, _)
+        | Relation.Derive(input, _)
+        | Relation.Aggregate(input, _, _, _)
+        | Relation.Ordered(input, _, _, _) -> hasPushableGroupedJoin input
+        | Relation.Join(left, right, kind, on, _) ->
+            Option.isSome (trySemiJoinScanPairs kind on right)
+            || hasPushableGroupedJoin left
+            || hasPushableGroupedJoin right
+
+    /// The text of one relation, delegating sub-relation placement to `from` (inline derived table or
     /// top-level CTE reference). `marker` spells the parameter at an ordinal, read as its type.
     let private renderWith
         (d: Dialect)
@@ -170,6 +314,24 @@ module Render =
         : string =
         let q = d.QuoteIdentifier
         let ctes = ResizeArray<string * string>()
+        // Maps a CTE alias produced by a grouped-operand join (or a pass-through Select over one) back to
+        // its outer left CTE alias and column mapping so chained grouped operands all semi-join directly
+        // against the filtered outer source rather than nesting CTEs O(2^K) (DECISIONS.md D28).
+        let cteSources =
+            System.Collections.Generic.Dictionary<string, string * Map<string, string>>()
+
+        let rec resolveSemiSource (cteAlias: string) (pairs: (string * string) list) =
+            match cteSources.TryGetValue cteAlias with
+            | true, (parentAlias, colMap) ->
+                let lifted =
+                    pairs
+                    |> List.map (fun (la, ra) -> Map.tryFind la colMap |> Option.map (fun parentCol -> parentCol, ra))
+
+                if lifted |> List.forall Option.isSome then
+                    resolveSemiSource parentAlias (lifted |> List.map Option.get)
+                else
+                    cteAlias, pairs
+            | false, _ -> cteAlias, pairs
 
         // A scalar is rendered in one of two positions: as a CONDITION (a `WHERE`, a `CASE` branch's
         // test, a logical operator's operand) or as a VALUE (everywhere else). A form that yields a
@@ -242,49 +404,95 @@ module Render =
         let columnsOf (input: Relation) =
             Relation.outputs input |> List.map (fun o -> q o.Alias) |> String.concat ", "
 
-        let rec from (input: Relation) : string * string =
+        let rec from (semiScope: (string * (string * string) list) option) (input: Relation) : string * string =
             if useCte then
-                let body = bodyOf input
+                let body, sourceInfo = bodyOf semiScope input
                 let alias = next ()
                 ctes.Add(alias, body)
+
+                match sourceInfo with
+                | Some info -> cteSources[alias] <- info
+                | None -> ()
+
                 q alias, alias
             else
                 let alias = next ()
-                "(" + bodyOf input + ") AS " + q alias, alias
+                let body, _ = bodyOf semiScope input
+                "(" + body + ") AS " + q alias, alias
 
-        and bodyOf (r: Relation) : string =
+        and bodyOf
+            (semiScope: (string * (string * string) list) option)
+            (r: Relation)
+            : string * (string * Map<string, string>) option =
             match r with
             | Relation.Scan(table, columns) ->
-                "SELECT "
-                + (columns
-                   |> List.map (fun (p, o) -> d.ReadValue o.Type (q p) + " AS " + q o.Alias)
-                   |> String.concat ", ")
-                + " FROM "
-                + SchemaTables.quoteTable d table
+                let scanSql =
+                    "SELECT "
+                    + (columns
+                       |> List.map (fun (p, o) -> d.ReadValue o.Type (q p) + " AS " + q o.Alias)
+                       |> String.concat ", ")
+                    + " FROM "
+                    + SchemaTables.quoteTable d table
+
+                match semiScope with
+                | None -> scanSql, None
+                | Some(leftCteAlias, scanPairs) ->
+                    let scanAlias = next ()
+                    ctes.Add(scanAlias, scanSql)
+
+                    let cond =
+                        scanPairs
+                        |> List.map (fun (la, sa) -> q leftCteAlias + "." + q la + " = " + q scanAlias + "." + q sa)
+                        |> String.concat " AND "
+
+                    "SELECT "
+                    + (columns |> List.map (fun (_, o) -> q o.Alias) |> String.concat ", ")
+                    + " FROM "
+                    + q scanAlias
+                    + " WHERE EXISTS (SELECT 1 FROM "
+                    + q leftCteAlias
+                    + " WHERE "
+                    + cond
+                    + ")",
+                    None
             | Relation.Where(input, predicate) ->
-                let src, _ = from input
-                "SELECT " + columnsOf input + " FROM " + src + " WHERE " + condition predicate
+                let src, _ = from semiScope input
+                "SELECT " + columnsOf input + " FROM " + src + " WHERE " + condition predicate, None
             | Relation.Select(input, columns) ->
-                let src, _ = from input
+                let src, inAlias = from semiScope input
+
+                let sourceInfo =
+                    if useCte && cteSources.ContainsKey inAlias then
+                        let colMap = columns |> List.map (fun (a, o) -> o.Alias, a) |> Map.ofList
+                        Some(inAlias, colMap)
+                    else
+                        None
 
                 "SELECT "
                 + (columns
                    |> List.map (fun (a, o) -> q a + " AS " + q o.Alias)
                    |> String.concat ", ")
                 + " FROM "
-                + src
+                + src,
+                sourceInfo
             | Relation.Derive(input, columns) ->
-                let src, _ = from input
+                let src, _ = from semiScope input
 
                 "SELECT "
                 + (columns
                    |> List.map (fun (s, o) -> value s + " AS " + q o.Alias)
                    |> String.concat ", ")
                 + " FROM "
-                + src
+                + src,
+                None
             | Relation.Join(left, right, kind, on, columns) ->
-                let lsrc, la = from left
-                let rsrc, ra = from right
+                let lsrc, la = from None left
+                let pushed = if useCte then trySemiJoinScanPairs kind on right else None
+
+                let rightScope =
+                    pushed |> Option.map (fun scanPairs -> resolveSemiSource la scanPairs)
+
+                let rsrc, ra = from rightScope right
 
                 let cond =
                     on
@@ -299,36 +507,53 @@ module Render =
                         | Pick.Right a -> q ra + "." + q a + " AS " + q o.Alias)
                     |> String.concat ", "
 
-                match kind with
-                | Semi
-                | Anti ->
-                    "SELECT "
-                    + picked
-                    + " FROM "
-                    + lsrc
-                    + " WHERE "
-                    + (if kind = Anti then "NOT " else "")
-                    + "EXISTS (SELECT 1 FROM "
-                    + rsrc
-                    + " WHERE "
-                    + cond
-                    + ")"
-                | Inner
-                | Left
-                | Right
-                | Outer ->
-                    "SELECT "
-                    + picked
-                    + " FROM "
-                    + lsrc
-                    + " "
-                    + joinKeyword kind
-                    + " "
-                    + rsrc
-                    + " ON "
-                    + cond
+                let sourceInfo =
+                    match pushed with
+                    | Some _ ->
+                        let leftColMap =
+                            columns
+                            |> List.choose (fun (p, o) ->
+                                match p with
+                                | Pick.Left a -> Some(o.Alias, a)
+                                | Pick.Right _ -> None)
+                            |> Map.ofList
+
+                        Some(la, leftColMap)
+                    | None -> None
+
+                let sql =
+                    match kind with
+                    | Semi
+                    | Anti ->
+                        "SELECT "
+                        + picked
+                        + " FROM "
+                        + lsrc
+                        + " WHERE "
+                        + (if kind = Anti then "NOT " else "")
+                        + "EXISTS (SELECT 1 FROM "
+                        + rsrc
+                        + " WHERE "
+                        + cond
+                        + ")"
+                    | Inner
+                    | Left
+                    | Right
+                    | Outer ->
+                        "SELECT "
+                        + picked
+                        + " FROM "
+                        + lsrc
+                        + " "
+                        + joinKeyword kind
+                        + " "
+                        + rsrc
+                        + " ON "
+                        + cond
+
+                sql, sourceInfo
             | Relation.Aggregate(input, keys, aggregates, nonEmpty) ->
-                let src, _ = from input
+                let src, _ = from semiScope input
 
                 let typeOf (a: string) =
                     (Relation.outputs input |> List.find (fun o -> o.Alias = a)).Type
@@ -346,18 +571,20 @@ module Render =
                        ""
                    else
                        " GROUP BY " + (keys |> List.map (fun (a, _) -> q a) |> String.concat ", "))
-                + (if nonEmpty then " HAVING COUNT(*) > 0" else "")
+                + (if nonEmpty then " HAVING COUNT(*) > 0" else ""),
+                None
             | Relation.Ordered(input, keys, limit, offset) ->
-                let src, _ = from input
+                let src, _ = from semiScope input
 
                 "SELECT "
                 + columnsOf input
                 + " FROM "
                 + src
                 + " "
-                + d.RenderPaging (keys |> List.map (fun (a, dir) -> q a, dir)) (marker limit) (marker offset)
+                + d.RenderPaging (keys |> List.map (fun (a, dir) -> q a, dir)) (marker limit) (marker offset),
+                None
 
-        let finalSelect = bodyOf root
+        let finalSelect, _ = bodyOf None root
 
         if ctes.Count = 0 then
             finalSelect
@@ -399,4 +626,4 @@ module Render =
             else
                 m
 
-        renderWith d marker (relationDepth form > 8) next form
+        renderWith d marker (relationDepth form > 8 || hasPushableGroupedJoin form) next form

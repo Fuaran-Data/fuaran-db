@@ -1,5 +1,74 @@
 # Fuaran.DB — decisions (newest first)
 
+## 2026-12-11 — D28: Target-key CTE semi-join pushdown for grouped operands and bounded T-SQL string parameters (Phase 94)
+
+Two SQL Server execution-plan hazards remained in lowered T-SQL on large warehouse tables:
+
+- A filtered outer query joining one or more grouped `Operand` subqueries (`LEFT JOIN`, `INNER JOIN`, `SEMI`, `ANTI`)
+  rendered each grouped operand as an independent unfiltered `GROUP BY` over its full base table, forcing SQL Server
+  to scan and aggregate multi-million-row historical tables even when the outer query was restricted to a single day
+  or a handful of keys.
+- `SqlServer.mapType StringType` returned `"nvarchar(max)"` unconditionally, `FoldSplit` populated
+  `Parameter.DialectType` solely from `dialect.MapType ty`, and `SqlServer` offered no size/type helper for bound
+  cells — so hosts bound every short string literal or predicate with `Size = -1` (`nvarchar(max)`), causing
+  `CONVERT_IMPLICIT` plan warnings (`PlanAffectingConvert`) and preventing index seeks over `varchar(N)` /
+  `nvarchar(N)` columns.
+
+Three rulings; D4.4, D8, D16 and D27 are amended in place. All public additions are additive in the `0.7.0` draft slot.
+
+1. **Sound target-key CTE semi-join pushdown for grouped operands (`Render.text` in `Dialect.fs`).**
+   - *Soundness theorem.* Let $L$ be the outer (left) relation with equi-join key columns $l_1, \dots, l_m$, and let
+     $R = P_R(T)$ be a grouped operand over base table $T$ joined to $L$ by $L.l_i = R.r_i$ under join kind
+     $k \in \{\text{Inner}, \text{Left}, \text{Semi}, \text{Anti}\}$. Define the non-null outer key set
+     $K(L) = \{ (v_1, \dots, v_m) \mid \exists \text{row} \in L,\; \forall i,\; \text{row}[l_i] = v_i \neq \text{NULL} \}$.
+     Suppose:
+     1. $R$'s outermost `Relation.Aggregate` has non-empty `GROUP BY` keys $G$ that are **covered by** (equal to) the
+        join's right-side equality keys $\{r_1, \dots, r_m\}$ (only `Where` and `Select` may wrap that `Aggregate`), and
+     2. every join key $r_i$ traces unchanged back to a scanned column $s_i$ of $T$ through only row-local `Where`,
+        `Select`, pass-through `Derive` (`Scalar.Column`), or earlier `Aggregate` steps that preserve every tracked
+        join key as a grouping key (with no nested `Join` or `Ordered`).
+     Then $P_R$ is partition-separable on $(s_1, \dots, s_m)$: for every key tuple $g \in K(L)$, restricting $T$ by
+     the semi-join $\exists \text{row} \in L: \bigwedge_i \text{row}[l_i] = T.s_i$ retains **every** input row of $T$
+     belonging to group $g$ **at most once** (unlike an inner join, `EXISTS` never duplicates rows when $L$ holds
+     repeated keys). Consequently every aggregate and every `Policy` `MinGroupSize` contributor count
+     (`COUNT(o) >= MinGroupSize` / `= 0`, including sparse conditional counts from D21/D26) evaluates to the exact
+     same value and keep/drop verdict for every $g \in K(L)$. Every group $g \notin K(L)$ (including any group with a
+     `NULL` key) cannot match any row of $L$ under SQL `=`, and $k \notin \{\text{Right}, \text{Outer}\}$ discards
+     unmatched right-hand rows; therefore $L \bowtie_k P_R(T) = L \bowtie_k P_R(T \ltimes L)$ identically across
+     `LEFT JOIN`, `INNER JOIN`, `SEMI`, `ANTI`, `NULL` keys, missing right-hand groups, `MinGroupSize = 1` and
+     `MinGroupSize > 1`.
+   - *Exact boundary (what stays untouched).* Partial-key / uncovered groupings ($G \not\subseteq \{r_1,\dots,r_m\}$,
+     where restricting a subset of keys or filtering on a non-key could alter group membership or contributor counts),
+     keyless aggregates ($G = \emptyset$), derived grouping keys not traceable to `Scan`, and `RIGHT`/`FULL OUTER`
+     joins never receive semi-join pushdown.
+   - *Linear CTE sharing and single-occurrence parameters.* Pushing the semi-join inside `Render.text` via top-level
+     `WITH` CTEs keeps the closed `Relation` union untouched, evaluates the outer CTE once with every parameter
+     ordinal referenced exactly once in order (`PlacementLaws.requestTextIn`), applies `d.ReadValue` on the scan CTE
+     before `EXISTS` so collation rules (PostgreSQL `COLLATE "C"`) stay identical, and resolves chained grouped-operand
+     joins (`facts |> Filter(...) |> LeftJoin(op1) |> LeftJoin(op2)`) back to their shared outer CTE (`cteSources`,
+     which is an exact key set for `Left` and a sound superset for `Inner`/`Semi`/`Anti`), keeping query size linear
+     $O(K)$ instead of nesting CTE expansions $O(2^K)$ inside SQL Server's algebrizer.
+2. **Value-aware parameter typing without breaking `Dialect` (`ValueTypeMap` / `ParameterTypes` in `Dialect.fs`).**
+   - Following D25's `SchemaQuoting` pattern on `Dialect.QuoteIdentifier`, `ValueTypeMap` subclasses
+     `FSharpFunc<ColumnType, string>` on `Dialect.MapType`. Calling `d.MapType ty` directly returns the dialect's
+     column type unchanged (`"nvarchar(max)"` on SQL Server, keeping `SqlServer.createTable` and DDL semantics intact),
+     while `FoldSplit.lowerCore` calls `ParameterTypes.forValue dialect ty value` to populate `Parameter.DialectType`.
+     Dialects that do not opt in (`PostgreSql`, `ReferenceDialect`, external dialects) keep their existing `MapType`
+     behaviour untouched.
+3. **Bounded T-SQL string parameters (`SqlServer.fs`).**
+   - `SqlServer` exposes `maxBoundedStringLength = 4000`, `parameterType`, `parameterTypeWithWidth`, and
+     `parameterSize`, and wraps `SqlServer.dialect` with `ParameterTypes.withValue parameterType`.
+   - Any `StringType` parameter whose value has length `<= 4000` (including empty string `""` and `Null`, so never
+     length `0`) binds as bounded `nvarchar(4000)` (`Size = 4000`), or `nvarchar(w)` (`Size = w`) when a host supplies
+     a declared schema width `w` with `1 <= w <= 4000` and `len <= w` (values wider than `w` but `<= 4000` widen safely
+     to `4000` rather than truncating). Only strings strictly longer than `4000` characters fall back to
+     `nvarchar(max)` (`Size = -1`).
+   - Verified against live SQL Server Express LocalDB (`17.0.4025.3`): 115/117 conformance fixtures agreed (2 pinned
+     collation), all 8 staged shapes agreed, differential parity across `MinGroupSize = 1` and `3`, `LEFT`/`INNER`
+     joins, `NULL` keys, duplicate left keys, and `""`/`"web"`/4001-char strings matched the reference identically,
+     and `SET STATISTICS XML ON` confirmed `Index Seek` with zero `PlanAffectingConvert` warnings for bounded
+     `nvarchar(4000)` parameters and physical `Semi Join` operators for pushed grouped operands.
+
 ## 2026-12-11 — D27: SQL-boundary MaxRows cap, joined row-policy redaction, linear CTE lowering, static decimal scale, exact parameter binding, and packaged ReferenceDialect (Phase 57)
 
 A hardening review of `Lowering.fs`, `FoldSplit.fs`, `Recording.fs`, `SqlServer.fs` and `PostgreSql.fs`, together

@@ -349,6 +349,50 @@ module SqlServer =
         + limit
         + " ELSE 1 END) ROWS ONLY"
 
+    /// The maximum character length T-SQL accepts for a bounded `nvarchar(N)` parameter before
+    /// falling back to `nvarchar(max)` (DECISIONS.md D28).
+    let maxBoundedStringLength = 4000
+
+    let private stringBindingSize (declaredWidth: int option) (value: Cell) : int =
+        let len =
+            match value with
+            | Str s -> s.Length
+            | _ -> 0
+
+        if len > maxBoundedStringLength then
+            -1
+        else
+            match declaredWidth with
+            | Some w when w >= 1 && w <= maxBoundedStringLength && len <= w -> w
+            | _ -> maxBoundedStringLength
+
+    /// The engine type name a parameter of column type `ty` bound to `value` should be declared as,
+    /// honouring an optional declared schema width for strings (DECISIONS.md D28): strings of length
+    /// `<= 4000` (including empty strings and nulls of `StringType`) bind as bounded `nvarchar(N)`
+    /// (`N = declaredWidth` when `1 <= N <= 4000` and `len <= N`, otherwise `nvarchar(4000)`), and
+    /// only strings longer than 4,000 characters fall back to `nvarchar(max)`.
+    let parameterTypeWithWidth (declaredWidth: int option) (ty: ColumnType) (value: Cell) : string =
+        match ty with
+        | StringType ->
+            match stringBindingSize declaredWidth value with
+            | -1 -> "nvarchar(max)"
+            | n -> sprintf "nvarchar(%d)" n
+        | _ -> mapType ty
+
+    /// The engine type name a parameter of column type `ty` bound to `value` should be declared as
+    /// when no column width is known: `nvarchar(4000)` for strings of length `<= 4000` (including
+    /// empty strings and nulls) and `nvarchar(max)` only past 4,000 characters (DECISIONS.md D28).
+    let parameterType (ty: ColumnType) (value: Cell) : string = parameterTypeWithWidth None ty value
+
+    /// The `SqlParameter.Size` a host should bind for a parameter of column type `ty` and `value`,
+    /// honouring an optional declared schema width for strings (DECISIONS.md D28): `Some n`
+    /// (`1 <= n <= 4000`, never `0` for empty strings) for bounded strings, `Some -1` (`nvarchar(max)`)
+    /// only past 4,000 characters, and `None` for non-string types.
+    let parameterSize (declaredWidth: int option) (ty: ColumnType) (value: Cell) : int option =
+        match ty with
+        | StringType -> Some(stringBindingSize declaredWidth value)
+        | _ -> None
+
     /// The dialect.
     let dialect: Dialect =
         { Name = "sqlserver"
@@ -374,6 +418,7 @@ module SqlServer =
           // The engine's change tracking is per database and needs enabling; a source over it is
           // fingerprinted by row count until a model declares otherwise.
           ChangeCounter = None }
+        |> ParameterTypes.withValue parameterType
 
     // ---- what a host needs to bind and to read ----
 

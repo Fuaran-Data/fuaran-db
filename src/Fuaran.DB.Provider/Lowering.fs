@@ -974,10 +974,12 @@ module internal Lowering =
                         | _ -> Ok keys))
                 (Ok keys))
 
-    /// A `Join` onto a grouped operand (DECISIONS.md D16): the operand's pipeline over its one table
+    /// A `Join` onto a grouped operand (DECISIONS.md D16, D28): the operand's pipeline over its one table
     /// lowers in full as a derived table, and it ends in a grouping on exactly the keys the join reads,
     /// so it holds at most one row per key and the join cannot fan out. Each right key is followed
-    /// through the operand's renames to its table's model column, so the relation is the model's.
+    /// through the operand's renames to its table's model column, so the relation is the model's, and
+    /// `Render.text` pushes a target-key CTE semi-join into the operand's scan before its grouping while
+    /// preserving exact `MinGroupSize` contributor counts.
     let private operandJoin
         (d: Dialect)
         (model: ModelNode)
