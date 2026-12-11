@@ -1,5 +1,86 @@
 # Fuaran.DB — decisions (newest first)
 
+## 2026-12-11 — D27: SQL-boundary MaxRows cap, joined row-policy redaction, linear CTE lowering, static decimal scale, exact parameter binding, and packaged ReferenceDialect (Phase 57)
+
+A hardening review of `Lowering.fs`, `FoldSplit.fs`, `Recording.fs`, `SqlServer.fs` and `PostgreSql.fs`, together
+with follow-up robustness work for the `0.7.0` draft slot, closed five classes of defects and resolved one
+upstream-blocked premise:
+
+- An admitted pipeline whose lowering stopped at `UnorderedLimit` or at an early fold-split boundary emitted SQL
+  with no `FETCH NEXT` / `LIMIT` clause, allowing the database to stream an unbounded table across the wire even
+  though `Policy.admit` required `MaxRows`.
+- `Recording.reads` matched `PolicyRule.RowPolicyApplied` predicates against table column names by exact equality
+  only, missing columns renamed to `_right` or `_right_N` (`N >= 2`) by `DataFrame.joinRightNames` after a join —
+  letting a request reading a non-recordable joined row-policy column record its values instead of withholding them.
+- Duplicating dialect renderings (`SqlServer.Sqrt`, `SqlServer.ConditionAsValue`, `PostgreSql.Round`,
+  `PostgreSql.Sqrt`, `PostgreSql.EndsWith`) emitted rendered arguments twice per nesting level, producing `O(2^N)`
+  SQL text (~12 MB at depth 18) and no depth, AST-node or SQL-size ceiling guarded lowering.
+- `SqlServer.parameterValue` and `PostgreSql.parameterValue` called throwing `DateTime.ParseExact` /
+  `DateOnly.ParseExact`, performed unchecked `int64` ticks arithmetic without an upper `DateTime.MaxValue` bound,
+  silently rounded >28-digit decimals (or underflowed tiny decimals to `0m`) via `Decimal.TryParse`, and admitted
+  non-finite `NaN`/`Infinity` floats.
+- `Construct.Operator Mul` carried no operand precision/scale, so SQL Server could not statically refuse
+  `decimal(38,10) * decimal(38,10)` product scale truncation to `decimal(38,6)` (recorded as D15.5) without also
+  refusing float and integer multiplication.
+
+Eight rulings; D4.5, D8, D11, D15.5 and D25 are amended in place.
+
+1. **`MaxRows` is enforced at the SQL boundary for every admitted statement.** `FoldSplit.lower` passes
+   `Some admitted.Limits.MaxRows` into `FoldSplit.enforceMaxRows`:
+   - If the lowered form already ends in `Relation.Ordered`, its bound limit parameter is clamped to `<= MaxRows`.
+   - Otherwise (`UnorderedLimit`, early `FoldSplit`, or any uncapped prefix), the form is wrapped in an unordered
+     `Relation.Ordered(form, [], capOrd, zeroOrd)` so the SQL statement itself never returns more than `MaxRows`
+     rows. When the sole remaining suffix step is a literal `Limit(n, offset)`, the SQL cap tightens to
+     `min MaxRows (max 0 n + max 0 offset)`.
+   - `Split.Lowered` and `Split.Boundary` remain unchanged (`UnorderedLimit` / early boundary still named as before),
+     and `FoldSplit.lowerUnchecked` (used by `PlacementLaws`) stays uncapped (`maxRows = None`).
+2. **Joined row-policy redaction resolves `_right` and `_right_N` suffixes.** `Recording.reads` resolves every
+   `PolicyRule.RowPolicyApplied(table, policy, _, predicate)` against both the table's declared `RowPolicy` node
+   (un-renamed) and `Reads.ofExpr predicate` with `_right` / `_right_N` (`N >= 2`) join suffixes stripped back to
+   their base column names.
+3. **Linear ANF hoisting, flat CTE rendering, and hard lowering ceilings stop `O(2^N)` SQL expansion.**
+   - `Lowering.hoistAmplifying` hoists any compound (non-`Col`, non-`Lit`) argument to `Sqrt`, `Round`, `EndsWith`,
+     and nested `ConditionAsValue` expressions into intermediate `Relation.Derive` bindings (projected back off at
+     the step boundary so output columns and `PlacementLaws.requestTextIn` stay intact). Atomic calls such as
+     `Sqrt(Col x)` and single-level `ConditionAsValue` keep their prior SQL spelling unchanged.
+   - `Render.text` (`Dialect.fs`) switches automatically from nested derived tables to a flat top-level CTE chain
+     (`WITH t1 AS (...), ... SELECT ...`) whenever relation nesting depth exceeds 8, avoiding SQL Server's 32-level
+     subquery nesting limit without adding any member to the `Dialect` record.
+   - `Lowering` enforces three hard ceilings before/during lowering: `maxExprDepth = 64`, `maxExprNodes = 1024`
+     (bounded walk stopping shared-reference DAG bombs before full traversal), and `maxSqlBytes = 65_536` UTF-8
+     bytes per statement. Exceeding any ceiling places the fold boundary cleanly via `Refusal.MayRefuse`.
+4. **Static decimal `(precision, scale)` checking closes D15.5.** `Construct` gains
+   `DecimalOperator of op: BinOp * left: (int * int) * right: (int * int)`. `Lowering.asked` emits
+   `DecimalOperator` whenever either operand of an arithmetic `Binary` is `DecimalType` (carrying `(38, 10)` for
+   `DecimalType` columns/parameters and `(10, 0)` for promoted `IntType` operands). `SqlServer.refuses` refuses
+   `DecimalOperator(Mul, (lp, ls), (rp, rs))` whenever `lp + rp + 1 > 38 && ls + rs > 0`, placing the fold boundary
+   so exact-decimal multiplication runs locally in the reference evaluator; `PostgreSql.refuses` (unconstrained
+   `numeric`) and `ReferenceDialect` admit it, and `Float`/`Int` multiplication continues to lower on SQL Server.
+5. **Zero-exception exact parameter binding.** Both `SqlServer.parameterValue` and `PostgreSql.parameterValue`
+   now:
+   - validate `Date` with `TemporalText.isCanonicalDate` + `TryParseExact` (returning `Error`, never throwing
+     `FormatException`),
+   - bound `Timestamp` seconds against `[0001-01-01, 9999-12-31]` before `int64` ticks multiplication and check
+     `[DateTime.MinValue.Ticks, DateTime.MaxValue.Ticks]` (never overflowing or throwing `ArgumentOutOfRangeException`),
+   - validate `Decimal` via `DecimalText.tryCanonical` + `Decimal.TryParse` + exact canonical round-trip check
+     (rejecting >28-digit silent rounding and silent underflow to `0m`),
+   - refuse `Double.NaN`, `Double.PositiveInfinity` and `Double.NegativeInfinity` (`Lowering.binder` also places
+     the fold boundary on non-finite float literals).
+6. **Duplicate-column entry closure (Recipe 07 F1).** Alongside existing `RepeatedName` guards in `Lowering.project`,
+   `Lowering.groupBy`, `Lowering.joinTo` and Compute D35's reference refusal, `FoldSplit.sourceTable` and
+   `Lowering.join` now also reject tables carrying duplicate column names with `Refusal.RepeatedName` before any
+   statement is built.
+7. **`ReferenceDialect` moves into `Fuaran.DB.Conformance`.** `Fuaran.DB.Conformance.ReferenceDialect` is now
+   shipped in the `Fuaran.DB.Conformance` package (referencing no database driver), so downstream consumers can run
+   in-memory statement parity checks without copying the interpreter into their own test projects.
+8. **Premise refutation — `DateOfTimestamp` and calendar date-truncation lowering.** Inspecting the pinned
+   `Fuaran.Compute.DataFrame` (`0.50.1`, and current upstream `0.52.0`) shows that neither `DateOfTimestamp` nor
+   calendar `TruncDate` exists in `ScalarFn`/`ColExpr`, and `DataFrame.evalPipeline` refuses
+   `Cast(DateType, Timestamp _)` with `TypeError "cannot cast to date"` (`Plan.isTotal` returns `false`). Lowering
+   a timestamp-to-date cast in SQL without upstream evaluator support would violate placement parity. A regression
+   test pins this boundary; timestamp-to-date and calendar truncation lowering remain blocked on an upstream
+   `Fuaran.Compute.DataFrame` addition and release.
+
 ## 2026-12-11 — D26: Derive exposure tightening, fail-closed join-suffix lineage, strictest group floor, and Keyed Mean/Sum picks (Phase 56)
 
 A security review of `Policy.fs`, `Pipeline.fs` and `Lowering.fs` identified four privacy-policy bypasses that

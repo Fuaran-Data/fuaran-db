@@ -46,6 +46,10 @@ type Construct =
     | EmptyList
     /// A read through a curve given as knots (`Interpolate`). Outside the declared subset.
     | Interpolation
+    /// A binary arithmetic operator whose operands carry static exact-decimal `(precision, scale)`
+    /// bounds (DECISIONS.md D15.5, D27), so a fixed-scale dialect can refuse truncating decimal
+    /// arithmetic by name without refusing float or integer arithmetic.
+    | DecimalOperator of op: BinOp * left: (int * int) * right: (int * int)
 
 /// A scalar expression of the statement, over the columns of the relation it is evaluated in.
 /// There is no literal case: every value is a parameter.

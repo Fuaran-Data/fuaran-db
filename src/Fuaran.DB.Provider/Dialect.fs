@@ -159,10 +159,17 @@ module Render =
         | Semi
         | Anti -> "INNER JOIN"
 
-    /// The text of one relation. `next` mints the derived-table aliases (`t1`, `t2`, …); `marker`
-    /// spells the parameter at an ordinal, read as its type.
-    let rec private relation (d: Dialect) (marker: int -> string) (next: unit -> string) (r: Relation) : string =
+    /// The text of one relation, delegating sub-relation placement to `place` (inline derived table or
+    /// top-level CTE reference). `marker` spells the parameter at an ordinal, read as its type.
+    let private renderWith
+        (d: Dialect)
+        (marker: int -> string)
+        (useCte: bool)
+        (next: unit -> string)
+        (root: Relation)
+        : string =
         let q = d.QuoteIdentifier
+        let ctes = ResizeArray<string * string>()
 
         // A scalar is rendered in one of two positions: as a CONDITION (a `WHERE`, a `CASE` branch's
         // test, a logical operator's operand) or as a VALUE (everywhere else). A form that yields a
@@ -235,113 +242,142 @@ module Render =
         let columnsOf (input: Relation) =
             Relation.outputs input |> List.map (fun o -> q o.Alias) |> String.concat ", "
 
-        let from (input: Relation) =
-            let alias = next ()
-            "(" + relation d marker next input + ") AS " + q alias, alias
+        let rec from (input: Relation) : string * string =
+            if useCte then
+                let body = bodyOf input
+                let alias = next ()
+                ctes.Add(alias, body)
+                q alias, alias
+            else
+                let alias = next ()
+                "(" + bodyOf input + ") AS " + q alias, alias
 
-        match r with
-        | Relation.Scan(table, columns) ->
-            "SELECT "
-            + (columns
-               |> List.map (fun (p, o) -> d.ReadValue o.Type (q p) + " AS " + q o.Alias)
-               |> String.concat ", ")
-            + " FROM "
-            + SchemaTables.quoteTable d table
-        | Relation.Where(input, predicate) ->
-            let src, _ = from input
-            "SELECT " + columnsOf input + " FROM " + src + " WHERE " + condition predicate
-        | Relation.Select(input, columns) ->
-            let src, _ = from input
-
-            "SELECT "
-            + (columns
-               |> List.map (fun (a, o) -> q a + " AS " + q o.Alias)
-               |> String.concat ", ")
-            + " FROM "
-            + src
-        | Relation.Derive(input, columns) ->
-            let src, _ = from input
-
-            "SELECT "
-            + (columns
-               |> List.map (fun (s, o) -> value s + " AS " + q o.Alias)
-               |> String.concat ", ")
-            + " FROM "
-            + src
-        | Relation.Join(left, right, kind, on, columns) ->
-            let lsrc, la = from left
-            let rsrc, ra = from right
-
-            let condition =
-                on
-                |> List.map (fun (l, r) -> q la + "." + q l + " = " + q ra + "." + q r)
-                |> String.concat " AND "
-
-            let picked =
-                columns
-                |> List.map (fun (p, o) ->
-                    match p with
-                    | Pick.Left a -> q la + "." + q a + " AS " + q o.Alias
-                    | Pick.Right a -> q ra + "." + q a + " AS " + q o.Alias)
-                |> String.concat ", "
-
-            match kind with
-            | Semi
-            | Anti ->
+        and bodyOf (r: Relation) : string =
+            match r with
+            | Relation.Scan(table, columns) ->
                 "SELECT "
-                + picked
+                + (columns
+                   |> List.map (fun (p, o) -> d.ReadValue o.Type (q p) + " AS " + q o.Alias)
+                   |> String.concat ", ")
                 + " FROM "
-                + lsrc
-                + " WHERE "
-                + (if kind = Anti then "NOT " else "")
-                + "EXISTS (SELECT 1 FROM "
-                + rsrc
-                + " WHERE "
-                + condition
-                + ")"
-            | Inner
-            | Left
-            | Right
-            | Outer ->
+                + SchemaTables.quoteTable d table
+            | Relation.Where(input, predicate) ->
+                let src, _ = from input
+                "SELECT " + columnsOf input + " FROM " + src + " WHERE " + condition predicate
+            | Relation.Select(input, columns) ->
+                let src, _ = from input
+
                 "SELECT "
-                + picked
+                + (columns
+                   |> List.map (fun (a, o) -> q a + " AS " + q o.Alias)
+                   |> String.concat ", ")
                 + " FROM "
-                + lsrc
+                + src
+            | Relation.Derive(input, columns) ->
+                let src, _ = from input
+
+                "SELECT "
+                + (columns
+                   |> List.map (fun (s, o) -> value s + " AS " + q o.Alias)
+                   |> String.concat ", ")
+                + " FROM "
+                + src
+            | Relation.Join(left, right, kind, on, columns) ->
+                let lsrc, la = from left
+                let rsrc, ra = from right
+
+                let cond =
+                    on
+                    |> List.map (fun (l, r) -> q la + "." + q l + " = " + q ra + "." + q r)
+                    |> String.concat " AND "
+
+                let picked =
+                    columns
+                    |> List.map (fun (p, o) ->
+                        match p with
+                        | Pick.Left a -> q la + "." + q a + " AS " + q o.Alias
+                        | Pick.Right a -> q ra + "." + q a + " AS " + q o.Alias)
+                    |> String.concat ", "
+
+                match kind with
+                | Semi
+                | Anti ->
+                    "SELECT "
+                    + picked
+                    + " FROM "
+                    + lsrc
+                    + " WHERE "
+                    + (if kind = Anti then "NOT " else "")
+                    + "EXISTS (SELECT 1 FROM "
+                    + rsrc
+                    + " WHERE "
+                    + cond
+                    + ")"
+                | Inner
+                | Left
+                | Right
+                | Outer ->
+                    "SELECT "
+                    + picked
+                    + " FROM "
+                    + lsrc
+                    + " "
+                    + joinKeyword kind
+                    + " "
+                    + rsrc
+                    + " ON "
+                    + cond
+            | Relation.Aggregate(input, keys, aggregates, nonEmpty) ->
+                let src, _ = from input
+
+                let typeOf (a: string) =
+                    (Relation.outputs input |> List.find (fun o -> o.Alias = a)).Type
+
+                let selected =
+                    (keys |> List.map (fun (a, o) -> q a + " AS " + q o.Alias))
+                    @ (aggregates
+                       |> List.map (fun (fn, a, o) -> d.RenderAggregate fn (typeOf a) (q a) + " AS " + q o.Alias))
+
+                "SELECT "
+                + String.concat ", " selected
+                + " FROM "
+                + src
+                + (if List.isEmpty keys then
+                       ""
+                   else
+                       " GROUP BY " + (keys |> List.map (fun (a, _) -> q a) |> String.concat ", "))
+                + (if nonEmpty then " HAVING COUNT(*) > 0" else "")
+            | Relation.Ordered(input, keys, limit, offset) ->
+                let src, _ = from input
+
+                "SELECT "
+                + columnsOf input
+                + " FROM "
+                + src
                 + " "
-                + joinKeyword kind
-                + " "
-                + rsrc
-                + " ON "
-                + condition
-        | Relation.Aggregate(input, keys, aggregates, nonEmpty) ->
-            let src, _ = from input
+                + d.RenderPaging (keys |> List.map (fun (a, dir) -> q a, dir)) (marker limit) (marker offset)
 
-            let typeOf (a: string) =
-                (Relation.outputs input |> List.find (fun o -> o.Alias = a)).Type
+        let finalSelect = bodyOf root
 
-            let selected =
-                (keys |> List.map (fun (a, o) -> q a + " AS " + q o.Alias))
-                @ (aggregates
-                   |> List.map (fun (fn, a, o) -> d.RenderAggregate fn (typeOf a) (q a) + " AS " + q o.Alias))
-
-            "SELECT "
-            + String.concat ", " selected
-            + " FROM "
-            + src
-            + (if List.isEmpty keys then
-                   ""
-               else
-                   " GROUP BY " + (keys |> List.map (fun (a, _) -> q a) |> String.concat ", "))
-            + (if nonEmpty then " HAVING COUNT(*) > 0" else "")
-        | Relation.Ordered(input, keys, limit, offset) ->
-            let src, _ = from input
-
-            "SELECT "
-            + columnsOf input
-            + " FROM "
-            + src
+        if ctes.Count = 0 then
+            finalSelect
+        else
+            "WITH "
+            + (ctes
+               |> Seq.map (fun (a, sql) -> q a + " AS (" + sql + ")")
+               |> String.concat ", ")
             + " "
-            + d.RenderPaging (keys |> List.map (fun (a, dir) -> q a, dir)) (marker limit) (marker offset)
+            + finalSelect
+
+    let rec private relationDepth (r: Relation) : int =
+        match r with
+        | Relation.Scan _ -> 1
+        | Relation.Where(input, _)
+        | Relation.Select(input, _)
+        | Relation.Derive(input, _)
+        | Relation.Aggregate(input, _, _, _)
+        | Relation.Ordered(input, _, _, _) -> 1 + relationDepth input
+        | Relation.Join(left, right, _, _, _) -> 1 + max (relationDepth left) (relationDepth right)
 
     /// The statement text of a form, through a dialect, its parameters typed by `parameterTypes` in
     /// ordinal order: each marker is read as its parameter's type (`ReadValue`). Pure: the same form,
@@ -363,4 +399,4 @@ module Render =
             else
                 m
 
-        relation d marker next form
+        renderWith d marker (relationDepth form > 8) next form

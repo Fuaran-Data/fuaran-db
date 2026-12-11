@@ -8,6 +8,7 @@ open Expecto
 open Fuaran.Core
 open Fuaran.DB
 open Fuaran.DB.Provider
+open Fuaran.DB.Conformance
 open Fuaran.DB.Tests.Sample
 
 // ---- a small shop source with a change column per table ----

@@ -13,22 +13,70 @@ open Fuaran.DB
 [<RequireQualifiedAccess>]
 module Recording =
 
+    /// Strip a join right-side collision suffix (`_right` or `_right_N` for N >= 2) emitted by
+    /// `Fuaran.Compute.DataFrame.joinRightNames`, returning the base column name when present.
+    let private stripJoinRightSuffix (name: string) : string option =
+        if name.EndsWith("_right", System.StringComparison.Ordinal) && name.Length > 6 then
+            Some(name.Substring(0, name.Length - 6))
+        else
+            let marker = "_right_"
+            let idx = name.LastIndexOf(marker, System.StringComparison.Ordinal)
+
+            if idx > 0 then
+                let tail = name.Substring(idx + marker.Length)
+
+                match
+                    System.Int32.TryParse(
+                        tail,
+                        System.Globalization.NumberStyles.None,
+                        System.Globalization.CultureInfo.InvariantCulture
+                    )
+                with
+                | true, n when n >= 2 -> Some(name.Substring(0, idx))
+                | _ -> None
+            else
+                None
+
     /// The classifications a request reads, sorted and distinct: from the columns the policy granted
-    /// and the columns every applied row policy names.
+    /// and the columns every applied row policy names (including joined `_right` / `_right_N` columns).
     let reads (model: ModelNode) (applied: PolicyRule list) : string list =
         applied
         |> List.collect (fun rule ->
             match rule with
             | PolicyRule.ColumnsGranted columns -> columns |> List.map (fun (c, _) -> c.Classification)
-            | PolicyRule.RowPolicyApplied(table, _, _, predicate) ->
+            | PolicyRule.RowPolicyApplied(table, policy, _, predicate) ->
                 match Model.tryTable table model with
                 | None -> []
                 | Some(node, _) ->
-                    let named = Reads.ofExpr predicate
+                    let cols = Model.columns node |> List.map snd
+                    let colNames = cols |> List.map _.Name |> Set.ofList
 
-                    Model.columns node
-                    |> List.filter (fun (_, c) -> List.contains c.Name named)
-                    |> List.map (fun (_, c) -> c.Classification)
+                    // Columns named by the table's declared row policy (un-renamed) when present on the table.
+                    let declaredNamed =
+                        node.Children
+                        |> List.collect (fun ch ->
+                            match ch.Kind with
+                            | NodeKind.RowPolicy rp when rp.Name = policy -> Reads.ofExpr rp.Predicate
+                            | _ -> [])
+
+                    // Columns named by the applied (possibly join-renamed) predicate, resolved back through
+                    // `_right` / `_right_N` suffixes when no exact column name exists or after a join rename.
+                    let predicateNamed =
+                        Reads.ofExpr predicate
+                        |> List.collect (fun n ->
+                            match stripJoinRightSuffix n with
+                            | Some baseName when Set.contains baseName colNames ->
+                                if Set.contains n colNames then
+                                    [ n; baseName ]
+                                else
+                                    [ baseName ]
+                            | _ -> [ n ])
+
+                    let matched = declaredNamed @ predicateNamed |> Set.ofList
+
+                    cols
+                    |> List.filter (fun c -> Set.contains c.Name matched)
+                    |> List.map _.Classification
             | PolicyRule.GroupFloorApplied(_, _, columns) -> columns |> List.map _.Classification
             | PolicyRule.CostAdmitted _ -> [])
         |> List.distinct

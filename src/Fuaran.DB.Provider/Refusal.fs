@@ -153,6 +153,8 @@ module Refusal =
         | Construct.Rounding mode -> sprintf "an exact rounding (%A)" mode
         | Construct.EmptyList -> "a membership test against an empty list"
         | Construct.Interpolation -> "an interpolation through a curve's knots"
+        | Construct.DecimalOperator(op, (lp, ls), (rp, rs)) ->
+            sprintf "the decimal operator %A over decimal(%d,%d) and decimal(%d,%d)" op lp ls rp rs
 
     /// The refusal as one sentence, naming the rule that placed it.
     let describe (r: Refusal) : string =

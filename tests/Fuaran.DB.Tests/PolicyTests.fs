@@ -8,6 +8,7 @@ open Fuaran.Core
 open Fuaran.Compute
 open Fuaran.DB
 open Fuaran.DB.Provider
+open Fuaran.DB.Conformance
 
 module Rng = Fuaran.Core.ConfRng
 

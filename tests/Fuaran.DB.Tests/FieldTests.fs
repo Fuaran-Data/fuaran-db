@@ -9,6 +9,7 @@ open Fuaran.Core
 open Fuaran.Compute
 open Fuaran.DB
 open Fuaran.DB.Provider
+open Fuaran.DB.Conformance
 open Fuaran.DB.Session
 
 let private unitOf (text: string) : UnitOfMeasure =

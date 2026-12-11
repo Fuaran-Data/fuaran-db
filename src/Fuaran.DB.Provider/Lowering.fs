@@ -36,6 +36,15 @@ type internal Built =
 [<RequireQualifiedAccess>]
 module internal Lowering =
 
+    /// Expression nesting depth ceiling for SQL lowering (DECISIONS.md D27).
+    let maxExprDepth = 64
+
+    /// Expression AST node ceiling (bounded traversal stops shared-reference DAG bombs before full walk).
+    let maxExprNodes = 1024
+
+    /// Maximum rendered SQL statement size in UTF-8 bytes before placing the fold boundary.
+    let maxSqlBytes = 65_536
+
     let private mint (n: int) = "c" + string n
 
     let schemaOf (cols: Col list) : Schema = cols |> List.map _.Output.Field
@@ -107,6 +116,25 @@ module internal Lowering =
         | Case(cases, els) -> (cases |> List.collect (fun (w, t) -> [ w; t ])) @ [ els ]
         | InList(x, items) -> x :: items
 
+    /// Bounded traversal checking expression depth and node count before any full AST walk.
+    /// Returns `Error (depth, nodes)` as soon as either ceiling is crossed, stopping shared-DAG bombs in O(maxExprNodes).
+    let private checkExprBounds (e: ColExpr) : Result<unit, string> =
+        let count = ref 0
+
+        let rec go (depth: int) (node: ColExpr) : Result<unit, string> =
+            if depth > maxExprDepth then
+                Error(sprintf "expression nesting depth %d exceeds the SQL lowering ceiling (%d)" depth maxExprDepth)
+            else
+                count.Value <- count.Value + 1
+
+                if count.Value > maxExprNodes then
+                    Error(sprintf "expression node count exceeds the SQL lowering ceiling (%d)" maxExprNodes)
+                else
+                    children node
+                    |> List.fold (fun acc child -> acc |> Result.bind (fun () -> go (depth + 1) child)) (Ok())
+
+        go 1 e
+
     /// Every node of an expression, in preorder.
     let rec private nodes (e: ColExpr) : ColExpr list = e :: (children e |> List.collect nodes)
 
@@ -171,10 +199,27 @@ module internal Lowering =
         | Case _
         | InList _ -> None
 
+    /// Static `(precision, scale)` for a decimal or integer-promoted-to-decimal operand in SQL lowering
+    /// (DECISIONS.md D15.5, D27). Columns and bound decimal parameters use the conservative 38-digit,
+    /// 10-scale envelope; integer operands promoted to decimal carry `(10, 0)`.
+    let private decimalOperandScale (schema: Schema) (e: ColExpr) : (int * int) option =
+        match DataFrame.typeOf schema e with
+        | Some DecimalType -> Some(38, 10)
+        | Some IntType -> Some(10, 0)
+        | _ -> None
+
     /// The construct a dialect is asked about for an expression node, if any.
     let private asked (schema: Schema) (e: ColExpr) : Construct option =
         match e with
         | ApplyFn(f, _) -> Some(Construct.Function f)
+        | Binary((Add | Sub | Mul | Div | Mod) as op, a, b) ->
+            match DataFrame.typeOf schema a, DataFrame.typeOf schema b with
+            | Some DecimalType, _
+            | _, Some DecimalType ->
+                match decimalOperandScale schema a, decimalOperandScale schema b with
+                | Some ls, Some rs -> Some(Construct.DecimalOperator(op, ls, rs))
+                | _ -> Some(Construct.Operator op)
+            | _ -> Some(Construct.Operator op)
         | Binary(op, _, _) -> Some(Construct.Operator op)
         | Cast(ty, x) ->
             match castForm schema ty x with
@@ -289,83 +334,180 @@ module internal Lowering =
         let added = ResizeArray<Cell * ColumnType>()
 
         let bind (cell: Cell) (expected: ColumnType option) : Result<int, Refusal> =
-            match Cell.typeOf cell |> Option.orElse expected with
-            | None -> Error(Refusal.Untyped(step, "a null whose type nothing around it fixes"))
-            | Some ty ->
-                match d.Refuses(Construct.Parameter ty) with
-                | Some why -> Error(Refusal.DialectRefuses(step, Construct.Parameter ty, why))
-                | None ->
-                    added.Add(cell, ty)
-                    Ok(List.length b.Params + added.Count - 1)
+            match cell with
+            | Float f when System.Double.IsNaN f || System.Double.IsInfinity f ->
+                Error(Refusal.MayRefuse(step, "a non-finite float cannot be bound as a SQL parameter"))
+            | _ ->
+                match Cell.typeOf cell |> Option.orElse expected with
+                | None -> Error(Refusal.Untyped(step, "a null whose type nothing around it fixes"))
+                | Some ty ->
+                    match d.Refuses(Construct.Parameter ty) with
+                    | Some why -> Error(Refusal.DialectRefuses(step, Construct.Parameter ty, why))
+                    | None ->
+                        added.Add(cell, ty)
+                        Ok(List.length b.Params + added.Count - 1)
 
         bind, (fun () -> b.Params @ List.ofSeq added)
 
     /// Why an expression over the relation built so far does not lower, before its type and its
-    /// totality are asked about: a column the rows do not carry, an unpinned clock, an unbound
-    /// parameter, a construct outside the declared subset, or one the dialect refuses.
+    /// totality are asked about: depth/size ceiling, a column the rows do not carry, an unpinned clock,
+    /// an unbound parameter, a construct outside the declared subset, or one the dialect refuses.
     let private expressionRefusal (d: Dialect) (step: int) (cols: Col list) (e: ColExpr) : Refusal option =
-        let schema = schemaOf cols
-        let all = nodes e
+        match checkExprBounds e with
+        | Error detail -> Some(Refusal.MayRefuse(step, detail))
+        | Ok() ->
+            let schema = schemaOf cols
+            let all = nodes e
 
-        firstError
-            [ fun () ->
-                  Reads.ofExpr e
-                  |> List.tryFind (fun c -> Option.isNone (tryCol c cols))
-                  |> Option.map (fun c -> Refusal.UnknownColumn(step, c, members cols))
-              fun () ->
-                  all
-                  |> List.tryPick (fun n ->
-                      match n with
-                      | Now g -> Some(Refusal.UnpinnedClock(step, g))
-                      | _ -> None)
-              fun () ->
-                  all
-                  |> List.tryPick (fun n ->
-                      match n with
-                      | Param name
-                      | InParam(_, name)
-                      | InterpolateParam(_, name, _, _) -> Some(Refusal.UnboundParam(step, name))
-                      | _ -> None)
-              fun () ->
-                  all
-                  |> List.tryPick (excluded schema)
-                  |> Option.map (fun c -> Refusal.ConstructExcluded(step, c))
-              fun () ->
-                  all
-                  |> List.tryPick (fun n ->
-                      asked schema n
-                      |> Option.bind (fun c ->
-                          d.Refuses c |> Option.map (fun why -> Refusal.DialectRefuses(step, c, why)))) ]
-
-    /// A `Filter` over the relation built so far.
-    let private filter (d: Dialect) (step: int) (b: Built) (p: ColExpr) : Result<Built, Refusal> =
-        let schema = schemaOf b.Columns
-
-        let check =
             firstError
-                [ fun () -> expressionRefusal d step b.Columns p
+                [ fun () ->
+                      Reads.ofExpr e
+                      |> List.tryFind (fun c -> Option.isNone (tryCol c cols))
+                      |> Option.map (fun c -> Refusal.UnknownColumn(step, c, members cols))
                   fun () ->
-                      if Plan.isTotal schema (Filter p) then
-                          None
-                      else
-                          Some(Refusal.MayRefuse(step, "the planner's totality verdict does not admit the predicate"))
+                      all
+                      |> List.tryPick (fun n ->
+                          match n with
+                          | Now g -> Some(Refusal.UnpinnedClock(step, g))
+                          | _ -> None)
                   fun () ->
-                      match DataFrame.typeOf schema p with
-                      | Some BoolType -> None
-                      | Some ty ->
-                          Some(Refusal.Untyped(step, "the predicate is typed " + ColumnType.tag ty + ", not bool"))
-                      | None -> Some(Refusal.Untyped(step, "the predicate's type is not decided by the schema")) ]
+                      all
+                      |> List.tryPick (fun n ->
+                          match n with
+                          | Param name
+                          | InParam(_, name)
+                          | InterpolateParam(_, name, _, _) -> Some(Refusal.UnboundParam(step, name))
+                          | _ -> None)
+                  fun () ->
+                      all
+                      |> List.tryPick (excluded schema)
+                      |> Option.map (fun c -> Refusal.ConstructExcluded(step, c))
+                  fun () ->
+                      all
+                      |> List.tryPick (fun n ->
+                          asked schema n
+                          |> Option.bind (fun c ->
+                              d.Refuses c |> Option.map (fun why -> Refusal.DialectRefuses(step, c, why)))) ]
 
-        match check with
-        | Some r -> Error r
-        | None ->
-            let bind, parameters = binder d step b
+    let private isAtomicExpr (e: ColExpr) : bool =
+        match e with
+        | Col _
+        | Lit _ -> true
+        | _ -> false
 
-            lowerExpr step b.Columns bind (Some BoolType) p
-            |> Result.map (fun scalar ->
-                { b with
-                    Relation = Relation.Where(b.Relation, scalar)
-                    Params = parameters () })
+    let private isConditionExpr (e: ColExpr) : bool =
+        match e with
+        | Binary((Eq | Ne | Lt | Le | Gt | Ge | And | Or | Contains | StartsWith | EndsWith), _, _)
+        | Not _
+        | IsNull _
+        | InList _ -> true
+        | _ -> false
+
+    /// Hoist compound sub-expressions passed to duplicating dialect constructs (`Sqrt`, `Round`,
+    /// `EndsWith`, and nested `ConditionAsValue`) into fresh temporary bindings so rendered SQL stays
+    /// linear `O(N)` instead of exploding `O(2^N)` (DECISIONS.md D27). Leaves simple atomic calls
+    /// untouched so ordinary SQL statements do not move.
+    let private hoistAmplifying
+        (cols: Col list)
+        (inValuePos: bool)
+        (e: ColExpr)
+        : (string * Field * ColExpr) list * ColExpr =
+        let taken =
+            System.Collections.Generic.HashSet<string>(cols |> List.map _.Output.Name)
+
+        let mutable curSchema = schemaOf cols
+        let mutable seqNo = 0
+        let bindings = ResizeArray<string * Field * ColExpr>()
+
+        let freshName () =
+            let rec pick () =
+                seqNo <- seqNo + 1
+                let candidate = "__cse_" + string seqNo
+                if taken.Add candidate then candidate else pick ()
+
+            pick ()
+
+        let bindIfCompound (expr: ColExpr) : ColExpr =
+            if isAtomicExpr expr then
+                expr
+            else
+                match DataFrame.typeOf curSchema expr with
+                | Some ty ->
+                    let name = freshName ()
+                    let field = Field.create name ty
+                    curSchema <- curSchema @ [ field ]
+                    bindings.Add(name, field, expr)
+                    Col name
+                | None -> expr
+
+        let rec go (valPos: bool) (expr: ColExpr) : ColExpr =
+            match expr with
+            | Col _
+            | Lit _
+            | Param _
+            | Now _
+            | Arg _ -> expr
+            | ApplyFn((Sqrt | Round) as fn, [ x ]) ->
+                let x' = go true x |> bindIfCompound
+                ApplyFn(fn, [ x' ])
+            | ApplyFn(fn, xs) -> ApplyFn(fn, xs |> List.map (go true))
+            | Binary(EndsWith, a, b) ->
+                let a' = go true a
+                let b' = go true b |> bindIfCompound
+
+                if valPos then
+                    Binary(EndsWith, bindIfCompound a', b')
+                else
+                    Binary(EndsWith, a', b')
+            | Binary((And | Or) as op, a, b) ->
+                let a' = go false a
+                let b' = go false b
+
+                if valPos then
+                    Binary(op, bindIfCompound a', bindIfCompound b')
+                else
+                    Binary(op, a', b')
+            | Binary(op, a, b) ->
+                let a' = go true a
+                let b' = go true b
+
+                if valPos && isConditionExpr expr then
+                    Binary(op, bindIfCompound a', bindIfCompound b')
+                else
+                    Binary(op, a', b')
+            | Not x ->
+                let x' = go false x
+
+                if valPos then Not(bindIfCompound x') else Not x'
+            | IsNull x ->
+                let x' = go true x
+
+                if valPos then IsNull(bindIfCompound x') else IsNull x'
+            | InList(x, items) ->
+                let x' = go true x
+                let items' = items |> List.map (go true)
+
+                if valPos then
+                    InList(bindIfCompound x', items' |> List.map bindIfCompound)
+                else
+                    InList(x', items')
+            | Coalesce xs -> Coalesce(xs |> List.map (go true))
+            | Case(cases, els) ->
+                let cases' = cases |> List.map (fun (w, t) -> go false w, go true t)
+                let els' = go true els
+                Case(cases', els')
+            | Cast(ty, x) -> Cast(ty, go true x)
+            | Convert(x, u) -> Convert(go true x, u)
+            | Rounded(x, r) -> Rounded(go true x, r)
+            | Quotient(a, b, r) -> Quotient(go true a, go true b, r)
+            | InParam(x, n) -> InParam(go true x, n)
+            | Interpolate(x, ks, k, o) -> Interpolate(go true x, ks, k, o)
+            | InterpolateParam(x, n, k, o) -> InterpolateParam(go true x, n, k, o)
+            | InterpolateBound(x, n, v, k, o) -> InterpolateBound(go true x, n, v, k, o)
+            | Call(n, xs) -> Call(n, xs |> List.map (go true))
+
+        let rewritten = go inValuePos e
+        List.ofSeq bindings, rewritten
 
     let rec private renumberScalar (f: int -> int) (s: Scalar) : Scalar =
         let go = renumberScalar f
@@ -395,6 +537,119 @@ module internal Lowering =
         | Relation.Aggregate(input, keys, aggregates, nonEmpty) ->
             Relation.Aggregate(renumber f input, keys, aggregates, nonEmpty)
         | Relation.Ordered(input, keys, limit, offset) -> Relation.Ordered(renumber f input, keys, f limit, f offset)
+
+    /// Append one hoisted temporary column via `Relation.Derive` onto `b`.
+    let private appendHoisted
+        (d: Dialect)
+        (step: int)
+        (b: Built)
+        (_, field: Field, e: ColExpr)
+        : Result<Built, Refusal> =
+        let bind, parameters = binder d step { b with Params = [] }
+
+        lowerExpr step b.Columns bind (Some field.Type) e
+        |> Result.map (fun scalar ->
+            let added = parameters ()
+
+            let derived =
+                { Output = { Alias = ""; Field = field }
+                  Origin = None }
+
+            let computed =
+                (b.Columns |> List.map (fun c -> Scalar.Column c.Output.Alias, c))
+                @ [ scalar, derived ]
+
+            let columns =
+                computed
+                |> List.mapi (fun i (s, c) ->
+                    s,
+                    { c with
+                        Output =
+                            { c.Output with
+                                Alias = mint (b.Next + i) } })
+
+            { b with
+                Relation =
+                    Relation.Derive(
+                        renumber (fun i -> i + List.length added) b.Relation,
+                        columns |> List.map (fun (s, c) -> s, c.Output)
+                    )
+                Columns = columns |> List.map snd
+                Params = added @ b.Params
+                Next = b.Next + List.length columns })
+
+    let private applyHoisted
+        (d: Dialect)
+        (step: int)
+        (b: Built)
+        (hoisted: (string * Field * ColExpr) list)
+        : Result<Built, Refusal> =
+        hoisted
+        |> List.fold (fun acc binding -> acc |> Result.bind (fun bCur -> appendHoisted d step bCur binding)) (Ok b)
+
+    /// A `Filter` over the relation built so far.
+    let private filter (d: Dialect) (step: int) (b: Built) (p: ColExpr) : Result<Built, Refusal> =
+        let schema = schemaOf b.Columns
+
+        let check =
+            firstError
+                [ fun () -> expressionRefusal d step b.Columns p
+                  fun () ->
+                      if Plan.isTotal schema (Filter p) then
+                          None
+                      else
+                          Some(Refusal.MayRefuse(step, "the planner's totality verdict does not admit the predicate"))
+                  fun () ->
+                      match DataFrame.typeOf schema p with
+                      | Some BoolType -> None
+                      | Some ty ->
+                          Some(Refusal.Untyped(step, "the predicate is typed " + ColumnType.tag ty + ", not bool"))
+                      | None -> Some(Refusal.Untyped(step, "the predicate's type is not decided by the schema")) ]
+
+        match check with
+        | Some r -> Error r
+        | None ->
+            let hoisted, p' = hoistAmplifying b.Columns false p
+
+            match hoisted with
+            | [] ->
+                let bind, parameters = binder d step b
+
+                lowerExpr step b.Columns bind (Some BoolType) p'
+                |> Result.map (fun scalar ->
+                    { b with
+                        Relation = Relation.Where(b.Relation, scalar)
+                        Params = parameters () })
+            | _ ->
+                let origCount = List.length b.Columns
+
+                applyHoisted d step b hoisted
+                |> Result.bind (fun b1 ->
+                    let bind, parameters = binder d step b1
+
+                    lowerExpr step b1.Columns bind (Some BoolType) p'
+                    |> Result.map (fun scalar ->
+                        let filtered =
+                            { b1 with
+                                Relation = Relation.Where(b1.Relation, scalar)
+                                Params = parameters () }
+
+                        // Project off the temporary hoisted columns so output schema matches `b.Columns`.
+                        let kept =
+                            filtered.Columns
+                            |> List.truncate origCount
+                            |> List.mapi (fun i c ->
+                                c.Output.Alias,
+                                { c with
+                                    Output =
+                                        { c.Output with
+                                            Alias = mint (filtered.Next + i) } })
+
+                        { filtered with
+                            Relation =
+                                Relation.Select(filtered.Relation, kept |> List.map (fun (a, c) -> a, c.Output))
+                            Columns = kept |> List.map snd
+                            Next = filtered.Next + List.length kept }))
 
     /// The field a `Derive` of `e` named `name` gives its column over the schema, where the schema
     /// decides its type: the compute package's own static walk, so the field is the one the reference
@@ -434,48 +689,54 @@ module internal Lowering =
         | Some r, _ -> Error r
         | None, None -> Error(Refusal.VerbNotLowered(step, "derive"))
         | None, Some field ->
-            // The computed columns are rendered before the select they read from, so the derive's
-            // parameters take the first ordinals and the input's move up past them.
-            let bind, parameters = binder d step { b with Params = [] }
+            let origCount = List.length b.Columns
+            let hoisted, e' = hoistAmplifying b.Columns true e
 
-            lowerExpr step b.Columns bind (Some field.Type) e
-            |> Result.map (fun scalar ->
-                let added = parameters ()
+            applyHoisted d step b hoisted
+            |> Result.bind (fun b1 ->
+                // The computed columns are rendered before the select they read from, so the derive's
+                // parameters take the first ordinals and the input's move up past them.
+                let bind, parameters = binder d step { b1 with Params = [] }
 
-                let derived =
-                    { Output = { Alias = ""; Field = field }
-                      Origin = None }
+                lowerExpr step b1.Columns bind (Some field.Type) e'
+                |> Result.map (fun scalar ->
+                    let added = parameters ()
+                    let baseCols = b1.Columns |> List.truncate origCount
 
-                let computed =
-                    if b.Columns |> List.exists (fun c -> c.Output.Name = name) then
-                        b.Columns
-                        |> List.map (fun c ->
-                            if c.Output.Name = name then
-                                scalar, derived
-                            else
-                                Scalar.Column c.Output.Alias, c)
-                    else
-                        (b.Columns |> List.map (fun c -> Scalar.Column c.Output.Alias, c))
-                        @ [ scalar, derived ]
+                    let derived =
+                        { Output = { Alias = ""; Field = field }
+                          Origin = None }
 
-                let columns =
-                    computed
-                    |> List.mapi (fun i (s, c) ->
-                        s,
-                        { c with
-                            Output =
-                                { c.Output with
-                                    Alias = mint (b.Next + i) } })
+                    let computed =
+                        if baseCols |> List.exists (fun c -> c.Output.Name = name) then
+                            baseCols
+                            |> List.map (fun c ->
+                                if c.Output.Name = name then
+                                    scalar, derived
+                                else
+                                    Scalar.Column c.Output.Alias, c)
+                        else
+                            (baseCols |> List.map (fun c -> Scalar.Column c.Output.Alias, c))
+                            @ [ scalar, derived ]
 
-                { b with
-                    Relation =
-                        Relation.Derive(
-                            renumber (fun i -> i + List.length added) b.Relation,
-                            columns |> List.map (fun (s, c) -> s, c.Output)
-                        )
-                    Columns = columns |> List.map snd
-                    Params = added @ b.Params
-                    Next = b.Next + List.length columns })
+                    let columns =
+                        computed
+                        |> List.mapi (fun i (s, c) ->
+                            s,
+                            { c with
+                                Output =
+                                    { c.Output with
+                                        Alias = mint (b1.Next + i) } })
+
+                    { b1 with
+                        Relation =
+                            Relation.Derive(
+                                renumber (fun i -> i + List.length added) b1.Relation,
+                                columns |> List.map (fun (s, c) -> s, c.Output)
+                            )
+                        Columns = columns |> List.map snd
+                        Params = added @ b1.Params
+                        Next = b1.Next + List.length columns }))
 
     /// A `Project` over the relation built so far.
     let private project (step: int) (b: Built) (pairs: (string * string) list) : Result<Built, Refusal> =
@@ -635,29 +896,32 @@ module internal Lowering =
         |> Result.bind (fun (node, spec) ->
             let rightCols = Model.columns node
 
-            let rightCol (name: string) =
-                rightCols |> List.tryFind (fun (_, c) -> c.Name = name)
-
-            match on |> List.tryFind (fun (l, _) -> Option.isNone (tryCol l b.Columns)) with
-            | Some(l, _) -> Error(Refusal.UnknownColumn(step, l, members b.Columns))
+            match repeated (rightCols |> List.map (fun (_, c) -> c.Name)) with
+            | Some dup -> Error(Refusal.RepeatedName(step, dup))
             | None ->
-                match on |> List.tryFind (fun (_, r) -> Option.isNone (rightCol r)) with
-                | Some(_, r) -> Error(Refusal.UnknownColumn(step, r, rightCols |> List.map (fun (_, c) -> c.Name)))
-                | None ->
-                    let declared =
-                        leftTableOf b on
-                        |> Option.exists (fun (leftTable, pairs) ->
-                            declaredBetween
-                                model
-                                leftTable
-                                node.Id
-                                (pairs |> List.map (fun (l, r) -> l, (fst (rightCol r).Value).Id) |> Set.ofList))
+                let rightCol (name: string) =
+                    rightCols |> List.tryFind (fun (_, c) -> c.Name = name)
 
-                    if not declared then
-                        Error(Refusal.UndeclaredJoin(step, spec.Name, on))
-                    else
-                        let rightRel, rightOut, next = scan node spec b.Next
-                        joinTo step b kind on (rightRel, rightOut, [], next))
+                match on |> List.tryFind (fun (l, _) -> Option.isNone (tryCol l b.Columns)) with
+                | Some(l, _) -> Error(Refusal.UnknownColumn(step, l, members b.Columns))
+                | None ->
+                    match on |> List.tryFind (fun (_, r) -> Option.isNone (rightCol r)) with
+                    | Some(_, r) -> Error(Refusal.UnknownColumn(step, r, rightCols |> List.map (fun (_, c) -> c.Name)))
+                    | None ->
+                        let declared =
+                            leftTableOf b on
+                            |> Option.exists (fun (leftTable, pairs) ->
+                                declaredBetween
+                                    model
+                                    leftTable
+                                    node.Id
+                                    (pairs |> List.map (fun (l, r) -> l, (fst (rightCol r).Value).Id) |> Set.ofList))
+
+                        if not declared then
+                            Error(Refusal.UndeclaredJoin(step, spec.Name, on))
+                        else
+                            let rightRel, rightOut, next = scan node spec b.Next
+                            joinTo step b kind on (rightRel, rightOut, [], next))
 
     /// The planned steps of a grouped operand that keep at most one row per key of its last grouping:
     /// that grouping's keys as the operand's output names them, followed through the projections after
@@ -974,7 +1238,24 @@ module internal Lowering =
 
             let next (r: Result<Built, Refusal>) (rest: Transform list) =
                 match r with
-                | Ok b' -> go (step + 1) b' rest
+                | Ok b' ->
+                    let renderedBytes =
+                        System.Text.Encoding.UTF8.GetByteCount(Render.text d (b'.Params |> List.map snd) b'.Relation)
+
+                    if renderedBytes > maxSqlBytes then
+                        b,
+                        lowered,
+                        Some(
+                            Refusal.MayRefuse(
+                                step,
+                                sprintf
+                                    "lowered SQL size %d bytes exceeds the SQL ceiling (%d)"
+                                    renderedBytes
+                                    maxSqlBytes
+                            )
+                        )
+                    else
+                        go (step + 1) b' rest
                 | Error refusal -> b, lowered, Some refusal
 
             match steps with

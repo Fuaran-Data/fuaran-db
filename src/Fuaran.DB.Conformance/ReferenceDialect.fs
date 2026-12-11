@@ -1,5 +1,7 @@
-/// The reference dialect, for tests only (Phase 1900): an ANSI-shaped rendering, and an in-memory
-/// interpreter of the statement's ABSTRACT FORM, so the placement laws need no database.
+/// The reference dialect (`impl=Fuaran.DB.Provider.Dialect:Fuaran.DB.Conformance.ReferenceDialect`,
+/// packaged in `Fuaran.DB.Conformance` by Phase 57, DECISIONS.md D27): an ANSI-shaped rendering, and
+/// an in-memory interpreter of the statement's ABSTRACT FORM, so the placement laws and consumer test
+/// suites can verify lowered statements against the reference evaluator without a database.
 ///
 /// The interpreter gives the form SQL's relational meaning where SQL and the reference evaluator
 /// part — a keyless aggregate over no rows answers one row unless the form says `NonEmpty`, a join
@@ -8,7 +10,7 @@
 /// primitives (`evalExprInRow`, `aggregateCells`, `rowCompareBy`), which is what a dialect certified
 /// on the declared subset is held to. It reads only what the statement carries: physical
 /// identifiers, minted aliases and parameter ordinals, never a pipeline name.
-module Fuaran.DB.Tests.ReferenceDialect
+module Fuaran.DB.Conformance.ReferenceDialect
 
 open Fuaran.Core
 open Fuaran.Compute
@@ -40,7 +42,8 @@ let private render (c: Construct) (args: string list) : string =
         name + "(" + String.concat ", " args + ")"
 
     match c, args with
-    | Construct.Operator op, [ a; b ] -> "(" + a + " " + operator op + " " + b + ")"
+    | Construct.Operator op, [ a; b ]
+    | Construct.DecimalOperator(op, _, _), [ a; b ] -> "(" + a + " " + operator op + " " + b + ")"
     | Construct.Aggregate CountDistinct, [ a ] -> "COUNT(DISTINCT " + a + ")"
     | Construct.Aggregate fn, _ -> call ((sprintf "%A" fn).ToUpperInvariant())
     | Construct.Function f, _ -> call ((sprintf "%A" f).ToUpperInvariant())
@@ -61,16 +64,19 @@ let dialect: Dialect =
       ConditionAsValue = id
       RenderPaging =
         fun keys limit offset ->
-            "ORDER BY "
-            + (keys
-               |> List.collect (fun (k, dir) ->
-                   [ "CASE WHEN " + k + " IS NULL THEN 1 ELSE 0 END"
-                     k + (if dir = Asc then " ASC" else " DESC") ])
-               |> String.concat ", ")
-            + " LIMIT "
-            + limit
-            + " OFFSET "
-            + offset
+            let order =
+                match keys with
+                | [] -> ""
+                | _ ->
+                    "ORDER BY "
+                    + (keys
+                       |> List.collect (fun (k, dir) ->
+                           [ "CASE WHEN " + k + " IS NULL THEN 1 ELSE 0 END"
+                             k + (if dir = Asc then " ASC" else " DESC") ])
+                       |> String.concat ", ")
+                    + " "
+
+            order + "LIMIT " + limit + " OFFSET " + offset
       MapType = ColumnType.tag
       Refuses =
         fun c ->
@@ -78,6 +84,8 @@ let dialect: Dialect =
             | Construct.Operator Contains
             | Construct.Operator StartsWith
             | Construct.Operator EndsWith ->
+                Some "an engine's pattern matching folds case and reads wildcards (recipe 07)"
+            | Construct.DecimalOperator((Contains | StartsWith | EndsWith), _, _) ->
                 Some "an engine's pattern matching folds case and reads wildcards (recipe 07)"
             | _ -> None
       // The reference engine keeps no change counter; a source over it is fingerprinted by row count.
@@ -213,7 +221,7 @@ let rec private run
 
                 let pick (lrow: Cell[]) (rrow: Cell[] option) =
                     columns
-                    |> List.map (fun (p, o) ->
+                    |> List.map (fun (p, _) ->
                         match p with
                         | Pick.Left a -> lrow[index l.Schema a]
                         | Pick.Right a ->
@@ -292,34 +300,37 @@ let rec private run
                 | Int n -> n
                 | _ -> 0
 
-            let order =
-                if wrong.NullsFirst then
-                    // A deliberately wrong engine, for the laws' falsifier: nulls first ascending.
-                    fun (a: Cell list) (b: Cell list) ->
-                        let flagged (row: Cell list) =
-                            keys
-                            |> List.map (fun (k, _) ->
-                                if Cell.isNull row[index rows.Schema k] then
-                                    Int 0
-                                else
-                                    Int 1)
+            let ordered =
+                match keys with
+                | [] -> rows.Rows
+                | _ ->
+                    let order =
+                        if wrong.NullsFirst then
+                            // A deliberately wrong engine, for the laws' falsifier: nulls first ascending.
+                            fun (a: Cell list) (b: Cell list) ->
+                                let flagged (row: Cell list) =
+                                    keys
+                                    |> List.map (fun (k, _) ->
+                                        if Cell.isNull row[index rows.Schema k] then
+                                            Int 0
+                                        else
+                                            Int 1)
 
-                        match compare (flagged a) (flagged b) with
-                        | 0 -> DataFrame.rowCompareBy rows.Schema keys a b
-                        | c -> c
-                else
-                    DataFrame.rowCompareBy rows.Schema keys
+                                match compare (flagged a) (flagged b) with
+                                | 0 -> DataFrame.rowCompareBy rows.Schema keys a b
+                                | c -> c
+                        else
+                            DataFrame.rowCompareBy rows.Schema keys
 
-            let sorted =
-                rows.Rows
-                |> List.map List.ofArray
-                |> List.sortWith order
-                |> List.map List.toArray
+                    rows.Rows
+                    |> List.map List.ofArray
+                    |> List.sortWith order
+                    |> List.map List.toArray
 
             { rows with
                 Rows =
-                    sorted
-                    |> List.skip (min (count offset) sorted.Length)
+                    ordered
+                    |> List.skip (min (count offset) ordered.Length)
                     |> List.truncate (count limit) })
 
 /// Run a statement's form over tables keyed and named physically, departing from SQL's meaning as `wrong`

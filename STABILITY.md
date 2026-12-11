@@ -35,7 +35,7 @@ public feed, names one contract and is never repacked: a change after that point
 - **The public F# surface of `Fuaran.DB.Dialect.SqlServer`** (the `SqlServer` module), **of
   `Fuaran.DB.Dialect.PostgreSql`** (the `PostgreSql` module) **and of
   `Fuaran.DB.Conformance`** (`Pin`, `Fixture`, `HostFailure`, `Host`, `Verdict`, `FixtureReport`,
-  `Report`, and the functions of `Fixtures` and `Kit`). `Pin` and `Verdict` are closed unions, closed on
+  `Report`, `ReferenceDialect.Wrong`, and the functions of `Fixtures`, `Kit` and `ReferenceDialect`). `Pin` and `Verdict` are closed unions, closed on
   purpose, as above.
 - **The closed unions are closed on purpose.** A case added to `NodeKind`, `ModelOp`,
   `ModelRejection`, `PipelineRefusal`, `WireError`, `TableDrift`, `GrantLevel`, `PolicySite`,
@@ -92,6 +92,14 @@ Draft slot opened ahead of `v0.6.1` for breaking policy tightening (Phase 56) an
   - Join-suffix column naming across `Policy.fs`, `Pipeline.fs` and `Lowering.fs` now uses `Fuaran.Compute.DataFrame.joinRightNames` (`_right`, `_right_2`, ...), closing the `_right_2` column-grant bypass and enabling `_right_2` lineage resolution and lowering.
   - `MinGroupSize` across the model and read tables now combines with `List.max` (strictest lower bound) instead of `List.min`.
   - `Mean` and `Sum` over a `Keyed` column inside a `GroupBy` keyed by that column now stay in `Lin.Picked`, preventing exact-value exfiltration through re-grouping (`DB-GRANT-KEY-IN-RESULT` / `DB-GRANT-KEY-GRAIN`).
+- **Breaking — `Construct` gains `DecimalOperator of op: BinOp * left: (int * int) * right: (int * int)` (Phase 57, DECISIONS.md D27).** Adding a case to the closed union `Construct` breaks exhaustive matches written by external dialect authors. `Lowering.asked` emits `DecimalOperator` for arithmetic binary operators with a `DecimalType` operand so `SqlServer.refuses` statically catches T-SQL `decimal(38,10)` product scale truncation (D15.5) and splits via `FoldSplit`, while `PostgreSql.refuses` and `ReferenceDialect` admit unconstrained decimal multiplication and `Float`/`Int` multiplication continues to lower on SQL Server.
+- **Behavioural — SQL-boundary `MaxRows`, linear CTE lowering, `_right`/`_right_N` redaction, exact parameter binding, and duplicate-column entry guards (Phase 57, DECISIONS.md D27):**
+  - `FoldSplit.lower` now caps every admitted statement at `admitted.Limits.MaxRows` at the SQL boundary (`Relation.Ordered`), including `UnorderedLimit` and early `FoldSplit` prefixes; non-paged statement text in 0.7.0 therefore carries `FETCH NEXT` / `LIMIT` and differs from 0.6.0/0.6.1.
+  - `Recording.reads` now resolves `_right` and `_right_N` (`N >= 2`) joined row-policy column references (and the table's declared row policy) so non-recordable joined classifications are withheld.
+  - `Lowering` hoists compound arguments of duplicating constructs (`Sqrt`, `Round`, `EndsWith`, nested `ConditionAsValue`) into linear bindings, `Render.text` emits a flat top-level `WITH` CTE chain when relation depth exceeds 8, and `Lowering` enforces hard bounds (`maxExprDepth = 64`, `maxExprNodes = 1024`, `maxSqlBytes = 65_536`).
+  - `SqlServer.parameterValue` and `PostgreSql.parameterValue` return typed `Error` values instead of throwing on malformed dates or out-of-range timestamps, reject >28-digit silent decimal rounding/underflow, and reject `NaN`/`Infinity` floats (`Lowering.binder` also places the boundary on non-finite float literals).
+  - `FoldSplit.sourceTable` and `Lowering.join` reject duplicate table column names with `Refusal.RepeatedName`.
+- **Additive — `Fuaran.DB.Conformance` gains the `ReferenceDialect` module** (`dialect`, `Wrong`, `right`, `executeAs`, `execute`), moved out of the test project with no database driver dependency (Phase 57, DECISIONS.md D27).
 
 ### 0.6.1
 

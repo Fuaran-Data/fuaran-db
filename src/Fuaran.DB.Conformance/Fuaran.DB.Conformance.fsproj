@@ -16,6 +16,7 @@
   <ItemGroup>
     <Compile Include="Fixtures.fs" />
     <Compile Include="Kit.fs" />
+    <Compile Include="ReferenceDialect.fs" />
   </ItemGroup>
 
   <ItemGroup>

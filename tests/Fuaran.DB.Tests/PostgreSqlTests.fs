@@ -425,7 +425,9 @@ let tests =
 
           testCase "booleans are conditions as they are, and aggregates are spelled for PostgreSQL's types"
           <| fun _ ->
-              Expect.isTrue ((text "filter-bool-column").EndsWith "WHERE \"c7\"") "a boolean column is a condition"
+              let boolFilter = text "filter-bool-column"
+              Expect.stringContains boolFilter "WHERE \"c7\")" "a boolean column is a condition"
+              Expect.stringContains boolFilter "LIMIT $1 OFFSET $2" "capped at MaxRows at the SQL boundary"
 
               Expect.stringContains
                   (text "filter-condition-as-value")
@@ -743,6 +745,41 @@ let tests =
 
                   Expect.isNonEmpty (literalsOf source) (sprintf "%s was read" file)
                   Expect.equal (dialectSpellingsIn source) [] (sprintf "%s writes a dialect's spelling" file)
+
+          testCase
+              "Phase 57 (D2d/F12): PostgreSql.parameterValue refuses bad dates, overflow ticks, rounding decimals and non-finite floats without throwing"
+          <| fun _ ->
+              // Malformed dates must return Error, never throw FormatException
+              Expect.isError (PostgreSql.parameterValue (Date "not-a-date")) "malformed date"
+              Expect.isError (PostgreSql.parameterValue (Date "2026-02-30")) "impossible calendar date"
+              Expect.isError (PostgreSql.parameterValue (Date "0000-01-01")) "year 0 date"
+
+              // Post-9999 or out-of-range timestamps must return Error, never throw Overflow/ArgumentOutOfRange
+              Expect.isError (PostgreSql.parameterValue (Timestamp "10000-01-01T00:00:00Z")) "post-9999 timestamp"
+              Expect.isError (PostgreSql.parameterValue (Timestamp "99999-12-31T23:59:59Z")) "extreme year timestamp"
+
+              // >28-digit decimal silent rounding or underflow to 0m must return Error
+              Expect.isError
+                  (PostgreSql.parameterValue (Decimal "0.12345678901234567890123456789999"))
+                  ">28-digit fractional decimal would silently round"
+
+              Expect.isError
+                  (PostgreSql.parameterValue (Decimal "0.00000000000000000000000000001"))
+                  "tiny decimal would silently underflow to 0m"
+
+              Expect.isError
+                  (PostgreSql.parameterValue (Decimal "12345678901234567890123456789.5"))
+                  "large decimal with fraction would silently round"
+
+              // Non-finite floats must return Error cleanly
+              Expect.isError (PostgreSql.parameterValue (Float Double.NaN)) "NaN float"
+              Expect.isError (PostgreSql.parameterValue (Float Double.PositiveInfinity)) "+Infinity float"
+              Expect.isError (PostgreSql.parameterValue (Float Double.NegativeInfinity)) "-Infinity float"
+
+              // Valid values still bind cleanly
+              Expect.isOk (PostgreSql.parameterValue (Date "2026-06-02")) "valid date"
+              Expect.isOk (PostgreSql.parameterValue (Decimal "12345.6789")) "exact decimal"
+              Expect.isOk (PostgreSql.parameterValue (Float 3.14)) "finite float"
 
           // THE ARMED LEG. With a server configured it runs the kit against it and fails on any unexpected
           // difference; with none it is Pending — reported as ignored, never failed — and the run's output

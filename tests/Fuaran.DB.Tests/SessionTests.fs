@@ -11,6 +11,7 @@ open Fuaran.Core
 open Fuaran.Compute
 open Fuaran.DB
 open Fuaran.DB.Provider
+open Fuaran.DB.Conformance
 open Fuaran.DB.Session
 open Fuaran.DB.Tests.Sample
 
@@ -1547,7 +1548,132 @@ let tests =
               | Error(WireError.UnknownKind(p, "masked", tags)) ->
                   Expect.equal p path "the path the 0.3.0 reader named"
                   Expect.equal tags Policy.levelTags "naming every tag this version knows"
-              | other -> failtestf "an unknown level tag: %A" other ]
+              | other -> failtestf "an unknown level tag: %A" other
+
+          testCase
+              "Phase 57 (D2b): Recording.reads matches joined _right and _right_2 row-policy columns and withholds values"
+          <| fun _ ->
+              // Two tables sharing column name `region`: `left_t.region` is public/recordable, while
+              // `right_t.region` is personal (NOT recordable) and governed by a row policy on `right_t.region`.
+              let joinedModel: ModelNode =
+                  { Id = "m:join-redact"
+                    Kind =
+                      NodeKind.Model
+                          { Name = "join-redact"
+                            Classifications = [ "public"; "personal" ]
+                            Recordable = [ "public" ] }
+                    Children =
+                      [ { Id = "s:db"
+                          Kind = NodeKind.Source { Name = "db"; Fingerprint = None }
+                          Children =
+                            [ { Id = "t:left"
+                                Kind = NodeKind.Table { Name = "left_t"; Physical = "LEFT_T" }
+                                Children =
+                                  [ { Id = "c:l:id"
+                                      Kind = NodeKind.Column(ColumnSpec.create "id" "ID" IntType "public")
+                                      Children = [] }
+                                    { Id = "c:l:region"
+                                      Kind = NodeKind.Column(ColumnSpec.create "region" "REGION" StringType "public")
+                                      Children = [] }
+                                    { Id = "c:l:region_right"
+                                      Kind =
+                                        NodeKind.Column(ColumnSpec.create "region_right" "REGION_R" StringType "public")
+                                      Children = [] } ] }
+                              { Id = "t:right"
+                                Kind =
+                                  NodeKind.Table
+                                      { Name = "right_t"
+                                        Physical = "RIGHT_T" }
+                                Children =
+                                  [ { Id = "c:r:id"
+                                      Kind = NodeKind.Column(ColumnSpec.create "id" "ID" IntType "public")
+                                      Children = [] }
+                                    { Id = "c:r:region"
+                                      Kind = NodeKind.Column(ColumnSpec.create "region" "REGION" StringType "personal")
+                                      Children = [] }
+                                    { Id = "rp:right"
+                                      Kind =
+                                        NodeKind.RowPolicy
+                                            { Name = "own-region"
+                                              Predicate = Binary(Eq, Col "region", Param "tenant") }
+                                      Children = [] } ] } ] }
+                        { Id = "j:lr"
+                          Kind =
+                            NodeKind.Join
+                                { Name = "lr"
+                                  Left = "t:left"
+                                  Right = "t:right"
+                                  On = [ "c:l:id", "c:r:id" ] }
+                          Children = [] }
+                        { Id = "l:all"
+                          Kind =
+                            NodeKind.Limit
+                                { Name = "all"
+                                  MaxRows = 100
+                                  MaxJoins = Some 2
+                                  MaxGroupKeys = Some 2
+                                  MinGroupSize = None
+                                  TimeoutSeconds = Some 30 }
+                          Children = [] } ] }
+
+              // Direct Recording.reads check for both `_right` and `_right_2` rewritten row-policy predicates
+              let rulesRight =
+                  [ PolicyRule.ColumnsGranted
+                        [ { Table = "left_t"
+                            Column = "id"
+                            Classification = "public" },
+                          GrantLevel.RowLevel ]
+                    PolicyRule.RowPolicyApplied(
+                        "right_t",
+                        "own-region",
+                        2,
+                        Binary(Eq, Col "region_right", Lit(Str "north"))
+                    ) ]
+
+              let rulesRight2 =
+                  [ PolicyRule.ColumnsGranted
+                        [ { Table = "left_t"
+                            Column = "id"
+                            Classification = "public" },
+                          GrantLevel.RowLevel ]
+                    PolicyRule.RowPolicyApplied(
+                        "right_t",
+                        "own-region",
+                        2,
+                        Binary(Eq, Col "region_right_2", Lit(Str "north"))
+                    ) ]
+
+              Expect.contains
+                  (Recording.reads joinedModel rulesRight)
+                  "personal"
+                  "_right-suffixed row-policy column classification must be included"
+
+              Expect.contains
+                  (Recording.reads joinedModel rulesRight2)
+                  "personal"
+                  "_right_2-suffixed row-policy column classification must be included"
+
+              // End-to-end admission through Policy.admit: left_t already has `region` and `region_right`,
+              // so right_t's row policy is rewritten to `region_right_2`. Recording.reads MUST see `personal`.
+              let subj: Subject =
+                  { Principal = "analyst"
+                    Attributes = Map.ofList [ "tenant", Str "north" ]
+                    Grants =
+                      [ { Classification = "public"
+                          Level = GrantLevel.RowLevel } ] }
+
+              let pipeline =
+                  [ Join(Ref "right_t", [ "id", "id" ], Inner)
+                    Project [ "id", "id" ]
+                    Limit(Slot.Lit 10, Slot.Lit 0) ]
+
+              match Policy.admit joinedModel subj (Ref "left_t") pipeline with
+              | Error r -> failtestf "admit failed: %s" (Policy.describe r)
+              | Ok a ->
+                  Expect.contains
+                      (Recording.reads joinedModel a.Applied)
+                      "personal"
+                      "admitted joined row policy over colliding _right_2 column must withhold personal values" ]
 
 // ---- the corpus vectors (`--write-fixtures`) ----
 

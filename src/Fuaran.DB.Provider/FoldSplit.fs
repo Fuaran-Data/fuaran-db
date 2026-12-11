@@ -97,18 +97,70 @@ module FoldSplit =
             match Model.tryTable name model with
             | None -> Error(Refusal.UnknownSource(name, Model.tables model |> List.map (fun (_, t) -> t.Name)))
             | Some(node, spec) ->
-                if List.isEmpty (Model.columns node) then
+                let cols = Model.columns node
+
+                if List.isEmpty cols then
                     Error(Refusal.EmptyRow 0)
                 else
-                    Ok(node, spec)
+                    match
+                        cols
+                        |> List.map (fun (_, c) -> c.Name)
+                        |> List.countBy id
+                        |> List.tryFind (fun (_, n) -> n > 1)
+                        |> Option.map fst
+                    with
+                    | Some dup -> Error(Refusal.RepeatedName(0, dup))
+                    | None -> Ok(node, spec)
 
-    /// Lower `pipeline` over `source` against `model` through `dialect`, with no policy: the
-    /// placement laws' entry point, internal so that nothing outside this assembly lowers a pipeline
-    /// the policy has not admitted (DECISIONS.md D5). `Error` only when no statement can be written
-    /// at all (the source is embedded, unmodelled, or has no columns); otherwise the statement for the
-    /// longest lowerable prefix of the planned pipeline, the steps left to run locally, and the rule
-    /// that stopped the prefix.
-    let internal lowerUnchecked
+    /// Enforce an admitted `MaxRows` ceiling at the SQL boundary (DECISIONS.md D27):
+    /// - If the form already ends in `Relation.Ordered`, clamp its bound limit parameter to `<= cap`.
+    /// - Otherwise (`UnorderedLimit`, early `FoldSplit`, or any uncapped prefix), wrap the form in an
+    ///   unordered `Relation.Ordered(form, [], capOrd, zeroOrd)` so SQL never streams more than `MaxRows`
+    ///   rows across the wire. When the sole remaining suffix step is a literal `Limit(n, offset)`, cap at
+    ///   `min cap (max 0 n + max 0 offset)` so both the ceiling and offset+count semantics hold.
+    let private enforceMaxRows
+        (dialect: Dialect)
+        (maxRows: int option)
+        (suffix: Transform list)
+        (built: Built)
+        : Result<Built, Refusal> =
+        match maxRows with
+        | None -> Ok built
+        | Some rawCap ->
+            let cap = max 0 rawCap
+
+            match built.Relation with
+            | Relation.Ordered(_, _, limitOrd, _) ->
+                let clampedParams =
+                    built.Params
+                    |> List.mapi (fun i (cell, ty) ->
+                        if i = limitOrd then
+                            match cell with
+                            | Int n when n > cap -> Int cap, ty
+                            | _ -> cell, ty
+                        else
+                            cell, ty)
+
+                Ok { built with Params = clampedParams }
+            | _ ->
+                match dialect.Refuses(Construct.Parameter IntType) with
+                | Some why -> Error(Refusal.DialectRefuses(0, Construct.Parameter IntType, why))
+                | None ->
+                    let sqlCap =
+                        match suffix with
+                        | [ Limit(Slot.Lit n, Slot.Lit offset) ] ->
+                            let need = int64 (max 0 n) + int64 (max 0 offset)
+                            int (min (int64 cap) need)
+                        | _ -> cap
+
+                    let at = List.length built.Params
+
+                    Ok
+                        { built with
+                            Relation = Relation.Ordered(built.Relation, [], at, at + 1)
+                            Params = built.Params @ [ Int sqlCap, IntType; Int 0, IntType ] }
+
+    let private lowerCore
         (model: ModelNode)
         (dialect: Dialect)
         (operands: Operand list)
@@ -116,9 +168,10 @@ module FoldSplit =
         (pipeline: Transform list)
         (bindings: Bindings)
         (timeoutSeconds: int option)
+        (maxRows: int option)
         : Result<Lowered, Refusal> =
         sourceTable model source
-        |> Result.map (fun (node, spec) ->
+        |> Result.bind (fun (node, spec) ->
             let bound = bind bindings pipeline
             let report = Plan.explain (Model.schemaOf node) bound
 
@@ -151,43 +204,65 @@ module FoldSplit =
                       Next = next }
                     report.Planned
 
-            let form = built.Relation
+            let suffix = List.skip lowered report.Planned
 
-            { Statement =
-                { Text = Render.text dialect (built.Params |> List.map snd) form
-                  Parameters =
-                    built.Params
-                    |> List.mapi (fun i (value, ty) ->
-                        { Ordinal = i
-                          Marker = dialect.ParameterMarker i
-                          Value = value
-                          Type = ty
-                          DialectType = dialect.MapType ty })
-                  Columns = Relation.outputs form
-                  Form = form
-                  TimeoutSeconds = timeoutSeconds }
-              Suffix = List.skip lowered report.Planned
-              Split =
-                { Plan = report
-                  Lowered = lowered
-                  Boundary = boundary
-                  Operands =
-                    operands
-                    |> List.map (fun (o, plan) ->
-                        { Name = o.Name
-                          Table = o.Table
-                          Plan = plan }) }
-              Operands = operands |> List.map fst })
+            enforceMaxRows dialect maxRows suffix built
+            |> Result.map (fun capped ->
+                let form = capped.Relation
+
+                { Statement =
+                    { Text = Render.text dialect (capped.Params |> List.map snd) form
+                      Parameters =
+                        capped.Params
+                        |> List.mapi (fun i (value, ty) ->
+                            { Ordinal = i
+                              Marker = dialect.ParameterMarker i
+                              Value = value
+                              Type = ty
+                              DialectType = dialect.MapType ty })
+                      Columns = Relation.outputs form
+                      Form = form
+                      TimeoutSeconds = timeoutSeconds }
+                  Suffix = suffix
+                  Split =
+                    { Plan = report
+                      Lowered = lowered
+                      Boundary = boundary
+                      Operands =
+                        operands
+                        |> List.map (fun (o, plan) ->
+                            { Name = o.Name
+                              Table = o.Table
+                              Plan = plan }) }
+                  Operands = operands |> List.map fst }))
+
+    /// Lower `pipeline` over `source` against `model` through `dialect`, with no policy: the
+    /// placement laws' entry point, internal so that nothing outside this assembly lowers a pipeline
+    /// the policy has not admitted (DECISIONS.md D5). `Error` only when no statement can be written
+    /// at all (the source is embedded, unmodelled, or has no columns); otherwise the statement for the
+    /// longest lowerable prefix of the planned pipeline, the steps left to run locally, and the rule
+    /// that stopped the prefix.
+    let internal lowerUnchecked
+        (model: ModelNode)
+        (dialect: Dialect)
+        (operands: Operand list)
+        (source: DataSource)
+        (pipeline: Transform list)
+        (bindings: Bindings)
+        (timeoutSeconds: int option)
+        : Result<Lowered, Refusal> =
+        lowerCore model dialect operands source pipeline bindings timeoutSeconds None
 
     /// Lower an ADMITTED pipeline through `dialect`: the pipeline the policy rewrote, over its source,
     /// against its model, with the grouped operands it admitted, the statement carrying the admitted
-    /// timeout. A pipeline reaches a statement only through `Policy.admit` or `Policy.admitWith`, so an
+    /// timeout and strictly capped at `admitted.Limits.MaxRows` at the SQL boundary (DECISIONS.md D27).
+    /// A pipeline reaches a statement only through `Policy.admit` or `Policy.admitWith`, so an
     /// ungated read is not expressible (DECISIONS.md D5). `Error` only when no statement can be written
     /// at all (the source is embedded, unmodelled, or has no columns); otherwise the statement for the
     /// longest lowerable prefix of the planned pipeline, the steps left to run locally, and the rule that
     /// stopped the prefix.
     let lower (admitted: Admitted) (dialect: Dialect) (bindings: Bindings) : Result<Lowered, Refusal> =
-        lowerUnchecked
+        lowerCore
             admitted.Model
             dialect
             admitted.Operands
@@ -195,6 +270,7 @@ module FoldSplit =
             admitted.Pipeline
             bindings
             (Some admitted.TimeoutSeconds)
+            (Some admitted.Limits.MaxRows)
 
     /// The split alone: where the boundary falls in the admitted pipeline as planned, and the rule
     /// that put it there.

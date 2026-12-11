@@ -114,7 +114,7 @@ module SqlServer =
         | _ -> String.concat ", " args
 
     /// Why each construct the dialect does not lower is refused. `None`: it lowers.
-    let refuses (c: Construct) : string option =
+    let rec refuses (c: Construct) : string option =
         match c with
         | Construct.Function f ->
             match f with
@@ -215,9 +215,23 @@ module SqlServer =
         | Construct.EmptyList -> Some "T-SQL cannot spell IN ()"
         // Outside the declared subset; the lowering excludes it before a dialect is asked.
         | Construct.Interpolation -> Some "an interpolation is evaluated locally"
+        // T-SQL multiplies decimal(p1,s1) * decimal(p2,s2) as decimal(p1+p2+1, s1+s2), capping precision
+        // at 38 and reducing scale to as low as 6 when precision overflows 38 (DECISIONS.md D15.5, D27).
+        | Construct.DecimalOperator(op, (lp, ls), (rp, rs)) ->
+            match op with
+            | Mul when lp + rp + 1 > 38 && ls + rs > 0 ->
+                Some(
+                    sprintf
+                        "decimal product scale truncation: T-SQL types decimal(%d,%d) * decimal(%d,%d) with reduced scale (decimal(38,6)), where the reference is exact (DECISIONS.md D15.5)"
+                        lp
+                        ls
+                        rp
+                        rs
+                )
+            | _ -> refuses (Construct.Operator op)
 
     /// A function or an operator over rendered arguments; only what `refuses` admits is reached.
-    let private render (c: Construct) (args: string list) : string =
+    let rec private render (c: Construct) (args: string list) : string =
         match c with
         | Construct.Function f ->
             match f with
@@ -267,6 +281,7 @@ module SqlServer =
         // and the excluded constructs never reach a dialect; spelled for totality only.
         | Construct.Aggregate fn -> call ((sprintf "%A" fn).ToUpperInvariant()) args
         | Construct.Cast ty -> "CAST(" + one args + " AS " + mapType ty + ")"
+        | Construct.DecimalOperator(op, _, _) -> render (Construct.Operator op) args
         | Construct.Join _
         | Construct.Parameter _
         | Construct.Rounding _
@@ -365,21 +380,41 @@ module SqlServer =
     let private dateFormat = "yyyy-MM-dd"
     let private epochTicks = DateTime(1970, 1, 1).Ticks
     let private ticksPerSecond = 10_000_000L
+    let private minDateTimeSecond = -epochTicks / ticksPerSecond
+
+    let private maxDateTimeSecond =
+        (DateTime.MaxValue.Ticks - epochTicks) / ticksPerSecond
 
     /// A canonical timestamp as the `DateTime` the engine stores, exact to its fraction: `datetime2`
     /// keeps the 100 ns tick a `DateTime` does. `Error` for a text that is not canonical, an instant
-    /// before the year 1, or a fraction finer than a tick.
+    /// outside `[0001-01-01, 9999-12-31]`, or a fraction finer than a tick.
     let private instantValue (s: string) : Result<DateTime, string> =
         match TemporalText.tryInstant TimeUnit.Nanoseconds s with
         | None -> Error(sprintf "the timestamp %s is not canonical" s)
         | Some(_, nanos) when nanos % 100 <> 0 -> Error(sprintf "the timestamp %s is finer than datetime2's 100 ns" s)
         | Some(second, nanos) ->
-            let ticks = epochTicks + int64 second * ticksPerSecond + int64 (nanos / 100)
-
-            if ticks < 0L then
+            if Double.IsNaN second || Double.IsInfinity second then
+                Error(sprintf "the timestamp %s is not finite" s)
+            elif second < float minDateTimeSecond then
                 Error(sprintf "the timestamp %s is before the year 1, which datetime2 cannot hold" s)
+            elif second > float maxDateTimeSecond then
+                Error(sprintf "the timestamp %s is after the year 9999, which datetime2 cannot hold" s)
             else
-                Ok(DateTime(ticks, DateTimeKind.Unspecified))
+                let sec = int64 second
+                let tickOffset = int64 (nanos / 100)
+
+                if
+                    sec = maxDateTimeSecond
+                    && tickOffset > DateTime.MaxValue.Ticks - (epochTicks + sec * ticksPerSecond)
+                then
+                    Error(sprintf "the timestamp %s is after the year 9999, which datetime2 cannot hold" s)
+                else
+                    let ticks = epochTicks + sec * ticksPerSecond + tickOffset
+
+                    if ticks < DateTime.MinValue.Ticks || ticks > DateTime.MaxValue.Ticks then
+                        Error(sprintf "the timestamp %s is outside the range datetime2 holds" s)
+                    else
+                        Ok(DateTime(ticks, DateTimeKind.Unspecified))
 
     /// A `DateTime` the engine answered, as a canonical timestamp at `unit`: its fraction written at the
     /// unit, never truncated. `Error` naming the value when it is finer than the unit holds.
@@ -411,15 +446,35 @@ module SqlServer =
         match c with
         | Null -> Ok(box DBNull.Value)
         | Int i -> Ok(box i)
+        | Float f when Double.IsNaN f || Double.IsInfinity f ->
+            Error(
+                sprintf
+                    "the float %s is not finite and cannot be bound as a SQL parameter"
+                    (f.ToString(CultureInfo.InvariantCulture))
+            )
         | Float f -> Ok(box f)
         | Bool b -> Ok(box b)
         | Str s -> Ok(box s)
-        | Date s -> Ok(box (DateTime.ParseExact(s, dateFormat, CultureInfo.InvariantCulture)))
+        | Date s ->
+            if not (TemporalText.isCanonicalDate s) then
+                Error(sprintf "the date %s is not a canonical YYYY-MM-DD date" s)
+            else
+                match DateTime.TryParseExact(s, dateFormat, CultureInfo.InvariantCulture, DateTimeStyles.None) with
+                | true, d -> Ok(box d)
+                | false, _ -> Error(sprintf "the date %s is outside the range a .NET DateTime holds" s)
         | Timestamp s -> instantValue s |> Result.map box
         | Decimal s ->
-            match Decimal.TryParse(s, NumberStyles.Number, CultureInfo.InvariantCulture) with
-            | true, d -> Ok(box d)
-            | false, _ -> Error(sprintf "the decimal %s is outside the range a .NET decimal holds" s)
+            match DecimalText.tryCanonical s with
+            | None -> Error(sprintf "the decimal %s is not canonical" s)
+            | Some canonical ->
+                let style = NumberStyles.AllowLeadingSign ||| NumberStyles.AllowDecimalPoint
+
+                match Decimal.TryParse(canonical, style, CultureInfo.InvariantCulture) with
+                | true, d when DecimalText.tryCanonical (d.ToString(CultureInfo.InvariantCulture)) = Some canonical ->
+                    Ok(box d)
+                | true, _ ->
+                    Error(sprintf "the decimal %s cannot be represented exactly as a .NET decimal without rounding" s)
+                | false, _ -> Error(sprintf "the decimal %s is outside the range a .NET decimal holds" s)
 
     /// A result cell as the driver read it, decoded into the column type the statement selects. An
     /// `int` column read as a 64-bit value is a widened `Sum`, refused past int32 exactly as the

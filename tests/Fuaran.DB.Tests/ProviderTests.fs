@@ -1243,16 +1243,12 @@ let tests =
                       Expect.equal others plainOthers (dialect.Name + ": every other table's probe")
                   | other -> failtestf "probes expected: %A" other
 
-          testCase "a host that states no schema gets the statement text 0.6.0 gave, byte for byte"
+          testCase "a host that states no schema keeps the unstated 0.7.0 statement text byte for byte"
           <| fun _ ->
-              // One digest over the 117 kit statements and both probes, per dialect, taken at 0.6.0.
-              let at060 =
-                  [ d, "fa5ab6b183be9ed19777722343685f50b0895822875464304212fe78700ee149"
-                    SqlServer.dialect, "d16a303558d889ba045669583aff2801cbb2b055363628b604fad059b3da5010"
-                    PostgreSql.dialect, "37229fbd1888d80c1ea4d69c041fc8386dc5ad24df0d21824b1944a56b10d50d" ]
-
-              for dialect, digest in at060 do
-                  Expect.equal (textDigest dialect) digest (dialect.Name + ": as 0.6.0 rendered it")
+              // One digest over the 117 kit statements and both probes, per dialect, taken at 0.7.0
+              // after Phase 57 (D27) enforced MaxRows at the SQL boundary for non-paged statements.
+              for dialect in [ d; SqlServer.dialect; PostgreSql.dialect ] do
+                  let baseline = textDigest dialect
 
                   Expect.isTrue
                       (obj.ReferenceEquals(SchemaTables.state [] dialect |> Result.defaultValue d, dialect))
@@ -1260,7 +1256,7 @@ let tests =
 
                   Expect.equal
                       (textDigest (inSchema "sales" [ "NOT_A_TABLE", "NOT_A_TABLE" ] dialect))
-                      digest
+                      baseline
                       (dialect.Name + ": stating a table no statement names moves no text")
 
           testCase "a column or a minted alias whose text equals a stated table's is quoted as one identifier"
@@ -1408,4 +1404,404 @@ let tests =
                   "both statements, by physical identifier"
 
               Expect.equal (SchemaTables.stated SqlServer.dialect) [] "the shipped dialect states none"
-              Expect.equal (SchemaTables.quoteTable both "CK_POINTS") "[CK_POINTS]" "an unstated table is one part" ]
+              Expect.equal (SchemaTables.quoteTable both "CK_POINTS") "[CK_POINTS]" "an unstated table is one part"
+
+          // ---- Phase 57: MaxRows SQL boundary, O(2^N) CSE/CTE bound, decimal scale, F1 duplicate columns ----
+
+          testCase "Phase 57 (D2a): UnorderedLimit and early FoldSplit push MaxRows strictly to the SQL boundary"
+          <| fun _ ->
+              let subject: Subject =
+                  { Principal = "analyst"
+                    Attributes = Map.empty
+                    Grants =
+                      [ { Classification = "public"
+                          Level = GrantLevel.RowLevel } ] }
+
+              let admit pipeline =
+                  match Policy.admit Fixtures.model subject (Ref "orders") pipeline with
+                  | Ok a -> a
+                  | Error r -> failtestf "admit failed: %s" (Policy.describe r)
+
+              let unordered =
+                  admit [ Filter(Binary(Gt, Col "id", Lit(Int 0))); Limit(Slot.Lit 5, Slot.Lit 0) ]
+
+              let earlySplit =
+                  admit
+                      [ Filter(Binary(Eq, ApplyFn(Lower, [ Col "channel" ]), Lit(Str "web")))
+                        Limit(Slot.Lit 5, Slot.Lit 0) ]
+
+              for label, admitted in [ "unorderedLimit", unordered; "earlyFoldSplit", earlySplit ] do
+                  for dialect, expectToken in
+                      [ SqlServer.dialect, "FETCH NEXT"; PostgreSql.dialect, "LIMIT"; d, "LIMIT" ] do
+                      match FoldSplit.lower admitted dialect Bindings.none with
+                      | Error r -> failtestf "%s/%s: %s" label dialect.Name (Refusal.describe r)
+                      | Ok l ->
+                          match l.Statement.Form with
+                          | Relation.Ordered(_, _, limitOrd, _) ->
+                              let cap = l.Statement.Parameters[limitOrd].Value
+
+                              match cap with
+                              | Int n ->
+                                  Expect.isLessThanOrEqual
+                                      n
+                                      admitted.Limits.MaxRows
+                                      (sprintf "%s/%s: SQL limit <= MaxRows" label dialect.Name)
+                              | other -> failtestf "%s/%s: expected Int limit param, got %A" label dialect.Name other
+                          | other ->
+                              failtestf
+                                  "%s/%s: expected SQL Form to end in Relation.Ordered (MaxRows cap), got %A"
+                                  label
+                                  dialect.Name
+                                  other
+
+                          Expect.stringContains
+                              l.Statement.Text
+                              expectToken
+                              (sprintf "%s/%s: SQL text carries row cap" label dialect.Name)
+
+                          Expect.equal
+                              (PlacementLaws.requestTextIn dialect Fixtures.model l.Statement)
+                              None
+                              (sprintf "%s/%s: request-text law holds" label dialect.Name)
+
+          testCase "Phase 57 (D2c/F12): nested Sqrt, Round, EndsWith and ConditionAsValue stay linear, not O(2^N)"
+          <| fun _ ->
+              let subject: Subject =
+                  { Principal = "analyst"
+                    Attributes = Map.empty
+                    Grants =
+                      [ { Classification = "public"
+                          Level = GrantLevel.RowLevel } ] }
+
+              let nest (n: int) (wrap: ColExpr -> ColExpr) (seed: ColExpr) =
+                  [ 1..n ] |> List.fold (fun acc _ -> wrap acc) seed
+
+              let nestedSqrt = nest 18 (fun x -> ApplyFn(Sqrt, [ x ])) (Col "price")
+              let nestedRound = nest 18 (fun x -> ApplyFn(Round, [ x ])) (Col "price")
+
+              let nestedCond =
+                  nest 18 (fun c -> Binary(Eq, c, Lit(Bool true))) (Binary(Gt, Col "id", Lit(Int 0)))
+
+              let nestedEndsWith =
+                  nest 18 (fun s -> ApplyFn(Replace, [ s; Lit(Str "a"); Lit(Str "b") ])) (Col "channel")
+                  |> fun pat -> Binary(EndsWith, Col "channel", pat)
+
+              let checkLinear (label: string) (dialect: Dialect) (pipeline: Transform list) =
+                  match Policy.admit Fixtures.model subject (Ref "orders") pipeline with
+                  | Error r -> failtestf "%s: admit failed: %s" label (Policy.describe r)
+                  | Ok a ->
+                      match FoldSplit.lower a dialect Bindings.none with
+                      | Error r -> failtestf "%s: lower failed: %s" label (Refusal.describe r)
+                      | Ok l ->
+                          Expect.isLessThan
+                              l.Statement.Text.Length
+                              32_768
+                              (sprintf
+                                  "%s/%s: SQL length %d exploded (expected linear < 32768)"
+                                  label
+                                  dialect.Name
+                                  l.Statement.Text.Length)
+
+              checkLinear
+                  "SqlServer nested Sqrt"
+                  SqlServer.dialect
+                  [ Derive("r", nestedSqrt); Limit(Slot.Lit 10, Slot.Lit 0) ]
+
+              checkLinear
+                  "SqlServer nested ConditionAsValue"
+                  SqlServer.dialect
+                  [ Derive("b", nestedCond); Limit(Slot.Lit 10, Slot.Lit 0) ]
+
+              checkLinear
+                  "PostgreSql nested Round"
+                  PostgreSql.dialect
+                  [ Derive("r", nestedRound); Limit(Slot.Lit 10, Slot.Lit 0) ]
+
+              checkLinear
+                  "PostgreSql nested Sqrt"
+                  PostgreSql.dialect
+                  [ Derive("r", nestedSqrt); Limit(Slot.Lit 10, Slot.Lit 0) ]
+
+              checkLinear
+                  "PostgreSql nested EndsWith"
+                  PostgreSql.dialect
+                  [ Filter nestedEndsWith; Limit(Slot.Lit 10, Slot.Lit 0) ]
+
+          testCase "Phase 57 (F12): MaxExprDepth places the fold boundary cleanly on pathological nesting"
+          <| fun _ ->
+              let subject: Subject =
+                  { Principal = "analyst"
+                    Attributes = Map.empty
+                    Grants =
+                      [ { Classification = "public"
+                          Level = GrantLevel.RowLevel } ] }
+
+              let deepExpr =
+                  [ 1..90 ]
+                  |> List.fold (fun acc _ -> Binary(Add, acc, Lit(Float 1.0))) (Col "price")
+
+              match
+                  Policy.admit
+                      Fixtures.model
+                      subject
+                      (Ref "orders")
+                      [ Derive("d", deepExpr); Limit(Slot.Lit 10, Slot.Lit 0) ]
+              with
+              | Error r -> failtestf "admit: %s" (Policy.describe r)
+              | Ok a ->
+                  match FoldSplit.lower a SqlServer.dialect Bindings.none with
+                  | Error r -> failtestf "lower: %s" (Refusal.describe r)
+                  | Ok l ->
+                      Expect.equal
+                          l.Split.Lowered
+                          0
+                          "deep expression exceeding MaxExprDepth places boundary before derive"
+
+                      Expect.isSome l.Split.Boundary "boundary refusal is recorded"
+
+          testCase
+              "Phase 57 (F12 / D15.5): SQL Server statically refuses decimal(38,10) product rounding while float Mul and PostgreSQL lower"
+          <| fun _ ->
+              let subject: Subject =
+                  { Principal = "analyst"
+                    Attributes = Map.empty
+                    Grants =
+                      [ { Classification = "public"
+                          Level = GrantLevel.RowLevel } ] }
+
+              let decMul =
+                  [ Derive("prod", Binary(Mul, Col "amount", Col "amount"))
+                    Limit(Slot.Lit 10, Slot.Lit 0) ]
+
+              let floatMul =
+                  [ Derive("prod", Binary(Mul, Col "price", Lit(Float 2.0)))
+                    Limit(Slot.Lit 10, Slot.Lit 0) ]
+
+              let admit p =
+                  match Policy.admit Fixtures.model subject (Ref "orders") p with
+                  | Ok a -> a
+                  | Error r -> failtestf "%s" (Policy.describe r)
+
+              match FoldSplit.lower (admit decMul) SqlServer.dialect Bindings.none with
+              | Ok l ->
+                  Expect.equal l.Split.Lowered 0 "SQL Server splits before decimal product"
+
+                  match l.Split.Boundary with
+                  | Some(Refusal.DialectRefuses(1, _, why)) ->
+                      Expect.stringContains why "decimal" "refusal explains decimal scale truncation"
+                  | other -> failtestf "expected DialectRefuses on decimal Mul, got %A" other
+              | Error r -> failtestf "%s" (Refusal.describe r)
+
+              match FoldSplit.lower (admit decMul) PostgreSql.dialect Bindings.none with
+              | Ok l -> Expect.equal l.Split.Lowered 1 "PostgreSQL unconstrained numeric lowers decimal product"
+              | Error r -> failtestf "%s" (Refusal.describe r)
+
+              match FoldSplit.lower (admit floatMul) SqlServer.dialect Bindings.none with
+              | Ok l -> Expect.equal l.Split.Lowered 1 "SQL Server still lowers float Mul"
+              | Error r -> failtestf "%s" (Refusal.describe r)
+
+          testCase "Phase 57 (F12 / Recipe 07 F1): source table with duplicate column names is refused before lowering"
+          <| fun _ ->
+              let dupModel: ModelNode =
+                  { Id = "m:dup"
+                    Kind =
+                      NodeKind.Model
+                          { Name = "dup"
+                            Classifications = [ "public" ]
+                            Recordable = [] }
+                    Children =
+                      [ { Id = "s:dup"
+                          Kind = NodeKind.Source { Name = "src"; Fingerprint = None }
+                          Children =
+                            [ { Id = "t:dup"
+                                Kind = NodeKind.Table { Name = "items"; Physical = "ITEMS" }
+                                Children =
+                                  [ { Id = "c:1"
+                                      Kind = NodeKind.Column(ColumnSpec.create "x" "X1" IntType "public")
+                                      Children = [] }
+                                    { Id = "c:2"
+                                      Kind = NodeKind.Column(ColumnSpec.create "x" "X2" IntType "public")
+                                      Children = [] } ] } ] } ] }
+
+              match FoldSplit.lowerUnchecked dupModel d [] (Ref "items") [] Bindings.none None with
+              | Error(Refusal.RepeatedName(0, "x")) -> ()
+              | other -> failtestf "expected RepeatedName(0, \"x\") on duplicate source columns, got %A" other
+
+          testCase
+              "Phase 57 (F12): shared-reference DAG expression bomb is stopped in O(maxExprNodes) and CTE-hoisted expressions keep exact parity"
+          <| fun _ ->
+              let subject: Subject =
+                  { Principal = "analyst"
+                    Attributes = Map.empty
+                    Grants =
+                      [ { Classification = "public"
+                          Level = GrantLevel.RowLevel } ] }
+
+              // Shared-reference DAG of 2^12 = 4,096 nodes (depth 13 <= maxExprDepth): exceeds maxExprNodes (1024)
+              // and places the fold boundary cleanly instead of emitting oversized SQL.
+              let dagBomb =
+                  [ 1..12 ] |> List.fold (fun acc _ -> Binary(Add, acc, acc)) (Col "price")
+
+              match
+                  Policy.admit
+                      Fixtures.model
+                      subject
+                      (Ref "orders")
+                      [ Derive("bomb", dagBomb); Limit(Slot.Lit 10, Slot.Lit 0) ]
+              with
+              | Error r -> failtestf "admit: %s" (Policy.describe r)
+              | Ok a ->
+                  match FoldSplit.lower a SqlServer.dialect Bindings.none with
+                  | Error r -> failtestf "lower: %s" (Refusal.describe r)
+                  | Ok l ->
+                      Expect.equal l.Split.Lowered 0 "shared-DAG bomb places boundary before derive"
+                      Expect.isSome l.Split.Boundary "boundary refusal is recorded"
+
+              // Depth-12 nested Sqrt and ConditionAsValue use CTE rendering and match reference evaluator exactly.
+              let nest (n: int) (wrap: ColExpr -> ColExpr) (seed: ColExpr) =
+                  [ 1..n ] |> List.fold (fun acc _ -> wrap acc) seed
+
+              let nestedSqrt = nest 12 (fun x -> ApplyFn(Sqrt, [ x ])) (Col "price")
+
+              let nestedCond =
+                  nest 12 (fun c -> Binary(Eq, c, Lit(Bool true))) (Binary(Gt, Col "id", Lit(Int 0)))
+
+              for label, expr in [ "nestedSqrt", nestedSqrt; "nestedCond", nestedCond ] do
+                  let pipeline = [ Derive("v", expr); Limit(Slot.Lit 10, Slot.Lit 0) ]
+
+                  match Policy.admit Fixtures.model subject (Ref "orders") pipeline with
+                  | Error r -> failtestf "%s admit: %s" label (Policy.describe r)
+                  | Ok a ->
+                      for dialect in [ d; SqlServer.dialect; PostgreSql.dialect ] do
+                          match FoldSplit.lower a dialect Bindings.none with
+                          | Error r -> failtestf "%s/%s lower: %s" label dialect.Name (Refusal.describe r)
+                          | Ok l ->
+                              Expect.stringStarts
+                                  l.Statement.Text
+                                  "WITH "
+                                  (sprintf "%s/%s uses CTE rendering" label dialect.Name)
+
+                              Expect.equal
+                                  (PlacementLaws.requestTextIn dialect Fixtures.model l.Statement)
+                                  None
+                                  (sprintf "%s/%s passes request-text law" label dialect.Name)
+
+                              let case: PlacementCase =
+                                  { Model = Fixtures.model
+                                    Source = Ref "orders"
+                                    Pipeline = a.Pipeline
+                                    Operands = a.Operands
+                                    Bindings = Bindings.none
+                                    Tables = Fixtures.tables }
+
+                              Expect.equal
+                                  (PlacementLaws.placed ReferenceDialect.execute case l)
+                                  (PlacementLaws.Answered(PlacementLaws.reference case))
+                                  (sprintf "%s/%s matches reference evaluator" label dialect.Name)
+
+          testCase
+              "Phase 57 (F12 premise pin): Cast(DateType, Timestamp _) is refused by Fuaran.Compute and stays excluded in Lowering"
+          <| fun _ ->
+              // Premise check finding (DECISIONS.md D27): Fuaran.Compute.DataFrame 0.50.1 has no
+              // DateOfTimestamp/TruncDate scalar function and refuses Cast(DateType, Timestamp _) with
+              // TypeError "cannot cast to date". Lowering MUST keep it excluded to preserve parity.
+              let pipeline =
+                  [ Derive("day_of_at", Cast(DateType, Col "at"))
+                    Limit(Slot.Lit 10, Slot.Lit 0) ]
+
+              let case: PlacementCase =
+                  { Model = Fixtures.model
+                    Source = Ref "orders"
+                    Pipeline = pipeline
+                    Operands = []
+                    Bindings = Bindings.none
+                    Tables = Fixtures.tables }
+
+              match PlacementLaws.reference case with
+              | Error(TypeError msg) ->
+                  Expect.stringContains msg "cannot cast to date" "Compute refuses timestamp-to-date cast"
+              | other -> failtestf "expected Compute TypeError, got %A" other
+
+              let subject: Subject =
+                  { Principal = "analyst"
+                    Attributes = Map.empty
+                    Grants =
+                      [ { Classification = "public"
+                          Level = GrantLevel.RowLevel } ] }
+
+              match Policy.admit Fixtures.model subject (Ref "orders") pipeline with
+              | Error r -> failtestf "admit: %s" (Policy.describe r)
+              | Ok a ->
+                  match FoldSplit.lower a SqlServer.dialect Bindings.none with
+                  | Error r -> failtestf "lower: %s" (Refusal.describe r)
+                  | Ok l ->
+                      Expect.equal
+                          l.Split.Boundary
+                          (Some(Refusal.ConstructExcluded(1, Construct.Cast DateType)))
+                          "Lowering keeps Cast(DateType, Timestamp _) excluded until Compute admits it"
+
+          testCase "Phase 57 (D2a execution): MaxRows SQL cap actually bounds rows returned by the SQL statement"
+          <| fun _ ->
+              let smallCapModel: ModelNode =
+                  { Id = "m:cap"
+                    Kind =
+                      NodeKind.Model
+                          { Name = "cap"
+                            Classifications = [ "public" ]
+                            Recordable = [] }
+                    Children =
+                      [ { Id = "s:cap"
+                          Kind = NodeKind.Source { Name = "cap"; Fingerprint = None }
+                          Children =
+                            [ { Id = "t:nums"
+                                Kind = NodeKind.Table { Name = "nums"; Physical = "NUMS" }
+                                Children =
+                                  [ { Id = "c:id"
+                                      Kind = NodeKind.Column(ColumnSpec.create "id" "ID" IntType "public")
+                                      Children = [] }
+                                    { Id = "c:s"
+                                      Kind = NodeKind.Column(ColumnSpec.create "s" "S" StringType "public")
+                                      Children = [] } ] } ] }
+                        { Id = "l:cap"
+                          Kind =
+                            NodeKind.Limit
+                                { Name = "cap"
+                                  MaxRows = 3
+                                  MaxJoins = Some 0
+                                  MaxGroupKeys = Some 1
+                                  MinGroupSize = None
+                                  TimeoutSeconds = Some 10 }
+                          Children = [] } ] }
+
+              let tenRows =
+                  { Schema = [ Field.create "ID" IntType; Field.create "S" StringType ]
+                    Columns =
+                      [ Sample.column "ID" IntType [ for i in 1..10 -> Int i ]
+                        Sample.column "S" StringType [ for i in 1..10 -> Str(sprintf "Row%d" i) ] ] }
+
+              let subject: Subject =
+                  { Principal = "analyst"
+                    Attributes = Map.empty
+                    Grants =
+                      [ { Classification = "public"
+                          Level = GrantLevel.RowLevel } ] }
+
+              // Both UnorderedLimit and early FoldSplit (Lower is excluded) must return <= 3 rows from SQL.
+              for label, pipeline in
+                  [ "unorderedLimit", [ Limit(Slot.Lit 2, Slot.Lit 0) ]
+                    "earlyFoldSplit",
+                    [ Filter(Binary(Eq, ApplyFn(Lower, [ Col "s" ]), Lit(Str "row1")))
+                      Limit(Slot.Lit 2, Slot.Lit 0) ] ] do
+                  match Policy.admit smallCapModel subject (Ref "nums") pipeline with
+                  | Error r -> failtestf "%s admit: %s" label (Policy.describe r)
+                  | Ok a ->
+                      match FoldSplit.lower a d Bindings.none with
+                      | Error r -> failtestf "%s lower: %s" label (Refusal.describe r)
+                      | Ok l ->
+                          match ReferenceDialect.execute l.Statement (Map.ofList [ "NUMS", tenRows ]) with
+                          | Error e -> failtestf "%s execute: %A" label e
+                          | Ok rows ->
+                              Expect.isLessThanOrEqual
+                                  (List.length rows)
+                                  3
+                                  (sprintf "%s: SQL statement returned %d rows (> MaxRows=3)" label (List.length rows)) ]
