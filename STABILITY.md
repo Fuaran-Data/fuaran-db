@@ -82,6 +82,10 @@ public feed, names one contract and is never repacked: a change after that point
 
 ## Versions
 
+### 0.7.0 — DRAFT
+
+Draft slot opened ahead of `v0.6.1` for breaking policy tightening (Phase 56) and subsequent additive hardening and SQL Server lowering improvements (Phases 57, 94). Untagged and pinned by no public consumer; entries grow here as each phase lands.
+
 ### 0.6.1
 
 A host reads a table that sits in a named schema (Phase 65, DECISIONS.md D25). 0.6.0 is tagged, so the change cannot
