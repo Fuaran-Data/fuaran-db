@@ -544,8 +544,9 @@ module internal Lowering =
 
     /// The join of the relation built so far to a right relation already lowered: `rightOut` its
     /// columns, `rightParams` the parameters it binds (numbered from 0, rendered after the left's) and
-    /// `next` the alias number after it. The keys must share a type; a right name the left already
-    /// carries is suffixed `_right`, as the reference names it.
+    /// `next` the alias number after it. The keys must share a type; right names colliding with left
+    /// ones are suffixed via `DataFrame.joinRightNames` (`_right`, `_right_2`, ...), as the reference
+    /// names them.
     let private joinTo
         (step: int)
         (b: Built)
@@ -562,16 +563,19 @@ module internal Lowering =
         with
         | Some(l, r) -> Error(Refusal.Untyped(step, sprintf "join keys '%s' and '%s' are of two types" l r))
         | None ->
-            let leftNames = members b.Columns |> Set.ofList
+            let leftNames = members b.Columns
+
+            let rightNames =
+                DataFrame.joinRightNames leftNames (rightOut |> List.map _.Output.Name)
 
             let rightNamed =
-                rightOut
-                |> List.map (fun c ->
-                    if Set.contains c.Output.Name leftNames then
+                List.zip rightNames rightOut
+                |> List.map (fun (named, c) ->
+                    if named <> c.Output.Name then
                         { c with
                             Output =
                                 { c.Output with
-                                    Field = ColumnSpec.renameField (c.Output.Name + "_right") c.Output.Field } }
+                                    Field = ColumnSpec.renameField named c.Output.Field } }
                     else
                         c)
 

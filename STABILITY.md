@@ -86,6 +86,13 @@ public feed, names one contract and is never repacked: a change after that point
 
 Draft slot opened ahead of `v0.6.1` for breaking policy tightening (Phase 56) and subsequent additive hardening and SQL Server lowering improvements (Phases 57, 94). Untagged and pinned by no public consumer; entries grow here as each phase lands.
 
+- **Breaking — `PolicyRefusal` gains `UnresolvedColumnLineage of site: PolicySite * column: string`, and `Policy.codes` gains `"DB-GRANT-LINEAGE-UNRESOLVED"` (Phase 56, DECISIONS.md D26).** `Policy.linOf` now fails closed with `UnresolvedColumnLineage` whenever a column name is absent from `flow.Cols` and `flow.Rest` is `None` rather than defaulting to empty lineage. Adding a case to the closed union `PolicyRefusal` breaks exhaustive matches written by consumers.
+- **Breaking — privacy policy tightening in `Policy.admit` (Phase 56, DECISIONS.md D26):**
+  - Conditional, comparison, predicate, membership, string-slicing/inspection (`Substr`, `IndexOf`, `Length`, `Replace`), clamp (`Least`, `Greatest`), interpolation (`Interpolate*`), modulo (`Mod`) and `Coalesce` expressions inside `Derive` over `Aggregate` or `Keyed` columns are now classified as `Use.Expose` rather than `Carry`, refusing them at the `Derive` step (`DB-GRANT-AGGREGATE-ONLY` / `DB-GRANT-KEY-ONLY`). D20 presence tests inside `Case` conditions remain admitted under `Keyed`, and single-branch null-guarded copies `Case([ w, t ], Lit Null)` remain admitted under non-null contributor flooring; `Case` with a non-null `else` branch or multiple branches now exposes its branch inputs.
+  - Join-suffix column naming across `Policy.fs`, `Pipeline.fs` and `Lowering.fs` now uses `Fuaran.Compute.DataFrame.joinRightNames` (`_right`, `_right_2`, ...), closing the `_right_2` column-grant bypass and enabling `_right_2` lineage resolution and lowering.
+  - `MinGroupSize` across the model and read tables now combines with `List.max` (strictest lower bound) instead of `List.min`.
+  - `Mean` and `Sum` over a `Keyed` column inside a `GroupBy` keyed by that column now stay in `Lin.Picked`, preventing exact-value exfiltration through re-grouping (`DB-GRANT-KEY-IN-RESULT` / `DB-GRANT-KEY-GRAIN`).
+
 ### 0.6.1
 
 A host reads a table that sits in a named schema (Phase 65, DECISIONS.md D25). 0.6.0 is tagged, so the change cannot

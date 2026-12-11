@@ -1,5 +1,83 @@
 # Fuaran.DB — decisions (newest first)
 
+## 2026-12-11 — D26: Derive exposure tightening, fail-closed join-suffix lineage, strictest group floor, and Keyed Mean/Sum picks (Phase 56)
+
+A security review of `Policy.fs`, `Pipeline.fs` and `Lowering.fs` identified four privacy-policy bypasses that
+allowed an authorised `Aggregate`-only or `Keyed`-only subject (or, for join-suffix shadowing, a subject with no
+grant over a classification at all) to extract individual row values or bypass the group floor:
+
+- `Derive(_, e)` classified every read of `e` as `Use.Carry`, admitting arbitrary conditional (`Case`), comparison,
+  predicate, membership, string-slicing/inspection, clamp, interpolation, modulo and fallback-coalescing expressions
+  over `Aggregate` and `Keyed` columns, whose outputs could then be folded through `GroupBy` to extract single-row
+  numbers (`CASE WHEN salary > T THEN 1 ELSE 0 END`, `CASE WHEN id = 1 THEN salary ELSE 0 END`) or individual
+  characters/bits of a `Keyed` column (`Substr`, `IndexOf`, `StartsWith`, `Mod`).
+- `Policy.rightName`, `Pipeline.Lineage.step` and `Lowering.joinTo` each suffixed a colliding right-hand join column
+  with a single `_right`, whereas `Fuaran.Compute.DataFrame.joinRightNames` emits `_right_2`, `_right_3`, ... when
+  `_right` is already taken. Because `Policy.linOf` defaulted any missing name to `noLin` when `flow.Rest` was
+  `None`, pre-occupying `col` and `col_right` before a join left `col_right_2` with empty lineage — completely
+  bypassing column grants, `AggregateOnly`, `KeyOnly`, `KeyInResult` and the group floor.
+- `Policy.cost` combined `MinGroupSize` across the model and tables read with `List.min` (as it combines upper
+  bounds such as `MaxRows` and `TimeoutSeconds`), rather than `List.max`. Because `MinGroupSize` is a lower bound,
+  a table declaring a weaker floor (for instance `MinGroupSize = Some 1`) silently lowered a stricter floor on the
+  model or another joined table.
+- `Policy.advance` tracked only `Min`, `Max` and `Median` in `Lin.Picked`. When a `GroupBy` is keyed on a numeric
+  `Keyed` column `k`, `Mean(k)` equals `k` and `Sum(k) / Count(k)` equals `k`, yet both cleared `Picked` — allowing
+  a subsequent `GroupBy` over the aggregate output to clear `KeyGrain` and return exact `Keyed` values.
+
+Seven rulings; D5.4, D18.2, D18.4, D20 and D21 are amended in place.
+
+1. **Exposing expressions inside `Derive` are classified as `Use.Expose`.** `Policy.deriveUses` walks `ColExpr`
+   structurally instead of mapping `Reads.ofExpr` uniformly to `Carry`:
+   - Comparisons (`Eq`, `Ne`, `Lt`, `Le`, `Gt`, `Ge`, `Least`, `Greatest`), boolean and string predicates (`And`,
+     `Or`, `Not`, `IsNull`, `Contains`, `StartsWith`, `EndsWith`), membership tests (`InList`, `InParam`), string
+     slicing and inspection (`Substr`, `IndexOf`, `Length`, `Replace`), piecewise interpolation (`Interpolate`,
+     `InterpolateParam`, `InterpolateBound`), modulo (`Mod`), and `Coalesce` classify every read inside them as
+     `Use.Expose`, refusing `Aggregate` (`AggregateOnly`) and `Keyed` (`KeyOnly`) inputs at the `Derive` step.
+   - Inside `Case(cases, els)`, every condition `w` is walked as `Use.Expose` with `tests = true`, preserving D20's
+     closed set of presence tests under `Keyed` (`Tested`, not in `asKey`) while refusing non-presence predicates
+     under `Keyed` and all conditions over `Aggregate`-only columns (including presence tests under `Aggregate`,
+     closing D20's step-1 escape when fed into `GroupBy`).
+   - A `Case`'s value branches are classified as `Use.Carry` **only** for the single-branch null-guarded copy
+     `Case([ (w, t) ], Lit Null)` (where non-matching rows evaluate to `Null`, so the group floor's `Count` counts
+     only contributing rows — keeping D21's shoppers roll-up and `emptyInputs` shapes intact). Any `Case` with a
+     non-null `else` branch (such as `ELSE 0`) or multiple branches exposes every branch input so sparse rows cannot
+     hide behind non-null defaults.
+   - Pure scaling/combination (`Col`, `Cast`, `Convert`, `Rounded`, `Quotient`, `Add`, `Sub`, `Mul`, `Div`, and
+     non-slicing scalar functions) stays `Carry` and propagates lineage as before. *Known boundary:* as with D21.4's
+     differencing note, multiplying a row-level 0/1 indicator column by an `Aggregate` column remains outside the
+     structural `ColExpr` check unless arithmetic mixing row-level and aggregate columns is separately restricted.
+2. **Non-null contributor flooring on sparse conditional aggregates.** `Policy.floored` already emits one
+   `Count(o)` per distinct aggregate input `o` carrying an `Aggregate` or `Keyed` column, and `Count(o)` counts
+   non-null cells in the reference evaluator, SQL Server and PostgreSQL (D16.6, D21). Closing non-null-fallback
+   `Case` and `Coalesce` in ruling 1 ensures non-matching rows of an admitted conditional copy stay `Null` and are
+   excluded from `Count(o)`, so a single matching row in a 5-row bucket fails `MinGroupSize = Some 3` and is dropped.
+3. **Single-source join-suffix naming (`DataFrame.joinRightNames`) everywhere.** `Policy.advance`,
+   `Policy.afterStep`, `Pipeline.Lineage.step` and `Lowering.joinTo` all now call `DataFrame.joinRightNames`
+   directly instead of hand-rolling `c + "_right"`. Under a projection, any suffixed right column (`named <> orig`
+   or ending in `_right`) carries `other.Rest`'s withheld lineage. `Policy.afterStep` rewrites a joined table's row
+   policy predicate using the same `DataFrame.joinRightNames` mapping, removing the obsolete `rightName` helper and
+   its `_right` collision refusal.
+4. **Fail-closed `Policy.linOf` (`PolicyRefusal.UnresolvedColumnLineage`).** `Policy.linOf` no longer falls back to
+   `noLin` when `name` is absent from `flow.Cols` and `flow.Rest` is `None`; it returns
+   `Error(PolicyRefusal.UnresolvedColumnLineage(site, name))` with stable code `"DB-GRANT-LINEAGE-UNRESOLVED"`. Every
+   step in `Policy.uses`, `Policy.advance` and `Policy.walkGrants` threads this `Result` fail-closed. In particular,
+   a `Union` whose right source lacks a column of the left frame is now refused with `DB-GRANT-LINEAGE-UNRESOLVED`
+   rather than silently stripping the right side's lineage.
+5. **`MinGroupSize` combines with `List.max`.** `Policy.cost` splits bound combination into `tightestUpper`
+   (`List.min`, for `MaxRows`, `MaxJoins`, `MaxGroupKeys`, `TimeoutSeconds`) and `tightestLower` (`List.max`, for
+   `MinGroupSize`). The strictest lower bound across the model and every table read now governs every floored
+   grouping.
+6. **`Mean` and `Sum` over a `Keyed` grouping key stay in `Picked`.** In `Policy.advance` for `GroupBy(keys, aggs)`,
+   `Sum` and `Mean` add `Set.intersect (asKey l) groupKeys` to `Picked`. Grouping by a `Keyed` column (under any
+   rename or derivation) and taking its `Mean` or `Sum` keeps that column in `Picked`, so the output cannot reach the
+   result (`KeyInResult`) or clear the key's grain (`KeyGrain`) in a later `GroupBy`. Aggregating a `Keyed` column
+   over a *different* grouping key (`Set.intersect` empty) behaves as before.
+7. **The surface.** Breaking in the `0.7.0` draft slot: `PolicyRefusal` (a closed union) gains
+   `UnresolvedColumnLineage of site: PolicySite * column: string`, `Policy.codes` gains
+   `"DB-GRANT-LINEAGE-UNRESOLVED"`, and `Policy.admit` now refuses pipelines that 0.6.1 admitted (exposing `Derive`
+   expressions over `Aggregate`/`Keyed` columns, `_right_2` bypasses, mismatched `Union`s, `Mean`/`Sum` over a
+   `Keyed` grouping key) and enforces the strictest (`List.max`) `MinGroupSize`.
+
 ## 2026-12-08 — D25: a host states which tables sit in a named schema, and the provider names them in two parts (Phase 65)
 
 Through 0.6.0 a statement named a table by its physical identifier quoted as one identifier, so a table outside the

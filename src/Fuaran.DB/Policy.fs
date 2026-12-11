@@ -113,6 +113,9 @@ type PolicyRefusal =
     /// The result is still one row per value of a column the subject may read only as a key or in
     /// aggregate: a grouping or join keyed on it is not followed by a grouping that is not.
     | KeyGrain of column: ColumnRef
+    /// A step references a column whose lineage the policy walk could not resolve; refused
+    /// fail-closed rather than treated as unrestricted (DECISIONS.md D26).
+    | UnresolvedColumnLineage of site: PolicySite * column: string
     /// An aggregate over an aggregate-only column, and no limit declares a group floor.
     | FloorUndeclared of step: int * column: ColumnRef
     /// A row policy names a subject attribute the subject does not carry. `held` names those it does.
@@ -201,6 +204,7 @@ module Policy =
         | PolicyRefusal.KeyOnly _ -> "DB-GRANT-KEY-ONLY"
         | PolicyRefusal.KeyInResult _ -> "DB-GRANT-KEY-IN-RESULT"
         | PolicyRefusal.KeyGrain _ -> "DB-GRANT-KEY-GRAIN"
+        | PolicyRefusal.UnresolvedColumnLineage _ -> "DB-GRANT-LINEAGE-UNRESOLVED"
         | PolicyRefusal.FloorUndeclared _ -> "DB-GROUP-FLOOR-UNDECLARED"
         | PolicyRefusal.AttributeMissing _ -> "DB-ROW-POLICY-ATTRIBUTE"
         | PolicyRefusal.PolicyUnwrappable _ -> "DB-ROW-POLICY-UNWRAPPABLE"
@@ -221,6 +225,7 @@ module Policy =
           "DB-GRANT-KEY-ONLY"
           "DB-GRANT-KEY-IN-RESULT"
           "DB-GRANT-KEY-GRAIN"
+          "DB-GRANT-LINEAGE-UNRESOLVED"
           "DB-GROUP-FLOOR-UNDECLARED"
           "DB-ROW-POLICY-ATTRIBUTE"
           "DB-ROW-POLICY-UNWRAPPABLE"
@@ -288,6 +293,7 @@ module Policy =
         | PolicyRefusal.FloorUndeclared _ -> "the subject's grants"
         | PolicyRefusal.AttributeMissing(_, _, a, _) -> sprintf "the subject attribute '%s'" a
         | PolicyRefusal.Pipeline _
+        | PolicyRefusal.UnresolvedColumnLineage _
         | PolicyRefusal.PolicyUnwrappable _
         | PolicyRefusal.RowCeilingUndeclared _
         | PolicyRefusal.TimeoutUndeclared _
@@ -318,6 +324,8 @@ module Policy =
             sprintf
                 "a grouping not keyed on the column after the last grouping or join keyed on it (or a row-level grant over '%s')"
                 c.Classification
+        | PolicyRefusal.UnresolvedColumnLineage(_, name) ->
+            sprintf "a pipeline whose steps name only columns with resolved lineage (not '%s')" name
         | PolicyRefusal.FloorUndeclared _ -> "a limit declaring minGroupSize, or a row-level grant"
         | PolicyRefusal.AttributeMissing(_, _, a, _) -> sprintf "a subject carrying the attribute '%s'" a
         | PolicyRefusal.PolicyUnwrappable _ ->
@@ -351,6 +359,8 @@ module Policy =
             sprintf
                 "the result is still one row per value of %s: a grouping or join keyed on it is not followed by a grouping that is not"
                 (col c)
+        | PolicyRefusal.UnresolvedColumnLineage(s, name) ->
+            sprintf "%s reads column '%s', whose lineage could not be resolved" (site s) name
         | PolicyRefusal.FloorUndeclared(s, c) ->
             sprintf "step %d aggregates %s, readable only in aggregate, and no limit declares a group floor" s (col c)
         | PolicyRefusal.AttributeMissing(t, p, a, held) ->
@@ -428,13 +438,20 @@ module Policy =
           Rest = None
           Keys = Set.empty }
 
-    let private linOf (flow: Flow) (name: string) : Lin =
-        match flow.Cols |> List.tryFind (fun (n, _) -> n = name) with
-        | Some(_, l) -> l
-        | None -> defaultArg flow.Rest noLin
+    let private collectResults (f: 'a -> Result<'b, 'e>) (xs: 'a list) : Result<'b list, 'e> =
+        xs
+        |> List.fold (fun acc x -> acc |> Result.bind (fun ys -> f x |> Result.map (fun y -> ys @ [ y ]))) (Ok [])
 
-    let private linOfAll (flow: Flow) (names: string list) : Lin =
-        names |> List.map (linOf flow) |> List.fold join noLin
+    let private linOf (at: PolicySite) (flow: Flow) (name: string) : Result<Lin, PolicyRefusal> =
+        match flow.Cols |> List.tryFind (fun (n, _) -> n = name) with
+        | Some(_, l) -> Ok l
+        | None ->
+            match flow.Rest with
+            | Some l -> Ok l
+            | None -> Error(PolicyRefusal.UnresolvedColumnLineage(at, name))
+
+    let private linOfAll (at: PolicySite) (flow: Flow) (names: string list) : Result<Lin, PolicyRefusal> =
+        collectResults (linOf at flow) names |> Result.map (List.fold join noLin)
 
     let private everything (flow: Flow) : Lin list =
         (flow.Cols |> List.map snd) @ Option.toList flow.Rest
@@ -484,10 +501,6 @@ module Policy =
             | None, None -> noFlow
         | Embedded _ -> noFlow
 
-    /// A right column's name after a join: the evaluator suffixes one that collides with a left name.
-    let private rightName (leftNames: string list) (c: string) =
-        if List.contains c leftNames then c + "_right" else c
-
     let private joinRest (a: Lin option) (b: Lin option) : Lin option =
         match a, b with
         | Some x, Some y -> Some(join x y)
@@ -524,204 +537,237 @@ module Policy =
     /// a name carrying one model column unchanged is one read answering that column's presence only.
     /// A name a derivation produced is not tested this way, even one whose lineage is a key: its
     /// nulls are the derivation's, and may say anything about the key it read.
-    let rec private exprLins (flow: Flow) (tests: bool) (e: ColExpr) : Lin list =
-        let within = exprLins flow tests
+    let rec private exprLins
+        (at: PolicySite)
+        (flow: Flow)
+        (tests: bool)
+        (e: ColExpr)
+        : Result<Lin list, PolicyRefusal> =
+        let within = exprLins at flow tests
 
         let tested =
             if tests then
-                presenceOf e |> Option.bind (fun n -> (linOf flow n).Exact)
+                match presenceOf e with
+                | Some n ->
+                    linOf at flow n
+                    |> Result.map (fun l ->
+                        l.Exact |> Option.map (fun c -> [ { noLin with Tested = Set.singleton c } ]))
+                | None -> Ok None
             else
-                None
+                Ok None
 
-        match tested with
-        | Some c -> [ { noLin with Tested = Set.singleton c } ]
-        | None ->
-            match e with
-            | Col c -> [ linOf flow c ]
-            | Lit _
-            | Param _
-            | Now _
-            | Arg _ -> []
-            | Binary(_, a, b)
-            | Quotient(a, b, _) -> within a @ within b
-            | Not x
-            | IsNull x
-            | Cast(_, x)
-            | Convert(x, _)
-            | Rounded(x, _)
-            | InParam(x, _)
-            | Interpolate(x, _, _, _)
-            | InterpolateParam(x, _, _, _)
-            | InterpolateBound(x, _, _, _, _) -> within x
-            | Coalesce xs
-            | ApplyFn(_, xs)
-            | Call(_, xs) -> xs |> List.collect within
-            | Case(cases, els) ->
-                (cases |> List.collect (fun (w, t) -> exprLins flow true w @ within t))
-                @ within els
-            | InList(x, items) -> within x @ (items |> List.collect within)
+        tested
+        |> Result.bind (function
+            | Some ls -> Ok ls
+            | None ->
+                match e with
+                | Col c -> linOf at flow c |> Result.map List.singleton
+                | Lit _
+                | Param _
+                | Now _
+                | Arg _ -> Ok []
+                | Binary(_, a, b)
+                | Quotient(a, b, _) -> collectResults within [ a; b ] |> Result.map List.concat
+                | Not x
+                | IsNull x
+                | Cast(_, x)
+                | Convert(x, _)
+                | Rounded(x, _)
+                | InParam(x, _)
+                | Interpolate(x, _, _, _)
+                | InterpolateParam(x, _, _, _)
+                | InterpolateBound(x, _, _, _, _) -> within x
+                | Coalesce xs
+                | ApplyFn(_, xs)
+                | Call(_, xs) -> collectResults within xs |> Result.map List.concat
+                | Case(cases, els) ->
+                    collectResults
+                        (fun (w, t) ->
+                            exprLins at flow true w
+                            |> Result.bind (fun ws -> within t |> Result.map (fun ts -> ws @ ts)))
+                        cases
+                    |> Result.bind (fun cs -> within els |> Result.map (fun es -> List.concat cs @ es))
+                | InList(x, items) -> collectResults within (x :: items) |> Result.map List.concat)
 
     /// A step whose every statistic is computed from every column it reads (a fit, a clustering, a
     /// resampling): the lineage of everything it read, its grouping keys, each with its own, the grain they
     /// set, and its statistics' names, each carrying what it read.
-    let private computed (flow: Flow) (step: Transform) (groupBy: string list) =
-        let read = linOfAll flow (Reads.ofStep step |> Result.defaultValue [])
-        let keys = groupBy |> List.map (fun k -> k, linOf flow k)
-        let stats (names: string list) = names |> List.map (fun n -> n, read)
-        read, keys, keys |> List.map (snd >> asKey) |> Set.unionMany, stats
+    let private computed (at: PolicySite) (flow: Flow) (step: Transform) (groupBy: string list) =
+        linOfAll at flow (Reads.ofStep step |> Result.defaultValue [])
+        |> Result.bind (fun read ->
+            collectResults (fun k -> linOf at flow k |> Result.map (fun l -> k, l)) groupBy
+            |> Result.map (fun keys ->
+                let stats (names: string list) = names |> List.map (fun n -> n, read)
+                read, keys, keys |> List.map (snd >> asKey) |> Set.unionMany, stats))
 
     /// The lineage flowing out of one step.
     let private advance
+        (at: PolicySite)
         (mark: string option)
         (model: ModelNode)
         (ops: Map<string, Flow>)
         (flow: Flow)
         (step: Transform)
-        : Flow =
+        : Result<Flow, PolicyRefusal> =
         match step with
         | Filter _
         | Sort _
         | Limit _
         | Distinct
         | Intersect _
-        | Except _ -> flow
+        | Except _ -> Ok flow
         | Union source ->
             let other = operandFlow mark model ops source
 
-            { flow with
-                Cols = flow.Cols |> List.map (fun (n, l) -> n, join l (linOf other n))
-                Keys = flow.Keys + other.Keys }
+            collectResults (fun (n, l) -> linOf at other n |> Result.map (fun r -> n, join l r)) flow.Cols
+            |> Result.map (fun cols ->
+                { flow with
+                    Cols = cols
+                    Keys = flow.Keys + other.Keys })
         | Project pairs ->
-            { flow with
-                Cols = pairs |> List.map (fun (src, out) -> out, linOf flow src)
-                Rest = None }
+            collectResults (fun (src, out) -> linOf at flow src |> Result.map (fun l -> out, l)) pairs
+            |> Result.map (fun cols -> { flow with Cols = cols; Rest = None })
         | Derive(name, e) ->
-            { flow with
-                Cols = upsert name (exprLins flow false e |> List.fold join noLin) flow.Cols }
+            exprLins at flow false e
+            |> Result.map (fun ls ->
+                { flow with
+                    Cols = upsert name (ls |> List.fold join noLin) flow.Cols })
         | GroupBy(keys, aggs) ->
-            { Cols =
-                (keys |> List.map (fun k -> k, linOf flow k))
-                @ (aggs
-                   |> List.map (fun a ->
-                       let l = linOf flow a.Of
+            collectResults (fun k -> linOf at flow k |> Result.map (fun l -> k, l)) keys
+            |> Result.bind (fun keyCols ->
+                let groupKeys = keyCols |> List.map (snd >> asKey) |> Set.unionMany
 
-                       let picked =
-                           match a.Fn with
-                           | Min
-                           | Max
-                           | Median -> asKey l
-                           | Sum
-                           | Mean
-                           | Count
-                           | StdDev
-                           | CountDistinct
-                           | First
-                           | Last -> Set.empty
+                collectResults
+                    (fun (a: Agg) ->
+                        linOf at flow a.Of
+                        |> Result.map (fun l ->
+                            let picked =
+                                match a.Fn with
+                                | Min
+                                | Max
+                                | Median -> asKey l
+                                | Sum
+                                | Mean -> Set.intersect (asKey l) groupKeys
+                                | Count
+                                | StdDev
+                                | CountDistinct
+                                | First
+                                | Last -> Set.empty
 
-                       // A presence folded into an aggregate is an aggregate's input like any row value.
-                       a.Name,
-                       { noLin with
-                           Agg = l.Raw + l.Agg + l.Tested
-                           Picked = picked }))
-              Rest = None
-              // A grouping sets the grain: the rows are now one per value of its keys.
-              Keys = keys |> List.map (linOf flow >> asKey) |> Set.unionMany }
+                            // A presence folded into an aggregate is an aggregate's input like any row value.
+                            a.Name,
+                            { noLin with
+                                Agg = l.Raw + l.Agg + l.Tested
+                                Picked = picked }))
+                    aggs
+                |> Result.map (fun aggCols ->
+                    { Cols = keyCols @ aggCols
+                      Rest = None
+                      // A grouping sets the grain: the rows are now one per value of its keys.
+                      Keys = groupKeys }))
         | Join(source, on, how) ->
             let other = operandFlow mark model ops source
 
-            let keyed =
-                (on |> List.map (fst >> linOf flow >> asKey))
-                @ (on |> List.map (snd >> linOf other >> asKey))
-                |> Set.unionMany
+            collectResults (fst >> linOf at flow) on
+            |> Result.bind (fun leftKeyLins ->
+                collectResults (snd >> linOf at other) on
+                |> Result.map (fun rightKeyLins ->
+                    let keyed = (leftKeyLins @ rightKeyLins) |> List.map asKey |> Set.unionMany
 
-            match how with
-            | Semi
-            | Anti -> { flow with Keys = flow.Keys + keyed }
-            | Inner
-            | Left
-            | Right
-            | Outer ->
-                let leftNames = flow.Cols |> List.map fst
+                    match how with
+                    | Semi
+                    | Anti -> { flow with Keys = flow.Keys + keyed }
+                    | Inner
+                    | Left
+                    | Right
+                    | Outer ->
+                        let leftNames = flow.Cols |> List.map fst
+                        let rightNames = DataFrame.joinRightNames leftNames (other.Cols |> List.map fst)
 
-                // Under a projection the withheld columns take part in the evaluator's renaming too,
-                // so a right column's name may, over the full table, name a withheld column instead:
-                // any name when the left rows carry withheld columns, and a `_right` name when the
-                // right table does. Such a name carries the withheld lineage, so reading it is refused.
-                let taint (name: string) (l: Lin) =
-                    match mark with
-                    | None -> l
-                    | Some _ ->
-                        [ flow.Rest; (if name.EndsWith "_right" then other.Rest else None) ]
-                        |> List.choose id
-                        |> List.fold join l
+                        // Under a projection the withheld columns take part in the evaluator's renaming too,
+                        // so a right column's name may, over the full table, name a withheld column instead:
+                        // any name when the left rows carry withheld columns, and any suffixed (`_right`,
+                        // `_right_2`, ...) name when the right table does. Such a name carries the withheld
+                        // lineage, so reading it is refused.
+                        let taint (orig: string) (named: string) (l: Lin) =
+                            match mark with
+                            | None -> l
+                            | Some _ ->
+                                let suffixed = named <> orig || named.EndsWith "_right"
 
-                { Cols =
-                    flow.Cols
-                    @ (other.Cols
-                       |> List.map (fun (n, l) ->
-                           let named = rightName leftNames n
-                           named, taint named l))
-                  Rest = joinRest flow.Rest other.Rest
-                  Keys = flow.Keys + other.Keys + keyed }
+                                [ flow.Rest; (if suffixed then other.Rest else None) ]
+                                |> List.choose id
+                                |> List.fold join l
+
+                        { Cols =
+                            flow.Cols
+                            @ (List.zip rightNames other.Cols
+                               |> List.map (fun (named, (orig, l)) -> named, taint orig named l))
+                          Rest = joinRest flow.Rest other.Rest
+                          Keys = flow.Keys + other.Keys + keyed }))
         | Window spec ->
-            { flow with
-                Cols =
-                    upsert
-                        spec.As
-                        (linOfAll flow (spec.PartitionBy @ (spec.OrderBy |> List.map fst) @ [ spec.Of ]))
-                        flow.Cols }
+            linOfAll at flow (spec.PartitionBy @ (spec.OrderBy |> List.map fst) @ [ spec.Of ])
+            |> Result.map (fun l ->
+                { flow with
+                    Cols = upsert spec.As l flow.Cols })
         | Pivot spec ->
-            { Cols = spec.Index |> List.map (fun k -> k, linOf flow k)
-              Rest = Some(linOfAll flow [ spec.On; spec.Values ])
-              Keys = spec.Index |> List.map (linOf flow >> asKey) |> Set.unionMany }
+            collectResults (fun k -> linOf at flow k |> Result.map (fun l -> k, l)) spec.Index
+            |> Result.bind (fun keyCols ->
+                linOfAll at flow [ spec.On; spec.Values ]
+                |> Result.map (fun rest ->
+                    { Cols = keyCols
+                      Rest = Some rest
+                      Keys = keyCols |> List.map (snd >> asKey) |> Set.unionMany }))
         | Unpivot(idVars, valueVars) ->
-            { flow with
-                Cols =
-                    (idVars |> List.map (fun k -> k, linOf flow k))
-                    @ [ "variable", noLin; "value", linOfAll flow valueVars ]
-                Rest = None }
+            collectResults (fun k -> linOf at flow k |> Result.map (fun l -> k, l)) idVars
+            |> Result.bind (fun idCols ->
+                linOfAll at flow valueVars
+                |> Result.map (fun vals ->
+                    { flow with
+                        Cols = idCols @ [ "variable", noLin; "value", vals ]
+                        Rest = None }))
         // A definition changes no frame.
-        | Define _ -> flow
+        | Define _ -> Ok flow
         // A fit's every statistic is computed from every column it reads, and a categorical term's
         // `term` names carry its levels, which are row values: each output column carries the lineage of
         // everything the fit read. Its tables are closed, so the column names are the evaluator's own.
         | Fit spec ->
-            let read, keys, grain, stats = computed flow step spec.GroupBy
+            computed at flow step spec.GroupBy
+            |> Result.map (fun (read, keys, grain, stats) ->
+                match spec.Output with
+                | FitOutput.Coefficients ->
+                    { Cols = keys @ stats [ "term"; "estimate"; "std_error"; "t" ] @ [ "unit", noLin ]
+                      Rest = None
+                      Keys = grain }
+                | FitOutput.Summary ->
+                    let theta =
+                        match spec.Family with
+                        | FitFamily.NegativeBinomial _ -> [ "theta"; "theta_std_error"; "alternations" ]
+                        | _ -> []
 
-            match spec.Output with
-            | FitOutput.Coefficients ->
-                { Cols = keys @ stats [ "term"; "estimate"; "std_error"; "t" ] @ [ "unit", noLin ]
-                  Rest = None
-                  Keys = grain }
-            | FitOutput.Summary ->
-                let theta =
-                    match spec.Family with
-                    | FitFamily.NegativeBinomial _ -> [ "theta"; "theta_std_error"; "alternations" ]
-                    | _ -> []
-
-                { Cols =
-                    keys
-                    @ stats (
-                        [ "n"
-                          "df"
-                          "sigma"
-                          "r2"
-                          "rank"
-                          "deviance"
-                          "null_deviance"
-                          "dispersion"
-                          "iterations"
-                          "converged" ]
-                        @ theta
-                    )
-                  Rest = None
-                  Keys = grain }
-            | FitOutput.Fitted ->
-                { flow with
-                    Cols = upsert "fitted" read flow.Cols }
-            | FitOutput.Residuals ->
-                { flow with
-                    Cols = upsert "residual" read flow.Cols }
+                    { Cols =
+                        keys
+                        @ stats (
+                            [ "n"
+                              "df"
+                              "sigma"
+                              "r2"
+                              "rank"
+                              "deviance"
+                              "null_deviance"
+                              "dispersion"
+                              "iterations"
+                              "converged" ]
+                            @ theta
+                        )
+                      Rest = None
+                      Keys = grain }
+                | FitOutput.Fitted ->
+                    { flow with
+                        Cols = upsert "fitted" read flow.Cols }
+                | FitOutput.Residuals ->
+                    { flow with
+                        Cols = upsert "residual" read flow.Cols })
         // A prediction appends columns computed from the row's keys and terms AND from every column of
         // the model's source it reads.
         | Predict spec ->
@@ -730,23 +776,24 @@ module Policy =
                 | PredictModel.Training source
                 | PredictModel.Coefficients source -> operandFlow mark model ops source
 
-            let read =
-                join
-                    (linOfAll flow (Reads.ofStep step |> Result.defaultValue []))
-                    (linOfAll other (Reads.ofPredictModel spec))
+            linOfAll at flow (Reads.ofStep step |> Result.defaultValue [])
+            |> Result.bind (fun leftRead ->
+                linOfAll at other (Reads.ofPredictModel spec)
+                |> Result.map (fun rightRead ->
+                    let read = join leftRead rightRead
 
-            let appended =
-                match spec.Model with
-                | PredictModel.Coefficients _ -> [ "predicted" ]
-                | PredictModel.Training _ ->
-                    [ "predicted"; "se_fit"; "se_pred" ]
-                    @ (if Option.isSome spec.Interval then
-                           [ "lower"; "upper" ]
-                       else
-                           [])
+                    let appended =
+                        match spec.Model with
+                        | PredictModel.Coefficients _ -> [ "predicted" ]
+                        | PredictModel.Training _ ->
+                            [ "predicted"; "se_fit"; "se_pred" ]
+                            @ (if Option.isSome spec.Interval then
+                                   [ "lower"; "upper" ]
+                               else
+                                   [])
 
-            { flow with
-                Cols = appended |> List.fold (fun cols n -> upsert n read cols) flow.Cols }
+                    { flow with
+                        Cols = appended |> List.fold (fun cols n -> upsert n read cols) flow.Cols }))
         // A clustering and a resampling are read as a fit is (DECISIONS.md D23): every value either
         // states is computed from every column it reads, so each carries the lineage of all of them. The
         // assignments are the input rows with `cluster` appended; every other table is one row per group
@@ -754,48 +801,48 @@ module Policy =
         // are the evaluator's own; the replicate's number and the aggregate's name are the spec's, and
         // carry nothing.
         | KMeans spec ->
-            let read, keys, grain, stats = computed flow step spec.GroupBy
-
-            match spec.Output with
-            | KMeansOutput.Assignments ->
-                { flow with
-                    Cols = upsert "cluster" read flow.Cols }
-            | KMeansOutput.Centres ->
-                { Cols =
-                    keys
-                    @ stats ("cluster" :: (spec.Features |> List.map fst) @ [ "size"; "withinSS" ])
-                  Rest = None
-                  Keys = grain }
-            | KMeansOutput.Summary ->
-                { Cols =
-                    keys
-                    @ stats (
-                        [ "k"; "restarts"; "iterations"; "withinSS"; "converged"; "seed" ]
-                        @ (if spec.Silhouette then [ "silhouette" ] else [])
-                    )
-                  Rest = None
-                  Keys = grain }
+            computed at flow step spec.GroupBy
+            |> Result.map (fun (read, keys, grain, stats) ->
+                match spec.Output with
+                | KMeansOutput.Assignments ->
+                    { flow with
+                        Cols = upsert "cluster" read flow.Cols }
+                | KMeansOutput.Centres ->
+                    { Cols =
+                        keys
+                        @ stats ("cluster" :: (spec.Features |> List.map fst) @ [ "size"; "withinSS" ])
+                      Rest = None
+                      Keys = grain }
+                | KMeansOutput.Summary ->
+                    { Cols =
+                        keys
+                        @ stats (
+                            [ "k"; "restarts"; "iterations"; "withinSS"; "converged"; "seed" ]
+                            @ (if spec.Silhouette then [ "silhouette" ] else [])
+                        )
+                      Rest = None
+                      Keys = grain })
         | Bootstrap spec ->
-            let _, keys, grain, stats = computed flow step spec.GroupBy
-
-            match spec.Output with
-            | BootstrapOutput.Replicates ->
-                { Cols = keys @ [ "replicate", noLin ] @ stats (spec.Aggregates |> List.map _.Name)
-                  Rest = None
-                  Keys = grain }
-            | BootstrapOutput.Summary ->
-                { Cols =
-                    keys
-                    @ [ "aggregate", noLin ]
-                    @ stats (
-                        [ "estimate"; "std_error" ]
-                        @ (if Option.isSome spec.Level then
-                               [ "lower"; "upper" ]
-                           else
-                               [])
-                    )
-                  Rest = None
-                  Keys = grain }
+            computed at flow step spec.GroupBy
+            |> Result.map (fun (_, keys, grain, stats) ->
+                match spec.Output with
+                | BootstrapOutput.Replicates ->
+                    { Cols = keys @ [ "replicate", noLin ] @ stats (spec.Aggregates |> List.map _.Name)
+                      Rest = None
+                      Keys = grain }
+                | BootstrapOutput.Summary ->
+                    { Cols =
+                        keys
+                        @ [ "aggregate", noLin ]
+                        @ stats (
+                            [ "estimate"; "std_error" ]
+                            @ (if Option.isSome spec.Level then
+                                   [ "lower"; "upper" ]
+                               else
+                                   [])
+                        )
+                      Rest = None
+                      Keys = grain })
 
     // ---- how a step uses what it reads ----
 
@@ -808,41 +855,162 @@ module Policy =
         | Returned of string
         | Expose of string
 
+    let private exposeAll
+        (at: PolicySite)
+        (flow: Flow)
+        (tests: bool)
+        (usage: string)
+        (e: ColExpr)
+        : Result<(Lin * Use) list, PolicyRefusal> =
+        exprLins at flow tests e |> Result.map (List.map (fun l -> l, Expose usage))
+
+    /// How a `Derive` expression uses the columns it reads (DECISIONS.md D26). Conditional,
+    /// predicate, comparison, membership, string-slicing/inspection, clamp, interpolation, modulo
+    /// and fallback-coalescing expressions expose their inputs row by row so `Derive` + `GroupBy`
+    /// cannot extract single rows or individual bits/characters of `Aggregate` or `Keyed` columns.
+    /// Inside a `Case` condition, D20 presence tests still produce `Tested` (admitted under `Keyed`,
+    /// refused under `Aggregate`). A single-branch null-guarded copy `Case([ w, t ], Lit Null)`
+    /// leaves non-matching rows null so the group floor's `Count` enforces `MinGroupSize` on
+    /// contributing rows; any `Case` with a non-null fallback or multiple branches exposes its
+    /// branch inputs.
+    let rec private deriveUses (at: PolicySite) (flow: Flow) (e: ColExpr) : Result<(Lin * Use) list, PolicyRefusal> =
+        let expose usage x = exposeAll at flow false usage x
+
+        match e with
+        | Col c -> linOf at flow c |> Result.map (fun l -> [ l, Carry ])
+        | Lit _
+        | Param _
+        | Now _
+        | Arg _ -> Ok []
+        | Binary(op, a, b) ->
+            match op with
+            | Add
+            | Sub
+            | Mul
+            | Div -> collectResults (deriveUses at flow) [ a; b ] |> Result.map List.concat
+            | Mod ->
+                collectResults (expose "a modulo expression in a derivation") [ a; b ]
+                |> Result.map List.concat
+            | Eq
+            | Ne
+            | Lt
+            | Le
+            | Gt
+            | Ge ->
+                collectResults (expose "a comparison in a derivation") [ a; b ]
+                |> Result.map List.concat
+            | And
+            | Or ->
+                collectResults (expose "a predicate in a derivation") [ a; b ]
+                |> Result.map List.concat
+            | Contains
+            | StartsWith
+            | EndsWith ->
+                collectResults (expose "a string predicate in a derivation") [ a; b ]
+                |> Result.map List.concat
+        | Not x -> expose "a predicate in a derivation" x
+        | IsNull x -> expose "a predicate in a derivation" x
+        | InList(x, items) ->
+            collectResults (expose "a membership test in a derivation") (x :: items)
+            |> Result.map List.concat
+        | InParam(x, _) -> expose "a membership test in a derivation" x
+        | Cast(_, x)
+        | Convert(x, _)
+        | Rounded(x, _) -> deriveUses at flow x
+        | Quotient(a, b, _) -> collectResults (deriveUses at flow) [ a; b ] |> Result.map List.concat
+        | Coalesce xs ->
+            collectResults (expose "a conditional expression in a derivation") xs
+            |> Result.map List.concat
+        | Case(cases, els) ->
+            let conds =
+                collectResults (fun (w, _) -> exposeAll at flow true "a conditional expression in a derivation" w) cases
+                |> Result.map List.concat
+
+            let branches =
+                match cases, els with
+                | [ (_, t) ], Lit Null -> deriveUses at flow t
+                | _ ->
+                    collectResults
+                        (expose "a conditional expression in a derivation")
+                        ((cases |> List.map snd) @ [ els ])
+                    |> Result.map List.concat
+
+            conds |> Result.bind (fun cs -> branches |> Result.map (fun bs -> cs @ bs))
+        | ApplyFn(fn, xs) ->
+            match fn with
+            | Substr
+            | IndexOf
+            | Length
+            | Replace ->
+                collectResults (expose "a string operation in a derivation") xs
+                |> Result.map List.concat
+            | Least
+            | Greatest ->
+                collectResults (expose "a comparison in a derivation") xs
+                |> Result.map List.concat
+            | Abs
+            | Round
+            | Floor
+            | Ceil
+            | Lower
+            | Upper
+            | DatePart
+            | Concat
+            | Trim
+            | DateDiffDays
+            | Sqrt
+            | Pow
+            | Exp
+            | Ln
+            | Log10 -> collectResults (deriveUses at flow) xs |> Result.map List.concat
+        | Interpolate(x, _, _, _)
+        | InterpolateParam(x, _, _, _)
+        | InterpolateBound(x, _, _, _, _) -> expose "an interpolation in a derivation" x
+        | Call(_, xs) -> collectResults (deriveUses at flow) xs |> Result.map List.concat
+
     let private uses
+        (at: PolicySite)
         (mark: string option)
         (model: ModelNode)
         (ops: Map<string, Flow>)
         (flow: Flow)
         (step: Transform)
-        : (Lin * Use) list =
+        : Result<(Lin * Use) list, PolicyRefusal> =
         let names (u: Use) (ns: string list) =
-            ns |> List.map (fun n -> linOf flow n, u)
+            collectResults (fun n -> linOf at flow n |> Result.map (fun l -> l, u)) ns
 
         match step with
-        | Filter p -> exprLins flow true p |> List.map (fun l -> l, Expose "a filter predicate")
+        | Filter p -> exposeAll at flow true "a filter predicate" p
         | Project pairs -> names Carry (pairs |> List.map fst)
-        | Derive(_, e) -> names Carry (Reads.ofExpr e)
+        | Derive(_, e) -> deriveUses at flow e
         | GroupBy(keys, aggs) ->
             names (Key "a grouping key") keys
-            @ (aggs
-               |> List.map (fun a ->
-                   linOf flow a.Of,
-                   match a.Fn with
-                   | First
-                   | Last -> Expose "the first or last value of a group, one row's value"
-                   | Sum
-                   | Mean
-                   | Min
-                   | Max
-                   | Count
-                   | Median
-                   | StdDev
-                   | CountDistinct -> AggInput))
+            |> Result.bind (fun keyUses ->
+                collectResults
+                    (fun (a: Agg) ->
+                        linOf at flow a.Of
+                        |> Result.map (fun l ->
+                            l,
+                            match a.Fn with
+                            | First
+                            | Last -> Expose "the first or last value of a group, one row's value"
+                            | Sum
+                            | Mean
+                            | Min
+                            | Max
+                            | Count
+                            | Median
+                            | StdDev
+                            | CountDistinct -> AggInput))
+                    aggs
+                |> Result.map (fun aggUses -> keyUses @ aggUses))
         | Join(source, on, _) ->
             let other = operandFlow mark model ops source
 
             names (Key "a join key") (on |> List.map fst)
-            @ (on |> List.map (fun (_, r) -> linOf other r, Key "a join key"))
+            |> Result.bind (fun leftUses ->
+                collectResults (fun (_, r) -> linOf at other r |> Result.map (fun l -> l, Key "a join key")) on
+                |> Result.map (fun rightUses -> leftUses @ rightUses))
         | Window spec ->
             names (Expose "a window's input") (spec.PartitionBy @ (spec.OrderBy |> List.map fst) @ [ spec.Of ])
         | Pivot spec -> names (Expose "a pivot's input") (spec.Index @ [ spec.On; spec.Values ])
@@ -851,16 +1019,19 @@ module Policy =
             keys
             |> List.choose (fun (slot, _) ->
                 match slot with
-                | Slot.Lit c -> Some(linOf flow c, Expose "a sort key")
+                | Slot.Lit c -> Some c
                 | Slot.Param _ -> None)
-        | Distinct -> everything flow |> List.map (fun l -> l, Expose "part of a row compared whole")
-        | Limit _ -> []
+            |> names (Expose "a sort key")
+        | Distinct -> Ok(everything flow |> List.map (fun l -> l, Expose "part of a row compared whole"))
+        | Limit _ -> Ok []
         | Union source
         | Intersect source
         | Except source ->
-            (everything flow @ everything (operandFlow mark model ops source))
-            |> List.map (fun l -> l, Expose "part of a row compared whole")
-        | Define _ -> []
+            Ok(
+                (everything flow @ everything (operandFlow mark model ops source))
+                |> List.map (fun l -> l, Expose "part of a row compared whole")
+            )
+        | Define _ -> Ok []
         // A fit is not an aggregate the group floor governs: its fitted and residual values are per
         // row, and a coefficient over a small group can pin a row's value. Every column it reads is
         // used row by row.
@@ -874,8 +1045,11 @@ module Policy =
             let other = operandFlow mark model ops source
 
             names (Expose "a prediction's input") (Reads.ofStep step |> Result.defaultValue [])
-            @ (Reads.ofPredictModel spec
-               |> List.map (fun c -> linOf other c, Expose "a prediction's model"))
+            |> Result.bind (fun leftUses ->
+                collectResults
+                    (fun c -> linOf at other c |> Result.map (fun l -> l, Expose "a prediction's model"))
+                    (Reads.ofPredictModel spec)
+                |> Result.map (fun rightUses -> leftUses @ rightUses))
         // Neither is an aggregate the group floor governs (DECISIONS.md D23). A centre of a cluster of
         // one row is that row, and an assignment is per row; a replicate draws a group's rows with
         // replacement, so one row drawn every time is a replicate of one contributor, whatever the
@@ -945,8 +1119,8 @@ module Policy =
             | None -> false)
 
     /// The written pipeline walked against the grants, step by step: the lineage flowing out of its last
-    /// step, every column it admitted, and, per grouping step that aggregates an aggregate-only column,
-    /// the `Of` columns that need a count.
+    /// step, every column it admitted, per grouping step that aggregates an aggregate-only column the
+    /// `Of` columns that need a count, and the flow reaching each step.
     let private walkGrants
         (mark: string option)
         (model: ModelNode)
@@ -955,7 +1129,10 @@ module Policy =
         (start: Flow)
         (pipeline: Transform list)
         : Result<
-              Flow * (ColumnRef * GrantLevel) list * Map<int, string list * Agg list * (string * ColumnRef list) list>,
+              Flow *
+              (ColumnRef * GrantLevel) list *
+              Map<int, string list * Agg list * (string * ColumnRef list) list> *
+              Flow list,
               PolicyRefusal
            >
         =
@@ -964,32 +1141,37 @@ module Policy =
         |> List.fold
             (fun acc (i, step) ->
                 acc
-                |> Result.bind (fun (flow, admitted, floors) ->
+                |> Result.bind (fun (flow, admitted, floors, preFlows) ->
                     let at = PolicySite.Step(i + 1)
 
-                    uses mark model ops flow step
-                    |> List.fold
-                        (fun inner u ->
-                            inner
-                            |> Result.bind (fun seen -> checkUse subject at u |> Result.map ((@) seen)))
-                        (Ok admitted)
-                    |> Result.map (fun admitted ->
-                        let floors =
+                    uses at mark model ops flow step
+                    |> Result.bind (fun stepUses ->
+                        stepUses
+                        |> List.fold
+                            (fun inner u ->
+                                inner
+                                |> Result.bind (fun seen -> checkUse subject at u |> Result.map ((@) seen)))
+                            (Ok admitted))
+                    |> Result.bind (fun admitted ->
+                        let nextFloors =
                             match step with
                             | GroupBy(keys, aggs) ->
-                                let needs =
-                                    aggs
-                                    |> List.map _.Of
-                                    |> List.distinct
-                                    |> List.choose (fun o ->
-                                        match aggregateOnly subject (linOf flow o) with
+                                aggs
+                                |> List.map _.Of
+                                |> List.distinct
+                                |> collectResults (fun o ->
+                                    linOf at flow o
+                                    |> Result.map (fun l ->
+                                        match aggregateOnly subject l with
                                         | [] -> None
-                                        | cs -> Some(o, cs))
+                                        | cs -> Some(o, cs)))
+                                |> Result.map (fun chosen ->
+                                    let needs = chosen |> List.choose id
 
-                                if List.isEmpty needs then
-                                    floors
-                                else
-                                    Map.add (i + 1) (keys, aggs, needs) floors
+                                    if List.isEmpty needs then
+                                        floors
+                                    else
+                                        Map.add (i + 1) (keys, aggs, needs) floors)
                             | Filter _
                             | Project _
                             | Derive _
@@ -1007,13 +1189,17 @@ module Policy =
                             | Fit _
                             | Predict _
                             | KMeans _
-                            | Bootstrap _ -> floors
+                            | Bootstrap _ -> Ok floors
 
-                        advance mark model ops flow step, admitted, floors)))
-            (Ok(start, [], Map.empty))
+                        nextFloors
+                        |> Result.bind (fun floors ->
+                            advance at mark model ops flow step
+                            |> Result.map (fun nextFlow -> nextFlow, admitted, floors, preFlows @ [ flow ])))))
+            (Ok(start, [], Map.empty, []))
 
-    /// The written pipeline walked against the grants, and its result: every column it admitted, and,
-    /// per grouping step that aggregates an aggregate-only column, the `Of` columns that need a count.
+    /// The written pipeline walked against the grants, and its result: every column it admitted,
+    /// per grouping step that aggregates an aggregate-only column the `Of` columns that need a count,
+    /// and the flow reaching each step.
     let private grants
         (mark: string option)
         (model: ModelNode)
@@ -1022,12 +1208,14 @@ module Policy =
         (start: Flow)
         (pipeline: Transform list)
         : Result<
-              (ColumnRef * GrantLevel) list * Map<int, string list * Agg list * (string * ColumnRef list) list>,
+              (ColumnRef * GrantLevel) list *
+              Map<int, string list * Agg list * (string * ColumnRef list) list> *
+              Flow list,
               PolicyRefusal
            >
         =
         walkGrants mark model ops subject start pipeline
-        |> Result.bind (fun (flow, admitted, floors) ->
+        |> Result.bind (fun (flow, admitted, floors, preFlows) ->
             // the names a walk cannot list are reported under one name: every column of the rows
             (flow.Cols @ (flow.Rest |> Option.map (fun l -> "*", l) |> Option.toList))
             |> List.fold
@@ -1044,7 +1232,7 @@ module Policy =
                     |> List.tryFind (fun c -> level subject.Grants c.Classification = Some GrantLevel.Keyed)
                 with
                 | Some c -> Error(PolicyRefusal.KeyGrain c)
-                | None -> Ok(List.distinct admitted, floors)))
+                | None -> Ok(List.distinct admitted, floors, preFlows)))
 
     // ---- cost limits ----
 
@@ -1061,8 +1249,11 @@ module Policy =
             | NodeKind.Measure _
             | NodeKind.RowPolicy _ -> None)
 
-    let private tightest (values: int list) : int option =
+    let private tightestUpper (values: int list) : int option =
         if List.isEmpty values then None else Some(List.min values)
+
+    let private tightestLower (values: int list) : int option =
+        if List.isEmpty values then None else Some(List.max values)
 
     /// Whether a step can return more rows than reach it. Only these may not follow the bounding `Limit`.
     let private grows (step: Transform) : bool =
@@ -1172,17 +1363,19 @@ module Policy =
         let declared = limitsOf model @ (tables |> List.collect (fun (n, _) -> limitsOf n))
 
         let names = tables |> List.map (fun (_, t) -> t.Name)
-        let floor = tightest (declared |> List.choose _.MinGroupSize)
+        let floor = tightestLower (declared |> List.choose _.MinGroupSize)
 
         let verdict =
-            match tightest (declared |> List.map _.MaxRows), tightest (declared |> List.choose _.TimeoutSeconds) with
+            match
+                tightestUpper (declared |> List.map _.MaxRows), tightestUpper (declared |> List.choose _.TimeoutSeconds)
+            with
             | None, _ -> Error(PolicyRefusal.RowCeilingUndeclared names)
             | _, None -> Error(PolicyRefusal.TimeoutUndeclared names)
             | Some ceiling, Some timeout ->
                 let limits =
                     { MaxRows = ceiling
-                      MaxJoins = tightest (declared |> List.choose _.MaxJoins)
-                      MaxGroupKeys = tightest (declared |> List.choose _.MaxGroupKeys)
+                      MaxJoins = tightestUpper (declared |> List.choose _.MaxJoins)
+                      MaxGroupKeys = tightestUpper (declared |> List.choose _.MaxGroupKeys)
                       MinGroupSize = floor
                       TimeoutSeconds = timeout }
 
@@ -1314,22 +1507,15 @@ module Policy =
                         match step with
                         | Join(_, _, Inner) ->
                             let leftNames = flow.Cols |> List.map fst
+                            let rightCols = Model.columns node |> List.map (fun (_, c) -> c.Name)
 
-                            // A predicate column whose suffixed name the left side already holds
-                            // would be named twice after the join; the policy could not say which.
-                            let collides =
-                                policies
-                                |> List.collect (fun (_, pred) -> Reads.ofExpr pred)
-                                |> List.exists (fun c ->
-                                    List.contains c leftNames && List.contains (c + "_right") leftNames)
+                            let rightMap =
+                                List.zip rightCols (DataFrame.joinRightNames leftNames rightCols) |> Map.ofList
 
-                            if collides then
-                                refuse "a column's joined name is already taken, so the policy cannot name it"
-                            else
-                                Ok(
-                                    policies
-                                    |> List.map (fun (p, pred) -> spec.Name, p, renameCols (rightName leftNames) pred)
-                                )
+                            let joinedName (c: string) =
+                                Map.tryFind c rightMap |> Option.defaultValue c
+
+                            Ok(policies |> List.map (fun (p, pred) -> spec.Name, p, renameCols joinedName pred))
                         | Join(_, _, how) ->
                             refuse (
                                 sprintf
@@ -1412,6 +1598,8 @@ module Policy =
         | PolicyRefusal.AggregateOnly(PolicySite.Step _, c, usage) ->
             PolicyRefusal.AggregateOnly(PolicySite.Step j, c, usage)
         | PolicyRefusal.KeyOnly(PolicySite.Step _, c, usage) -> PolicyRefusal.KeyOnly(PolicySite.Step j, c, usage)
+        | PolicyRefusal.UnresolvedColumnLineage(PolicySite.Step _, name) ->
+            PolicyRefusal.UnresolvedColumnLineage(PolicySite.Step j, name)
         | other -> other
 
     /// A grouped operand the pipeline joins, walked against the grants.
@@ -1468,7 +1656,7 @@ module Policy =
                     | Some(node, spec) ->
                         walkGrants mark model Map.empty subject (tableFlow mark node spec) o.Pipeline
                         |> Result.mapError (atJoin at)
-                        |> Result.map (fun (out, admitted, floors) ->
+                        |> Result.map (fun (out, admitted, floors, _) ->
                             seen
                             @ [ { Operand = o
                                   At = at
@@ -1518,11 +1706,12 @@ module Policy =
                     let ops = joined |> List.map (fun j -> j.Operand.Name, j.Out) |> Map.ofList
 
                     grants mark model ops subject (tableFlow mark sourceNode sourceSpec) pipeline
-                    |> Result.map (fun (admitted, floors) ->
+                    |> Result.map (fun (admitted, floors, preFlows) ->
                         (sourceNode, sourceSpec),
                         List.distinct (admitted @ (joined |> List.collect _.Admitted)),
                         floors,
-                        joined)))
+                        joined,
+                        preFlows)))
 
     /// The column authorisation alone (`validator:Fuaran.DB.Policy.ColumnGrants`): whether `subject`'s
     /// grants admit every column `pipeline` reads over `source`, and how far. `Ok` carries each column
@@ -1535,7 +1724,7 @@ module Policy =
         (pipeline: Transform list)
         : Result<(ColumnRef * GrantLevel) list, PolicyRefusal> =
         authorise None model subject [] source pipeline
-        |> Result.map (fun (_, admitted, _, _) -> admitted)
+        |> Result.map (fun (_, admitted, _, _, _) -> admitted)
 
     /// The column authorisation over a projection (Phase 1907): as `columns`, except that every table
     /// may hold columns the projection withholds. Their lineage carries one column classified `mark`,
@@ -1549,7 +1738,7 @@ module Policy =
         (pipeline: Transform list)
         : Result<(ColumnRef * GrantLevel) list, PolicyRefusal> =
         authorise (Some mark) model subject [] source pipeline
-        |> Result.map (fun (_, admitted, _, _) -> admitted)
+        |> Result.map (fun (_, admitted, _, _, _) -> admitted)
 
     /// Decide what `subject` may read of `pipeline` over `source`, against `model`, its joins bringing in
     /// `operands` by name (DECISIONS.md D16). `Ok` is the admitted pipeline with every rule applied;
@@ -1570,7 +1759,7 @@ module Policy =
         (pipeline: Transform list)
         : Result<Admitted, PolicyRefusal> =
         authorise None model subject operands source pipeline
-        |> Result.bind (fun ((sourceNode, sourceSpec), admitted, floors, joined) ->
+        |> Result.bind (fun ((sourceNode, sourceSpec), admitted, floors, joined, flows) ->
             let brought =
                 pipeline
                 |> List.choose Reads.operandOf
@@ -1583,8 +1772,6 @@ module Policy =
                 ((sourceNode, sourceSpec) :: brought)
                 @ (joined |> List.map (fun j -> j.Node, j.Spec))
                 |> List.distinctBy (fun (n, _) -> n.Id)
-
-            let start = tableFlow None sourceNode sourceSpec
 
             let operandKeys =
                 joined
@@ -1618,14 +1805,6 @@ module Policy =
                         (Ok [])
                     |> Result.map (fun operandHeads -> heads, operandHeads))
                 |> Result.bind (fun (heads, operandHeads) ->
-                    // the flow before each written step, for the post-join names
-                    let ops = joined |> List.map (fun j -> j.Operand.Name, j.Out) |> Map.ofList
-
-                    let flows =
-                        pipeline
-                        |> List.scan (advance None model ops) start
-                        |> List.take (List.length pipeline)
-
                     List.zip flows (pipeline |> List.indexed |> List.map (fun (i, s) -> i + 1, s))
                     |> List.fold
                         (fun acc (flow, st) ->

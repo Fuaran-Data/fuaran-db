@@ -343,6 +343,7 @@ let private templates (n: int) : (string * Transform list) list =
         page n
         Filter(Binary(Gt, Col "staff_id", Lit(Int 2))) ]
       "a union with a policed table", [ Union(Ref "staff"); Project [ "staff_id", "staff_id" ]; page n ]
+      "a union with a mismatched table", [ Union(Ref "projects"); page n ]
       "an unmodelled column", [ Project [ "bogus", "bogus" ]; page n ] ]
 
 type private Case =
@@ -982,16 +983,33 @@ let tests =
               for name, pipeline in [ "none", none; "late", late; "all none", allNone ] do
                   Expect.equal (kept atOne pipeline) everyDept (name + ": every group at a floor of 1")
 
-              // A zero over fewer rows than the floor is about them (D21.2): one row per group, counting a copy
-              // of a keyed department chosen by its own value. Kept, a zero would say the row's department is
-              // not legal; at a floor of 3 every such group is dropped.
+              // Under Phase 56 (D26), testing a Keyed column's value inside a Case condition in Derive is
+              // refused outright at step 1 (KeyOnly), even before the group floor runs.
               let byValue =
                   [ Derive("legal_dept", Case([ Binary(Eq, Col "dept", str "legal"), Col "dept" ], Lit Null))
                     GroupBy([ "staff_id" ], [ agg "legal" Count "legal_dept" ])
                     page 50 ]
 
+              Expect.equal
+                  (Policy.admit model keyholder (Ref "staff") byValue)
+                  (Error(
+                      PolicyRefusal.KeyOnly(
+                          PolicySite.Step 1,
+                          staffCol "dept" "internal",
+                          "a conditional expression in a derivation"
+                      )
+                  ))
+                  "a Case condition comparing a keyed column in Derive is refused at step 1"
+
+              // A zero over fewer rows than the floor is still dropped by D21.2: one row per group,
+              // counting a copy of a keyed department guarded by a row-level condition that never holds.
+              let neverHeld =
+                  [ Derive("none_dept", Case([ Binary(Gt, Col "staff_id", Lit(Int 100)), Col "dept" ], Lit Null))
+                    GroupBy([ "staff_id" ], [ agg "none" Count "none_dept" ])
+                    page 50 ]
+
               let groups (m: ModelNode) =
-                  match Policy.admit m keyholder (Ref "staff") byValue with
+                  match Policy.admit m keyholder (Ref "staff") neverHeld with
                   | Error r -> failtestf "refused: %s" (Policy.describe r)
                   | Ok a ->
                       match eval tables (Ref "staff") a.Pipeline with
@@ -1477,11 +1495,20 @@ let tests =
               Expect.equal
                   (inResult
                       [ Join(Ref "payroll", onDept, Inner)
-                        Derive("tag", Coalesce [ Col "dept_right"; str "none" ])
+                        Derive("tag", ApplyFn(Upper, [ Col "dept_right" ]))
                         Project [ "tag", "tag"; "paid", "paid" ]
                         page 5 ])
                   (PolicyRefusal.KeyInResult("tag", deptCol "staff"))
                   "the operand's key, derived"
+
+              Expect.equal
+                  (inResult
+                      [ Join(Ref "payroll", onDept, Inner)
+                        Derive("tag", Coalesce [ Col "dept_right"; str "none" ])
+                        Project [ "tag", "tag"; "paid", "paid" ]
+                        page 5 ])
+                  (PolicyRefusal.KeyOnly(PolicySite.Step 2, deptCol "staff", "a conditional expression in a derivation"))
+                  "coalescing the operand's key is refused at the derivation itself"
 
               let r =
                   inResult [ Join(Ref "payroll", onDept, Inner); Project [ "dept", "d" ]; page 5 ]
@@ -1684,15 +1711,21 @@ let tests =
                   (keyOnlyAt 2 "a filter predicate")
                   "two keys compared outside a join"
 
-              // a derivation's nulls are its own: a presence test of a derived name is a test of what it read
-              for label, derived in
-                  [ "an identity derivation", dept
-                    "a derivation null exactly when the key is one value",
-                    Case([ Binary(Eq, dept, str "eng"), Lit Null ], str "x") ] do
-                  Expect.equal
-                      (refusal (Derive("d", derived) :: Filter(IsNull(Col "d")) :: keyedTail))
-                      (keyOnlyAt 2 "a filter predicate")
-                      label
+              // a derivation's nulls are its own: a presence test of a derived name is a test of what it read;
+              // and a conditional derivation testing the key is now refused even earlier, at step 1 (D26)
+              Expect.equal
+                  (refusal (Derive("d", dept) :: Filter(IsNull(Col "d")) :: keyedTail))
+                  (keyOnlyAt 2 "a filter predicate")
+                  "an identity derivation"
+
+              Expect.equal
+                  (refusal (
+                      Derive("d", Case([ Binary(Eq, dept, str "eng"), Lit Null ], str "x"))
+                      :: Filter(IsNull(Col "d"))
+                      :: keyedTail
+                  ))
+                  (keyOnlyAt 1 "a conditional expression in a derivation")
+                  "a derivation null exactly when the key is one value"
 
               // a pick of the key is the key (D18.4), and its presence is not tested this way
               Expect.equal
@@ -1704,22 +1737,36 @@ let tests =
                   (keyOnlyAt 2 "a filter predicate")
                   "the presence of a key's pick"
 
-              // the bit is not the key, and the branches still are: a branch that answers the key returns it
+              // the bit is not the key, and the branches still are: non-exposing derivations carrying the key
+              // are refused at Result, while conditional/coalesce/predicate derivations over the key are refused
+              // even earlier at step 1 (D26)
               let returned (derived: ColExpr) =
                   refusal [ Derive("x", derived); Project [ "region", "region"; "x", "x" ]; page 5 ]
 
               for label, derived in
-                  [ "a case whose branch answers the key", Case([ IsNull dept, str "none" ], dept)
-                    "a case answering the key when it is present", Case([ Not(IsNull dept), dept ], str "none")
-                    "the key's coalesce", Coalesce [ dept; blank ]
-                    "a null test outside a condition", IsNull dept
-                    "a case on a non-presence condition", Case([ Binary(Eq, dept, str "eng"), str "a" ], str "b") ] do
+                  [ "a null-guarded case whose branch answers the key",
+                    Case([ Binary(Eq, Col "region", str "north"), dept ], Lit Null)
+                    "an upper-cased copy of the key", ApplyFn(Upper, [ dept ]) ] do
                   Expect.equal (returned derived) (PolicyRefusal.KeyInResult("x", deptCol "depts")) label
 
-              // and sorting by a label whose branch answers the key sorts by the key
+              for label, derived, usage in
+                  [ "a case whose branch answers the key with non-null fallback",
+                    Case([ IsNull dept, str "none" ], dept),
+                    "a conditional expression in a derivation"
+                    "a case answering the key when it is present with non-null fallback",
+                    Case([ Not(IsNull dept), dept ], str "none"),
+                    "a conditional expression in a derivation"
+                    "the key's coalesce", Coalesce [ dept; blank ], "a conditional expression in a derivation"
+                    "a null test outside a condition", IsNull dept, "a predicate in a derivation"
+                    "a case on a non-presence condition",
+                    Case([ Binary(Eq, dept, str "eng"), str "a" ], str "b"),
+                    "a conditional expression in a derivation" ] do
+                  Expect.equal (returned derived) (keyOnlyAt 1 usage) label
+
+              // and sorting by a derived copy of the key sorts by the key
               Expect.equal
                   (refusal
-                      [ Derive("x", Case([ IsNull dept, str "none" ], dept))
+                      [ Derive("x", Case([ Binary(Eq, Col "region", str "north"), dept ], Lit Null))
                         Sort [ Slot.Lit "x", Asc ]
                         GroupBy([ "region" ], [ agg "n" Count "x" ])
                         page 5 ])
@@ -1736,7 +1783,8 @@ let tests =
                   (PolicyRefusal.KeyGrain(deptCol "depts"))
                   "the key's grain, filtered on presence"
 
-          testCase "under an aggregate grant a presence test is refused as it was"
+          testCase
+              "under an aggregate grant a presence test is refused as it was, and conditional Derive is refused at step 1 (D26)"
           <| fun _ ->
               let aggregator =
                   { keyholder with
@@ -1764,25 +1812,25 @@ let tests =
                       [ Derive("staffed", Case([ IsNull(Col "dept"), str "no" ], str "yes"))
                         Project [ "staffed", "staffed" ]
                         page 5 ])
-                  (PolicyRefusal.AggregateOnly(PolicySite.Result, deptCol "depts", "a result column"))
-                  "a label chosen by a presence test, returned"
+                  (PolicyRefusal.AggregateOnly(
+                      PolicySite.Step 1,
+                      deptCol "depts",
+                      "a conditional expression in a derivation"
+                  ))
+                  "a label chosen by a presence test is refused at step 1 under Aggregate"
 
-              // a presence counted is a row value counted, so the floor still applies as it did
-              match
-                  keyedAdmit
-                      aggregator
+              // under Aggregate, testing presence in a Case condition even before GroupBy is refused at step 1 (D26)
+              Expect.equal
+                  (refusal
                       [ Derive("staffed", Case([ IsNull(Col "dept"), Lit(Int 0) ], Lit(Int 1)))
                         GroupBy([ "region" ], [ agg "staffed" Sum "staffed" ])
-                        page 5 ]
-              with
-              | Ok a ->
-                  Expect.isTrue
-                      (a.Applied
-                       |> List.exists (function
-                           | PolicyRule.GroupFloorApplied(_, _, cs) -> List.contains (deptCol "depts") cs
-                           | _ -> false))
-                      "the floor counts the department"
-              | Error r -> failtestf "refused: %s" (Policy.describe r)
+                        page 5 ])
+                  (PolicyRefusal.AggregateOnly(
+                      PolicySite.Step 1,
+                      deptCol "depts",
+                      "a conditional expression in a derivation"
+                  ))
+                  "a presence test in a Case condition over an Aggregate-only column is refused at step 1"
 
           testCase "a keyed grant governs an aggregate grant over the same classification; a row-level one governs both"
           <| fun _ ->
@@ -1803,4 +1851,348 @@ let tests =
                   Expect.equal (Policy.tryLevel (Policy.levelTag l)) (Some l) "its tag reads back"
 
               Expect.equal Policy.levelTags [ "aggregate"; "keyed"; "row" ] "the tags, narrowest first"
-              Expect.equal (Policy.tryLevel "masked") None "an unknown tag" ]
+              Expect.equal (Policy.tryLevel "masked") None "an unknown tag"
+
+          // ---- Phase 56: Derive/GroupBy exfiltration, _right_2 bypass, MinGroupSize max, Keyed Mean/Sum ----
+
+          testCase
+              "D1(a): single-row CASE WHEN, Coalesce, clamp and interpolation over Aggregate-only column in Derive are refused"
+          <| fun _ ->
+              let expectAggregateRefused (label: string) (step: int) (pipeline: Transform list) =
+                  match Policy.admit model analyst (Ref "staff") pipeline with
+                  | Error(PolicyRefusal.AggregateOnly(PolicySite.Step s, c, _)) when
+                      s = step && c = staffCol "salary" "personal"
+                      ->
+                      ()
+                  | other -> failtestf "%s: expected AggregateOnly at step %d on salary, got %A" label step other
+
+              // Binary-search predicate on Aggregate-only salary inside Case condition
+              expectAggregateRefused
+                  "CASE WHEN salary > 5000 THEN 1 ELSE 0 END"
+                  1
+                  [ Derive("hi", Case([ Binary(Gt, Col "salary", Lit(dec 5000)), Lit(Int 1) ], Lit(Int 0)))
+                    GroupBy([ "dept" ], [ agg "hits" Sum "hi" ])
+                    page 50 ]
+
+              // Single-row extraction with non-null ELSE 0 fallback (would pass COUNT = 5 >= 3)
+              expectAggregateRefused
+                  "CASE WHEN staff_id = 1 THEN salary ELSE 0 END"
+                  1
+                  [ Derive("target", Case([ Binary(Eq, Col "staff_id", Lit(Int 1)), Col "salary" ], Lit(dec 0)))
+                    GroupBy([ "dept" ], [ agg "leaked" Sum "target" ])
+                    page 50 ]
+
+              // Multi-branch Case where sibling branch emits non-null 0
+              expectAggregateRefused
+                  "multi-branch CASE with non-null sibling branch"
+                  1
+                  [ Derive(
+                        "target",
+                        Case(
+                            [ Binary(Eq, Col "staff_id", Lit(Int 1)), Col "salary"
+                              Binary(Ne, Col "staff_id", Lit(Int 1)), Lit(dec 0) ],
+                            Lit Null
+                        )
+                    )
+                    GroupBy([ "dept" ], [ agg "leaked" Sum "target" ])
+                    page 50 ]
+
+              // Sparse Case(Null) followed by Coalesce(..., 0) to inflate non-null count
+              expectAggregateRefused
+                  "sparse Case followed by Coalesce(..., 0)"
+                  2
+                  [ Derive("sparse", Case([ Binary(Eq, Col "staff_id", Lit(Int 1)), Col "salary" ], Lit Null))
+                    Derive("filled", Coalesce [ Col "sparse"; Lit(dec 0) ])
+                    GroupBy([ "dept" ], [ agg "leaked" Sum "filled" ])
+                    page 50 ]
+
+              // Greatest/Least piecewise clamp over Aggregate-only column
+              expectAggregateRefused
+                  "Greatest(salary, 5000) clamp"
+                  1
+                  [ Derive("clamped", ApplyFn(Greatest, [ Col "salary"; Lit(dec 5000) ]))
+                    GroupBy([ "dept" ], [ agg "s" Sum "clamped" ])
+                    page 50 ]
+
+              // Step interpolation acting as threshold indicator over Aggregate-only column
+              expectAggregateRefused
+                  "Interpolate step over salary"
+                  1
+                  [ Derive(
+                        "step",
+                        Interpolate(Col "salary", [ 4999.0, 0.0; 5000.0, 1.0 ], InterpKind.Step, InterpOutside.Clamp)
+                    )
+                    GroupBy([ "dept" ], [ agg "s" Sum "step" ])
+                    page 50 ]
+
+              // Sparse null-guarded conditional aggregate is admitted only under non-null contributor flooring:
+              // eng has 5 rows in north, but only 1 row matches staff_id = 1, so floor = 3 drops eng
+              // (ops has 0 matching rows and 3 total rows, so D21 keeps ops beside all, and alone returns 0 rows).
+              let sparsePipeline =
+                  [ Derive("one", Case([ Binary(Eq, Col "staff_id", Lit(Int 1)), Col "salary" ], Lit Null))
+                    GroupBy([ "dept" ], [ agg "all" Count "salary"; agg "one_sum" Sum "one" ])
+                    page 50 ]
+
+              let a = admitted analyst sparsePipeline
+
+              match eval tables (Ref "staff") a.Pipeline with
+              | Ok t ->
+                  Expect.equal
+                      (t.Columns |> List.head |> Sample.cells)
+                      [ Str "ops" ]
+                      "eng (1 non-null contributor in a 5-row bucket) is dropped at floor 3; ops (0 contributors, 3 total) is kept per D21"
+              | Error e -> failtestf "%A" e
+
+              let sparseAlone =
+                  [ Derive("one", Case([ Binary(Eq, Col "staff_id", Lit(Int 1)), Col "salary" ], Lit Null))
+                    GroupBy([ "dept" ], [ agg "one_sum" Sum "one" ])
+                    page 50 ]
+
+              let aAlone = admitted analyst sparseAlone
+
+              match eval tables (Ref "staff") aAlone.Pipeline with
+              | Ok t ->
+                  Expect.equal (Table.rowCount t) 0 "single-input sparse aggregate with 1 contributor drops every group"
+              | Error e -> failtestf "%A" e
+
+          testCase "D1(b): bit-by-bit and char-by-char extraction of Keyed columns via Derive + GroupBy are refused"
+          <| fun _ ->
+              let expectKeyRefused (label: string) (colRef: ColumnRef) (pipeline: Transform list) =
+                  match keyedAdmit keyholder pipeline with
+                  | Error(PolicyRefusal.KeyOnly(PolicySite.Step 1, c, _)) when c = colRef -> ()
+                  | other -> failtestf "%s: expected KeyOnly at step 1 on %s, got %A" label colRef.Column other
+
+              let dept = deptCol "depts"
+
+              let budget =
+                  { Table = "depts"
+                    Column = "budget"
+                    Classification = "internal" }
+
+              expectKeyRefused
+                  "Substr char slice"
+                  dept
+                  [ Derive("c0", ApplyFn(Substr, [ Col "dept"; Lit(Int 0); Lit(Int 1) ]))
+                    GroupBy([ "region" ], [ agg "n" Count "c0" ])
+                    page 5 ]
+
+              expectKeyRefused
+                  "CASE WHEN Substr(dept, 0, 1) = 'e' THEN 1 ELSE 0 END"
+                  dept
+                  [ Derive(
+                        "is_e",
+                        Case(
+                            [ Binary(Eq, ApplyFn(Substr, [ Col "dept"; Lit(Int 0); Lit(Int 1) ]), str "e"), Lit(Int 1) ],
+                            Lit(Int 0)
+                        )
+                    )
+                    GroupBy([ "region" ], [ agg "n" Sum "is_e" ])
+                    page 5 ]
+
+              expectKeyRefused
+                  "StartsWith predicate in Derive"
+                  dept
+                  [ Derive("p", Binary(StartsWith, Col "dept", str "e"))
+                    GroupBy([ "region" ], [ agg "n" Count "p" ])
+                    page 5 ]
+
+              expectKeyRefused
+                  "IndexOf char search in Derive"
+                  dept
+                  [ Derive("pos", ApplyFn(IndexOf, [ Col "dept"; str "g" ]))
+                    GroupBy([ "region" ], [ agg "s" Sum "pos" ])
+                    page 5 ]
+
+              expectKeyRefused
+                  "Length in Derive"
+                  dept
+                  [ Derive("len", ApplyFn(Length, [ Col "dept" ]))
+                    GroupBy([ "region" ], [ agg "s" Sum "len" ])
+                    page 5 ]
+
+              expectKeyRefused
+                  "Replace in Derive"
+                  dept
+                  [ Derive("rep", ApplyFn(Replace, [ Col "dept"; str "eng"; str "" ]))
+                    GroupBy([ "region" ], [ agg "n" Count "rep" ])
+                    page 5 ]
+
+              expectKeyRefused
+                  "InList membership in Derive"
+                  dept
+                  [ Derive("m", InList(Col "dept", [ str "eng"; str "ops" ]))
+                    GroupBy([ "region" ], [ agg "n" Count "m" ])
+                    page 5 ]
+
+              expectKeyRefused
+                  "Mod bit extraction on numeric Keyed column"
+                  budget
+                  [ Derive("bit0", Binary(Mod, Col "budget", Lit(dec 2)))
+                    GroupBy([ "region" ], [ agg "s" Sum "bit0" ])
+                    page 5 ]
+
+          testCase
+              "F1(1): _right_2 join-suffix preserves lineage in Policy, PipelineCheck and Lowering, and linOf fails closed"
+          <| fun _ ->
+              let retailLimit =
+                  { Name = "retail cost"
+                    MaxRows = 1000
+                    MaxJoins = Some 3
+                    MaxGroupKeys = Some 2
+                    MinGroupSize = Some 3
+                    TimeoutSeconds = Some 30 }
+
+              let retailModel =
+                  { Sample.model with
+                      Children =
+                          Sample.model.Children
+                          @ [ Sample.leaf "l:retail.cost" (NodeKind.Limit retailLimit) ] }
+
+              let publicOnly: Subject =
+                  { Principal = "public-only"
+                    Attributes = Map.empty
+                    Grants = [ grant "public" GrantLevel.RowLevel ] }
+
+              let fullReader: Subject =
+                  { Principal = "full-reader"
+                    Attributes = Map.empty
+                    Grants = [ grant "public" GrantLevel.RowLevel; grant "personal" GrantLevel.RowLevel ] }
+
+              // Bypass attempt: pre-occupy email and email_right so customers.email lands at email_right_2
+              let right2Pipeline =
+                  [ Derive("email", str "a")
+                    Derive("email_right", str "b")
+                    Join(Ref "customers", [ "customer_id", "customer_id" ], Inner)
+                    Project [ "order_id", "order_id"; "email_right_2", "email_right_2" ]
+                    page 10 ]
+
+              match Policy.admit retailModel publicOnly (Ref "orders") right2Pipeline with
+              | Error(PolicyRefusal.ColumnNotGranted(PolicySite.Step 4, c, [ "public" ])) when
+                  c = { Table = "customers"
+                        Column = "email"
+                        Classification = "personal" }
+                  ->
+                  ()
+              | other -> failtestf "_right_2 bypass: expected ColumnNotGranted on customers.email, got %A" other
+
+              // PipelineCheck tracks _right_2 lineage across chained joins
+              let chainedJoin =
+                  [ Derive("order_id_right", Lit(Int 0))
+                    Join(Ref "order_lines", [ "order_id", "order_id" ], Inner)
+                    Join(Ref "orders", [ "order_id_right_2", "order_id" ], Inner)
+                    Project [ "order_id_right_2", "oid" ]
+                    page 10 ]
+
+              match PipelineCheck.check retailModel (Ref "orders") chainedJoin with
+              | Ok _ -> ()
+              | Error r -> failtestf "PipelineCheck failed to track _right_2 lineage: %s" (PipelineCheck.describe r)
+
+              // Lowering names _right_2 without RepeatedName collision for an authorised reader
+              match Policy.admit retailModel fullReader (Ref "orders") right2Pipeline with
+              | Error r -> failtestf "full reader refused on _right_2: %s" (Policy.describe r)
+              | Ok a ->
+                  match FoldSplit.lower a ReferenceDialect.dialect Bindings.none with
+                  | Ok _ -> ()
+                  | Error r -> failtestf "Lowering failed on _right_2: %s" (Refusal.describe r)
+
+              // Fail-closed linOf: mismatched Union cannot silently default missing column to noLin
+              match Policy.admit model hr (Ref "staff") [ Union(Ref "projects"); page 5 ] with
+              | Error(PolicyRefusal.UnresolvedColumnLineage(PolicySite.Step 1, "staff_id") as r) ->
+                  Expect.equal (Policy.code r) "DB-GRANT-LINEAGE-UNRESOLVED" "its refusal code"
+              | other -> failtestf "expected UnresolvedColumnLineage(Step 1, staff_id), got %A" other
+
+          testCase "F1(2): MinGroupSize combines with List.max (strictest lower bound) across model and tables"
+          <| fun _ ->
+              let withTableLimit (tableId: string) (limitId: string) (floor: int) (m: ModelNode) =
+                  Sample.replace
+                      tableId
+                      (fun t ->
+                          { t with
+                              Children =
+                                  t.Children
+                                  @ [ Sample.leaf
+                                          limitId
+                                          (NodeKind.Limit
+                                              { Name = limitId
+                                                MaxRows = 500
+                                                MaxJoins = None
+                                                MaxGroupKeys = None
+                                                MinGroupSize = Some floor
+                                                TimeoutSeconds = None }) ] })
+                      m
+
+              // Model floor 3, table floor 10 -> strictest lower bound is 10 (not 3)
+              let m10 = withTableLimit "t:staff" "l:staff.floor10" 10 model
+
+              match
+                  Policy.admit m10 analyst (Ref "staff") [ GroupBy([ "dept" ], [ agg "avg" Mean "salary" ]); page 50 ]
+              with
+              | Error r -> failtestf "refused: %s" (Policy.describe r)
+              | Ok a ->
+                  Expect.equal a.Limits.MinGroupSize (Some 10) "table floor 10 overrides weaker model floor 3"
+
+                  Expect.contains
+                      a.Applied
+                      (PolicyRule.GroupFloorApplied(1, 10, [ staffCol "salary" "personal" ]))
+                      "group floor rule uses strictest lower bound 10"
+
+              // Multi-table join: model floor 3, staff floor 1, depts floor 5 -> strictest lower bound is 5 (not 1)
+              let mMulti =
+                  model
+                  |> withTableLimit "t:staff" "l:staff.floor1" 1
+                  |> withTableLimit "t:depts" "l:depts.floor5" 5
+
+              match
+                  Policy.admit
+                      mMulti
+                      analyst
+                      (Ref "staff")
+                      [ Join(Ref "depts", onDept, Inner)
+                        GroupBy([ "dept" ], [ agg "avg" Mean "salary" ])
+                        page 50 ]
+              with
+              | Error r -> failtestf "refused: %s" (Policy.describe r)
+              | Ok a -> Expect.equal a.Limits.MinGroupSize (Some 5) "joining a floor-1 table must not weaken floor 5"
+
+          testCase
+              "F1(3): Mean and Sum over a Keyed grouping key are tracked in Picked and cannot exfiltrate key values"
+          <| fun _ ->
+              let budget =
+                  { Table = "depts"
+                    Column = "budget"
+                    Classification = "internal" }
+
+              // Mean(budget) inside GroupBy([budget]) equals the exact budget value; regrouping on m must NOT clear KeyInResult/KeyGrain
+              match
+                  keyedAdmit
+                      keyholder
+                      [ GroupBy([ "budget" ], [ agg "m" Mean "budget" ])
+                        GroupBy([ "m" ], [ agg "n" Count "m" ])
+                        page 5 ]
+              with
+              | Error(PolicyRefusal.KeyInResult("m", c)) when c = budget -> ()
+              | other -> failtestf "Mean over Keyed grouping key: expected KeyInResult on budget, got %A" other
+
+              // Even when m is projected away after regrouping on m, the grain is still budget's grain
+              match
+                  keyedAdmit
+                      keyholder
+                      [ GroupBy([ "budget" ], [ agg "m" Mean "budget" ])
+                        GroupBy([ "m" ], [ agg "n" Count "m" ])
+                        Project [ "n", "n" ]
+                        page 5 ]
+              with
+              | Error(PolicyRefusal.KeyGrain c) when c = budget -> ()
+              | other -> failtestf "Mean over Keyed grouping key grain: expected KeyGrain on budget, got %A" other
+
+              // Sum(budget) / Count(budget) inside GroupBy([budget]) recovers exact budget value
+              match
+                  keyedAdmit
+                      keyholder
+                      [ GroupBy([ "budget" ], [ agg "s" Sum "budget"; agg "c" Count "budget" ])
+                        Derive("recovered", Binary(Div, Col "s", Col "c"))
+                        GroupBy([ "recovered" ], [ agg "n" Count "recovered" ])
+                        page 5 ]
+              with
+              | Error(PolicyRefusal.KeyInResult("recovered", c)) when c = budget -> ()
+              | other -> failtestf "Sum/Count over Keyed grouping key: expected KeyInResult on budget, got %A" other ]

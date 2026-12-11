@@ -232,8 +232,8 @@ module PipelineCheck =
             names |> List.map (fun n -> n, resolve l n) |> Map.ofList
 
         /// The lineage after one step. `right` is what a join brings in, each name as the joined rows
-        /// carry it (`left` the names before the join, so a right name the left already carries takes
-        /// the reference's `_right` suffix).
+        /// carry it (`left` the names before the join, so right names colliding with left ones take
+        /// `DataFrame.joinRightNames`: `_right`, `_right_2`, ...).
         let step
             (step: int)
             (left: string list)
@@ -286,12 +286,12 @@ module PipelineCheck =
                 | Left
                 | Right
                 | Outer ->
+                    let rightNamed = DataFrame.joinRightNames left (right |> List.map fst)
+
                     { l with
                         Columns =
-                            right
-                            |> List.fold
-                                (fun m (n, r) -> Map.add (if List.contains n left then n + "_right" else n) r m)
-                                l.Columns }
+                            List.zip rightNamed right
+                            |> List.fold (fun m (named, (_, r)) -> Map.add named r m) l.Columns }
             | Union _ ->
                 { Columns = Map.empty
                   Otherwise = sprintf "comes through the union at step %d, whose rows are two sources' rows" step }
