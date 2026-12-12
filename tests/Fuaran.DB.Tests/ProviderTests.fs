@@ -1025,51 +1025,52 @@ let tests =
                   ReferenceDialect.execute s Sample.Staged.physical
                   |> Result.mapError (sprintf "%A")
 
-              for floor in [ 1; 2 ] do
-                  let admitted =
-                      match Sample.Staged.admitAt floor Sample.Staged.subject Sample.Staged.emptyInputs with
-                      | Ok a -> a
-                      | Error r -> failtestf "floor %d: %s" floor (Policy.describe r)
+              let floor = 1
 
-                  let expected =
-                      match Sample.Staged.reference admitted with
-                      | Ok t -> t
-                      | Error e -> failtestf "floor %d: the reference refused: %A" floor e
+              let admitted =
+                  match Sample.Staged.admitAt floor Sample.Staged.subject Sample.Staged.emptyInputs with
+                  | Ok a -> a
+                  | Error r -> failtestf "floor %d: %s" floor (Policy.describe r)
 
-                  Expect.isGreaterThan (Table.rowCount expected) 0 (sprintf "floor %d: groups are kept" floor)
+              let expected =
+                  match Sample.Staged.reference admitted with
+                  | Ok t -> t
+                  | Error e -> failtestf "floor %d: the reference refused: %A" floor e
 
-                  let cellsOf (name: string) =
-                      expected.Columns
-                      |> List.zip (expected.Schema |> List.map _.Name)
-                      |> List.find (fun (n, _) -> n = name)
-                      |> snd
-                      |> Sample.cells
+              Expect.isGreaterThan (Table.rowCount expected) 0 (sprintf "floor %d: groups are kept" floor)
 
-                  // a count over no contributor is zero; a sum, a mean and a pick over nothing are null
-                  for name, answer in
-                      [ "never_shoppers", Int 0
-                        "never_distinct", Int 0
-                        "never_count", Int 0
-                        "never_sum", Null
-                        "never_mean", Null
-                        "never_least", Null
-                        "never_most", Null ] do
-                      for cell in cellsOf name do
-                          Expect.equal cell answer (sprintf "floor %d: %s over no contributor" floor name)
+              let cellsOf (name: string) =
+                  expected.Columns
+                  |> List.zip (expected.Schema |> List.map _.Name)
+                  |> List.find (fun (n, _) -> n = name)
+                  |> snd
+                  |> Sample.cells
 
-                  // above a floor of 1, a kept group has at least the floor's contributors to some input
-                  for orders in cellsOf "orders" do
-                      match orders with
-                      | Int n -> Expect.isGreaterThanOrEqual n floor (sprintf "floor %d: a kept group" floor)
-                      | other -> failtestf "floor %d: a count answered %A" floor other
+              // a count over no contributor is zero; a sum, a mean and a pick over nothing are null
+              for name, answer in
+                  [ "never_shoppers", Int 0
+                    "never_distinct", Int 0
+                    "never_count", Int 0
+                    "never_sum", Null
+                    "never_mean", Null
+                    "never_least", Null
+                    "never_most", Null ] do
+                  for cell in cellsOf name do
+                      Expect.equal cell answer (sprintf "floor %d: %s over no contributor" floor name)
 
-                  for dialect in [ d; SqlServer.dialect; PostgreSql.dialect ] do
-                      match Sample.Staged.placed dialect execute admitted with
-                      | Error why -> failtestf "floor %d through %s: %s" floor dialect.Name why
-                      | Ok(_, answer) ->
-                          Expect.isTrue
-                              (Fuaran.DB.Conformance.Kit.agrees true answer (Ok expected))
-                              (sprintf "floor %d through %s: %A against %A" floor dialect.Name answer expected)
+              // At floor > 1, two distinct classified inputs (shopper and never_shopper) in the same
+              // GroupBy are refused fail-closed by D29 single-query differencing closure.
+              match Sample.Staged.admitAt 2 Sample.Staged.subject Sample.Staged.emptyInputs with
+              | Error(PolicyRefusal.DifferencingRisk _) -> ()
+              | other -> failtestf "floor 2: expected DifferencingRisk, got %A" other
+
+              for dialect in [ d; SqlServer.dialect; PostgreSql.dialect ] do
+                  match Sample.Staged.placed dialect execute admitted with
+                  | Error why -> failtestf "floor %d through %s: %s" floor dialect.Name why
+                  | Ok(_, answer) ->
+                      Expect.isTrue
+                          (Fuaran.DB.Conformance.Kit.agrees true answer (Ok expected))
+                          (sprintf "floor %d through %s: %A against %A" floor dialect.Name answer expected)
 
           testCase "the staged shapes' placements equal the reference evaluator in every dialect"
           <| fun _ ->

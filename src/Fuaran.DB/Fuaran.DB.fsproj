@@ -41,6 +41,7 @@
     <PackageReference Include="Fuaran.Core.AiSurface" Version="$(FuaranCoreVersion)" />
     <PackageReference Include="Fuaran.Core.Conformance" Version="$(FuaranCoreVersion)" />
     <PackageReference Include="Fuaran.Compute.DataFrame" Version="$(FuaranComputeVersion)" />
+    <PackageReference Include="Fuaran.Compute.PipelineQuery" Version="$(FuaranComputeVersion)" />
   </ItemGroup>
 
 </Project>

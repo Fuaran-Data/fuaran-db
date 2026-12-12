@@ -1494,9 +1494,56 @@ let tests =
               | other -> failtestf "q2: %A" other
 
           testCase
-              "a keyed grouping counting an input with no contributor is recorded with the floor that keeps it, round-trips and returns its row (D21)"
+              "a keyed grouping counting an input with no contributor is recorded with the floor that keeps it, round-trips and returns its row (D21, D29)"
           <| fun _ ->
-              let s, result = operandSession keyedModel keyholder keyedNone
+              // Under D29, two distinct classified inputs in one GroupBy at floor > 1 are refused
+              // fail-closed by single-query differencing closure; at floor = 1 under Tier 1
+              // RegisteredTemplate, D21 zero-contributor flooring records both counts and keeps the group.
+              let keyedModelFloor1 =
+                  keyedModel
+                  |> Sample.replace "l:cost" (fun n ->
+                      match n.Kind with
+                      | NodeKind.Limit l ->
+                          { n with
+                              Kind = NodeKind.Limit { l with MinGroupSize = Some 1 } }
+                      | _ -> failwith "not a limit")
+
+              let now = clock ()
+
+              let s0 =
+                  Session.start
+                      actor
+                      keyedModelFloor1
+                      ReferenceDialect.dialect
+                      "1.0"
+                      "session-keyed-none"
+                      "a-secret-the-host-keeps"
+                      (now ())
+                  |> ok "start"
+
+              let s1, verdict =
+                  s0
+                  |> Session.requestWithMode
+                      AdmitMode.RegisteredTemplate
+                      "q1"
+                      keyholder
+                      "customers"
+                      [ spend ]
+                      keyedNone
+                      (now ())
+                  |> ok "request"
+
+              match verdict with
+              | Error r -> failtestf "floor 1 registered template refused: %s" (Policy.describe r)
+              | Ok _ -> ()
+
+              let s2, _ = s1 |> Session.lower "q1" Bindings.none (now ()) |> ok "lower"
+
+              let s, result =
+                  s2
+                  |> Session.run "q1" (engine keyedModelFloor1 (ref 0)) now resolveHeld Bindings.none
+                  |> ok "run"
+
               let wire = Export.wire s.Records
               let records, state = SessionWire.read (Some s.Head) wire |> ok "read"
               Expect.equal (SessionWire.write records) wire "the same bytes"
@@ -1508,9 +1555,9 @@ let tests =
                       (rules
                        |> List.exists (fun r ->
                            match r with
-                           | PolicyRule.GroupFloorApplied(_, 2, _) -> true
+                           | PolicyRule.GroupFloorApplied(_, 1, _) -> true
                            | _ -> false))
-                      "the floor at two"
+                      "the floor at one"
               | other -> failtestf "q1: %A" other
 
               // the recorded rewrite counts the key and its copy, and keeps a group whose every count is
@@ -1521,6 +1568,35 @@ let tests =
               match result with
               | Ok t -> Expect.equal (Table.rowCount t) 1 "a count of zero no longer drops the group"
               | Error e -> failtestf "run: %A" e
+
+              // At floor = 2 (keyedModel), even Tier 1 RegisteredTemplate refuses two distinct classified
+              // inputs in one GroupBy as DifferencingRisk (D29).
+              let sFloor2 =
+                  Session.start
+                      actor
+                      keyedModel
+                      ReferenceDialect.dialect
+                      "1.0"
+                      "session-keyed-diff"
+                      "a-secret-the-host-keeps"
+                      (now ())
+                  |> ok "start floor 2"
+
+              match
+                  sFloor2
+                  |> Session.requestWithMode
+                      AdmitMode.RegisteredTemplate
+                      "q1"
+                      keyholder
+                      "customers"
+                      [ spend ]
+                      keyedNone
+                      (now ())
+                  |> ok "request floor 2"
+                  |> snd
+              with
+              | Error(PolicyRefusal.DifferencingRisk _) -> ()
+              | other -> failtestf "floor 2: expected DifferencingRisk, got %A" other
 
           testCase "a 0.3.0 reader refuses the keyed tag by name, and an unknown tag is refused here at the same path"
           <| fun _ ->
@@ -1673,7 +1749,165 @@ let tests =
                   Expect.contains
                       (Recording.reads joinedModel a.Applied)
                       "personal"
-                      "admitted joined row policy over colliding _right_2 column must withhold personal values" ]
+                      "admitted joined row policy over colliding _right_2 column must withhold personal values"
+
+          testCase
+              "Phase 73 (D29): IQueryBudgetLedger accounts for ad hoc aggregate/keyed queries by (subject, modelHash, sourceFingerprint)"
+          <| fun _ ->
+              let counts = System.Collections.Generic.Dictionary<QueryBudgetKey, int>()
+              let seen = ResizeArray<QueryBudgetKey * string * string>()
+
+              let ledger (cap: int) =
+                  { new IQueryBudgetLedger with
+                      member _.TryConsume(key, requestId, table) =
+                          seen.Add(key, requestId, table)
+
+                          let used =
+                              match counts.TryGetValue key with
+                              | true, n -> n
+                              | _ -> 0
+
+                          if used >= cap then
+                              Error
+                                  { Code = "DB-BUDGET-EXHAUSTED"
+                                    Reason = sprintf "subject '%s' exceeded cap %d" key.Subject cap }
+                          else
+                              counts[key] <- used + 1
+                              Ok() }
+
+              let now = clock ()
+
+              let s0 =
+                  Session.start
+                      actor
+                      keyedModel
+                      ReferenceDialect.dialect
+                      "1.0"
+                      "session-budget"
+                      "a-secret-the-host-keeps"
+                      (now ())
+                  |> ok "start"
+                  |> Session.withBudgetLedger (ledger 2)
+
+              // SafeAggregate ad hoc query over Keyed column: debits ledger (1/2)
+              let s1, v1 =
+                  s0
+                  |> Session.requestWithLedger
+                      AdmitMode.AdHoc
+                      "q1"
+                      keyholder
+                      "customers"
+                      [ spend ]
+                      keyedPipeline
+                      (now ())
+                  |> ok "q1"
+
+              Expect.isOk v1 "first ad hoc aggregate/keyed query admitted (1/2)"
+
+              // Second ad hoc query over same (subject, modelHash, sourceFingerprint): debits ledger (2/2)
+              let s2, v2 =
+                  s1
+                  |> Session.requestWithLedger
+                      AdmitMode.AdHoc
+                      "q2"
+                      keyholder
+                      "customers"
+                      [ spend ]
+                      keyedPipeline
+                      (now ())
+                  |> ok "q2"
+
+              Expect.isOk v2 "second ad hoc aggregate/keyed query admitted (2/2)"
+
+              // Third ad hoc query: budget exhausted, refused with RequestRefusal.Budget and recorded as Refused
+              let s3, v3 =
+                  s2
+                  |> Session.requestWithLedger
+                      AdmitMode.AdHoc
+                      "q3"
+                      keyholder
+                      "customers"
+                      [ spend ]
+                      keyedPipeline
+                      (now ())
+                  |> ok "q3"
+
+              match v3 with
+              | Error(RequestRefusal.Budget br) -> Expect.equal br.Code "DB-BUDGET-EXHAUSTED" "budget refusal code"
+              | other -> failtestf "expected RequestRefusal.Budget, got %A" other
+
+              match (Session.account s3.State "q3" |> Option.get).Verdict with
+              | Some(Verdict.Refused("keyholder", "DB-BUDGET-EXHAUSTED")) -> ()
+              | other -> failtestf "expected Refused(DB-BUDGET-EXHAUSTED) in stream, got %A" other
+
+              // Lowering the budget-refused request must fail (not in s3.admitted)
+              match s3 |> Session.lower "q3" Bindings.none (now ()) with
+              | Error _ -> ()
+              | Ok _ -> failtest "budget-refused request must not be lowerable"
+
+              // Tier 1 RegisteredTemplate does NOT debit the ad hoc budget ledger
+              let s4, v4 =
+                  s3
+                  |> Session.requestWithLedger
+                      AdmitMode.RegisteredTemplate
+                      "q4"
+                      keyholder
+                      "customers"
+                      [ spend ]
+                      keyedPipeline
+                      (now ())
+                  |> ok "q4"
+
+              Expect.isOk v4 "Tier 1 registered template bypasses ad hoc budget cap"
+
+              // RowLevel-only ad hoc query does NOT debit the ad hoc budget ledger
+              let rowOnlyPipeline =
+                  [ Project [ "amount", "amount" ]; Limit(Slot.Lit 5, Slot.Lit 0) ]
+
+              let s5, v5 =
+                  s4
+                  |> Session.requestWithLedger AdmitMode.AdHoc "q5" keyholder "orders" [] rowOnlyPipeline (now ())
+                  |> ok "q5"
+
+              Expect.isOk v5 "RowLevel-only ad hoc query bypasses ad hoc aggregate budget cap"
+              Expect.equal seen.Count 3 "only the 3 ad hoc aggregate/keyed attempts touched the ledger"
+
+              // Recording a source fingerprint via Session.guard shifts SourceFingerprint in QueryBudgetKey
+              let keyBefore = Session.budgetKey keyholder "customers" s5
+              Expect.equal keyBefore.Subject "keyholder" "key carries subject"
+              Expect.equal keyBefore.DatasetModelHash (SessionHash.model keyedModel) "key carries model hash"
+              Expect.equal keyBefore.SourceFingerprint "" "no fingerprint recorded yet"
+
+              let s5b, _ = s5 |> Session.lower "q5" Bindings.none (now ()) |> ok "lower q5"
+
+              let s6 =
+                  s5b
+                  |> Session.guard "q5" "s:shop" (readingOf keyedModel held.["orders"] held.["customers"]) (now ())
+                  |> function
+                      | Ok s' -> s'
+                      | Error e -> failtestf "guard failed: %A" e
+
+              let keyAfter = Session.budgetKey keyholder "customers" s6
+              Expect.notEqual keyAfter.SourceFingerprint "" "fingerprint populated after guard"
+
+              Expect.notEqual
+                  keyAfter.SourceFingerprint
+                  keyBefore.SourceFingerprint
+                  "new source snapshot opens new budget key"
+
+              let _, v6 =
+                  s6
+                  |> Session.requestWithLedger
+                      AdmitMode.AdHoc
+                      "q6"
+                      keyholder
+                      "customers"
+                      [ spend ]
+                      keyedPipeline
+                      (now ())
+                  |> ok "q6"
+
+              Expect.isOk v6 "ad hoc query under new source fingerprint gets fresh budget bucket" ]
 
 // ---- the corpus vectors (`--write-fixtures`) ----
 

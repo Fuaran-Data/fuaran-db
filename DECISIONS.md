@@ -1,5 +1,34 @@
 # Fuaran.DB — decisions (newest first)
 
+## 2026-12-12 — D29: Two-Tier Disclosure Boundary (`SafeAggregate` normal form), Tier 1 `PipelineQuery` templates, single-query differencing closure, and `IQueryBudgetLedger` (Phase 73)
+
+D26 tightened structural `ColExpr` exposure inside `Derive`, leaving two architectural disclosure gaps identified in D21.4 and the `2026-12-08` robustness review:
+
+- **Ad hoc pipeline generality over classified columns.** `Policy.admit` treated an arbitrary caller-supplied pipeline identically to a pre-vetted custodian report: an ad hoc caller reading `Aggregate` or `Keyed` columns could still construct pre-`GroupBy` arithmetic or null-guarded `Derive` expressions (such as multiplying a row-level 0/1 indicator by an `Aggregate` column, or chaining multi-stage `GroupBy` / analytical steps) that are legitimate in registered reports but broaden the ad hoc attack surface.
+- **Single-query two-aggregate differencing (D21.4).** Within a single `GroupBy` under `MinGroupSize > 1`, `Policy.floored` checked each distinct classified input column's non-null count independently. Aggregating both a classified column (e.g. 5 contributors) and a distinct classified input or conditional copy (e.g. 4 contributors) passed `MinGroupSize = 3` and isolated the single excluded row's exact value by subtraction.
+
+Five rulings; D5.5, D18, D21 and D26 are amended in place. Breaking in the `0.8.0` draft slot.
+
+1. **Two-Tier Disclosure Boundary (`AdmitMode = RegisteredTemplate | AdHoc`).**
+   - `Policy.admitWithMode` and `Policy.admitMode` take an explicit `AdmitMode`.
+   - `Policy.admit` and `Policy.admitWith` default fail-closed to `AdmitMode.AdHoc` (Tier 2).
+   - **Tier 2 (`AdmitMode.AdHoc`)** leaves `RowLevel`-only pipelines completely unrestricted, and confines any ad hoc pipeline reading at least one `Aggregate` or `Keyed` column to the closed `SafeAggregate` normal form:
+     `Filter(row-level-only) / Join(permitted) / Project -> GroupBy(row-level-or-keyed-keys, approved-unfiltered-aggs) -> Filter(Having) -> Project -> Sort -> Limit`
+     with **zero pre-`GroupBy` `Derive` over `Aggregate` or `Keyed` columns**, zero post-`GroupBy` `Derive`, and no multi-stage `GroupBy` or analytical steps (`Window`, `Pivot`, `Unpivot`, `Distinct`, set operations, `Fit`, `Predict`, `KMeans`, `Bootstrap`). Every joined grouped operand reading `Aggregate` or `Keyed` columns is held to the same normal form. Violations are refused fail-closed with `PolicyRefusal.NonSafeAggregate` (`"DB-POLICY-SAFE-AGGREGATE"`).
+   - **Tier 1 (`AdmitMode.RegisteredTemplate`)** admits general `Aggregate`/`Keyed` pipelines (multi-stage `Keyed` roll-ups, null-guarded conditional copies, grouped operands, post-floor clustering) subject to all column grants, row policies, cost limits, group floor, and single-query differencing closure.
+2. **Tier 1 `TemplateRegistry` bound directly to `Fuaran.Compute.PipelineQuery` / `PipelineQueryRegistry`.**
+   - `Fuaran.DB` takes a package reference on `Fuaran.Compute.PipelineQuery` (`$(FuaranComputeVersion)`).
+   - `TemplateRegistry` binds `PipelineQueryRegistry` to a `DatasetModel`: `TemplateRegistry.register` / `registerWith` validate each template at registration time via `PipelineQuery.check`, verify every non-operand source schema in `PipelineQuery.Sources` agrees with `Model.schemas`, and run `PipelineCheck.checkWith` against the `DatasetModel`.
+   - At runtime, `TemplateRegistry.admit` and `TemplateRegistry.dispatch` validate template id and parameter `Cell` bindings via `PipelineQueryRegistry.dispatch` (which substitutes via `PipelineQuery.substitute`) and admit the bound pipeline under `AdmitMode.RegisteredTemplate`, so Tier 1 callers never supply arbitrary pipelines.
+3. **Single-query two-aggregate differencing closure (`PolicyRefusal.DifferencingRisk`).**
+   - Whenever `MinGroupSize > 1`, any `GroupBy` (in the main pipeline or a joined grouped operand) that aggregates two or more distinct input columns carrying `Aggregate` or `Keyed` lineage (`needs.Length > 1`) is refused fail-closed with `PolicyRefusal.DifferencingRisk` (`"DB-POLICY-DIFFERENCING"`), in both `AdHoc` and `RegisteredTemplate` modes.
+   - Multiple aggregates over the **same** classified input column (`Count "x"`, `Sum "x"`, `Mean "x"`) share an identical contributor set (`needs.Length = 1`) and remain admitted. Models declaring `MinGroupSize = Some 1` (no minimum group floor) are unaffected.
+4. **Optional host-side `IQueryBudgetLedger` seam in `Fuaran.DB.Session`.**
+   - `Fuaran.DB.Session` adds `QueryBudgetKey` (`Subject`, `DatasetModelHash`, `SourceFingerprint`), `QueryBudgetRefusal`, `IQueryBudgetLedger`, `RequestRefusal`, `Session.withBudgetLedger`, `Session.budgetKey`, `Session.requestWithMode`, and `Session.requestWithLedger` with zero external dependencies.
+   - `Session.requestWithLedger` debits an attached `IQueryBudgetLedger` only for admitted `AdmitMode.AdHoc` requests reading `Aggregate` or `Keyed` columns, recording a `SessionOp.Refused` with the ledger's refusal code if exhausted. Tier 1 `RegisteredTemplate` and `RowLevel`-only requests do not debit the ledger.
+   - *Honesty boundary:* `IQueryBudgetLedger` is an operational query-accounting hook for host-defined count/rate/cost limits; it does not inject noise or claim formal differential privacy.
+5. **The surface.** Breaking in the `0.8.0` draft slot (ahead of tagged `v0.7.0`): `PolicyRefusal` gains `NonSafeAggregate` and `DifferencingRisk`; `Policy.codes` gains `"DB-POLICY-SAFE-AGGREGATE"` and `"DB-POLICY-DIFFERENCING"`; `Policy.admit` / `Policy.admitWith` now default to `AdmitMode.AdHoc` and enforce `SafeAggregate` normal form and single-query differencing closure. Additive: `AdmitMode`, `Policy.admitMode`, `Policy.admitWithMode`, `TemplateRegistrationError`, `TemplateDispatchError`, `TemplateRegistry`, and the `Fuaran.DB.Session` `IQueryBudgetLedger` seam.
+
 ## 2026-12-11 — D28: Target-key CTE semi-join pushdown for grouped operands and bounded T-SQL string parameters (Phase 94)
 
 Two SQL Server execution-plan hazards remained in lowered T-SQL on large warehouse tables:

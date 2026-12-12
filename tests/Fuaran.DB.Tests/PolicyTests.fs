@@ -281,6 +281,9 @@ let private templates (n: int) : (string * Transform list) list =
       [ GroupBy([ "dept" ], [ agg "n" Count "salary"; agg "total" Sum "salary" ])
         Sort [ Slot.Lit "dept", Asc ]
         page n ]
+      "two distinct classified inputs in one grouping",
+      [ GroupBy([ "region" ], [ agg "n_dept" Count "dept"; agg "total_sal" Sum "salary" ])
+        page n ]
       "a keyless aggregate over a personal column", [ GroupBy([], [ agg "total" Sum "salary" ]); page n ]
       "a group's first salary", [ GroupBy([ "dept" ], [ agg "first" First "salary" ]); page n ]
       "a public aggregate", [ GroupBy([ "region" ], [ agg "n" Count "staff_id" ]); page n ]
@@ -565,8 +568,7 @@ let private payroll: Operand =
 
 /// The keyed cases' re-aggregation: one row per region, the department counted.
 let private keyedTail: Transform list =
-    [ GroupBy([ "region" ], [ agg "total" Sum "budget"; agg "depts" Count "dept" ])
-      page 5 ]
+    [ GroupBy([ "region" ], [ agg "depts" Count "dept" ]); page 5 ]
 
 /// Departments joined on their key to their staff grouped on it, then re-aggregated to the region.
 let private keyedSteps (before: Transform list) : Transform list =
@@ -576,7 +578,7 @@ let private keyedSteps (before: Transform list) : Transform list =
         page 5 ]
 
 let private keyedAdmit (subject: Subject) (steps: Transform list) =
-    Policy.admitWith model subject [ payroll ] (Ref "depts") steps
+    Policy.admitWithMode AdmitMode.RegisteredTemplate model subject [ payroll ] (Ref "depts") steps
 
 /// A seeded clustering of the staff on their salary and id, one per department, answering `output`
 /// (DECISIONS.md D23).
@@ -712,14 +714,21 @@ let tests =
                   "DB-GRANT-AGGREGATE-ONLY"
                   "under the grant's own code"
 
-          testCase "a clustering over floored aggregates reads what the floor already released (D23)"
+          testCase "a clustering over floored aggregates reads what the floor already released (D23, Tier 1)"
           <| fun _ ->
               let a =
-                  admitted
-                      analyst
-                      [ GroupBy([ "dept" ], [ agg "pay" Mean "salary"; agg "heads" Count "staff_id" ])
-                        KMeans(KMeansSpec.create [ "pay", Col "pay"; "heads", Col "heads" ] 2 7L)
-                        page 5 ]
+                  match
+                      Policy.admitMode
+                          AdmitMode.RegisteredTemplate
+                          model
+                          analyst
+                          (Ref "staff")
+                          [ GroupBy([ "dept" ], [ agg "pay" Mean "salary"; agg "heads" Count "staff_id" ])
+                            KMeans(KMeansSpec.create [ "pay", Col "pay"; "heads", Col "heads" ] 2 7L)
+                            page 5 ]
+                  with
+                  | Ok a -> a
+                  | Error r -> failtestf "refused: %s" (Policy.describe r)
 
               Expect.equal (floorsApplied a) [ 1, 3, [ staffCol "salary" "personal" ] ] "the grouping is floored"
 
@@ -937,7 +946,7 @@ let tests =
                       page 50 ]
 
               let kept (m: ModelNode) (pipeline: Transform list) =
-                  match Policy.admit m analyst (Ref "staff") pipeline with
+                  match Policy.admitMode AdmitMode.RegisteredTemplate m analyst (Ref "staff") pipeline with
                   | Error r -> failtestf "refused: %s" (Policy.describe r)
                   | Ok a ->
                       match eval tables (Ref "staff") a.Pipeline with
@@ -948,36 +957,14 @@ let tests =
               let late = counting true [ "late", after 9 ]
               let allNone = counting false [ "none", after 20; "never", after 30 ]
 
-              // at a floor of 3
-              Expect.equal
-                  (kept model none)
-                  [ Str "eng"; Str "ops" ]
-                  "none to one input and at least three to another: kept; one to every input: dropped"
+              // Under D29, at floor > 1, two distinct classified inputs in one GroupBy are refused
+              // fail-closed by single-query differencing closure (even in Tier 1 RegisteredTemplate).
+              for name, pipeline in [ "none", none; "late", late; "all none", allNone ] do
+                  match Policy.admitMode AdmitMode.RegisteredTemplate model analyst (Ref "staff") pipeline with
+                  | Error(PolicyRefusal.DifferencingRisk _) -> ()
+                  | other -> failtestf "%s at floor 3: expected DifferencingRisk, got %A" name other
 
-              Expect.equal (kept model late) [] "one or two contributors to any input drop the group"
-
-              Expect.equal
-                  (kept model allNone)
-                  []
-                  "no input with the floor's contributors: nothing shows the group has three rows, so it is dropped"
-
-              match Policy.admit model analyst (Ref "staff") none with
-              | Error r -> failtestf "refused: %s" (Policy.describe r)
-              | Ok a ->
-                  let count (n: int) = Col(sprintf "floor_count_%d" n)
-                  let atFloor n = Binary(Ge, count n, Lit(Int 3))
-
-                  let noneOrAtFloor n =
-                      Binary(Or, Binary(Eq, count n, Lit(Int 0)), atFloor n)
-
-                  Expect.contains
-                      a.Pipeline
-                      (Filter(
-                          Binary(And, Binary(And, noneOrAtFloor 1, noneOrAtFloor 2), Binary(Or, atFloor 1, atFloor 2))
-                      ))
-                      "each count is none or at the floor, and some count is at the floor"
-
-              // at a floor of 1 the floor drops nothing
+              // at a floor of 1 the floor drops nothing and no differencing floor is active
               let atOne = modelWith [ { fullLimit with MinGroupSize = Some 1 } ]
               let everyDept = [ Str "eng"; Str "legal"; Str "ops"; Str "sales" ]
 
@@ -1002,15 +989,16 @@ let tests =
                   ))
                   "a Case condition comparing a keyed column in Derive is refused at step 1"
 
-              // A zero over fewer rows than the floor is still dropped by D21.2: one row per group,
-              // counting a copy of a keyed department guarded by a row-level condition that never holds.
+              // A zero over fewer rows than the floor is still dropped by D21.2 (single classified input,
+              // admitted in Tier 1 RegisteredTemplate): one row per group, counting a copy of a keyed
+              // department guarded by a row-level condition that never holds.
               let neverHeld =
                   [ Derive("none_dept", Case([ Binary(Gt, Col "staff_id", Lit(Int 100)), Col "dept" ], Lit Null))
                     GroupBy([ "staff_id" ], [ agg "none" Count "none_dept" ])
                     page 50 ]
 
               let groups (m: ModelNode) =
-                  match Policy.admit m keyholder (Ref "staff") neverHeld with
+                  match Policy.admitMode AdmitMode.RegisteredTemplate m keyholder (Ref "staff") neverHeld with
                   | Error r -> failtestf "refused: %s" (Policy.describe r)
                   | Ok a ->
                       match eval tables (Ref "staff") a.Pipeline with
@@ -1668,7 +1656,7 @@ let tests =
                   "the joined side's key"
                   [ Join(Ref "payroll", onDept, Left)
                     Derive("paid_band", Case([ IsNull(Col "dept_right"), str "unpaid" ], str "paid"))
-                    GroupBy([ "paid_band" ], [ agg "total" Sum "budget"; agg "depts" Count "dept" ])
+                    GroupBy([ "paid_band" ], [ agg "depts" Count "dept" ])
                     Sort [ Slot.Lit "paid_band", Asc ]
                     page 5 ]
 
@@ -1926,30 +1914,36 @@ let tests =
                     GroupBy([ "dept" ], [ agg "s" Sum "step" ])
                     page 50 ]
 
-              // Sparse null-guarded conditional aggregate is admitted only under non-null contributor flooring:
-              // eng has 5 rows in north, but only 1 row matches staff_id = 1, so floor = 3 drops eng
-              // (ops has 0 matching rows and 3 total rows, so D21 keeps ops beside all, and alone returns 0 rows).
+              // Under D29, a pre-GroupBy Derive over an Aggregate column is refused in Tier 2 AdHoc
+              // (NonSafeAggregate); in Tier 1 RegisteredTemplate, a two-input GroupBy at floor 3 is
+              // refused as DifferencingRisk, while a single-input sparse null-guarded copy is admitted
+              // and drops the 1-contributor group under non-null contributor flooring.
               let sparsePipeline =
                   [ Derive("one", Case([ Binary(Eq, Col "staff_id", Lit(Int 1)), Col "salary" ], Lit Null))
                     GroupBy([ "dept" ], [ agg "all" Count "salary"; agg "one_sum" Sum "one" ])
                     page 50 ]
 
-              let a = admitted analyst sparsePipeline
+              match Policy.admit model analyst (Ref "staff") sparsePipeline with
+              | Error(PolicyRefusal.NonSafeAggregate(1, _)) -> ()
+              | other -> failtestf "sparsePipeline AdHoc: expected NonSafeAggregate(1), got %A" other
 
-              match eval tables (Ref "staff") a.Pipeline with
-              | Ok t ->
-                  Expect.equal
-                      (t.Columns |> List.head |> Sample.cells)
-                      [ Str "ops" ]
-                      "eng (1 non-null contributor in a 5-row bucket) is dropped at floor 3; ops (0 contributors, 3 total) is kept per D21"
-              | Error e -> failtestf "%A" e
+              match Policy.admitMode AdmitMode.RegisteredTemplate model analyst (Ref "staff") sparsePipeline with
+              | Error(PolicyRefusal.DifferencingRisk(2, [ "salary"; "one" ], _)) -> ()
+              | other -> failtestf "sparsePipeline RegisteredTemplate: expected DifferencingRisk(2), got %A" other
 
               let sparseAlone =
                   [ Derive("one", Case([ Binary(Eq, Col "staff_id", Lit(Int 1)), Col "salary" ], Lit Null))
                     GroupBy([ "dept" ], [ agg "one_sum" Sum "one" ])
                     page 50 ]
 
-              let aAlone = admitted analyst sparseAlone
+              match Policy.admit model analyst (Ref "staff") sparseAlone with
+              | Error(PolicyRefusal.NonSafeAggregate(1, _)) -> ()
+              | other -> failtestf "sparseAlone AdHoc: expected NonSafeAggregate(1), got %A" other
+
+              let aAlone =
+                  match Policy.admitMode AdmitMode.RegisteredTemplate model analyst (Ref "staff") sparseAlone with
+                  | Ok a -> a
+                  | Error r -> failtestf "sparseAlone RegisteredTemplate refused: %s" (Policy.describe r)
 
               match eval tables (Ref "staff") aAlone.Pipeline with
               | Ok t ->
@@ -2196,4 +2190,280 @@ let tests =
                         page 5 ]
               with
               | Error(PolicyRefusal.KeyInResult("recovered", c)) when c = budget -> ()
-              | other -> failtestf "Sum/Count over Keyed grouping key: expected KeyInResult on budget, got %A" other ]
+              | other -> failtestf "Sum/Count over Keyed grouping key: expected KeyInResult on budget, got %A" other
+
+          testCase
+              "Phase 73 (D29): single-query two-aggregate differencing (5 vs 4 under MinGroupSize=3) is refused fail-closed"
+          <| fun _ ->
+              // eng in north has 5 staff rows (staff_id 1..5); excluding staff_id = 1 leaves 4 contributors.
+              // Both 5 >= 3 and 4 >= 3 pass MinGroupSize = 3, isolating staff_id = 1's salary by total - other4.
+              let diffPipeline =
+                  [ Derive("without_one", Case([ Binary(Ne, Col "staff_id", Lit(Int 1)), Col "salary" ], Lit Null))
+                    GroupBy([ "dept" ], [ agg "total" Sum "salary"; agg "other4" Sum "without_one" ])
+                    page 50 ]
+
+              // Tier 2 AdHoc refuses at step 1 (pre-GroupBy Derive over Aggregate column)
+              match Policy.admit model analyst (Ref "staff") diffPipeline with
+              | Error(PolicyRefusal.NonSafeAggregate(1, _) as r) ->
+                  Expect.equal (Policy.code r) "DB-POLICY-SAFE-AGGREGATE" "SafeAggregate code"
+              | other -> failtestf "AdHoc diffPipeline: expected NonSafeAggregate(1), got %A" other
+
+              // Tier 1 RegisteredTemplate refuses at step 2 (DifferencingRisk: two distinct classified inputs under floor 3)
+              match Policy.admitMode AdmitMode.RegisteredTemplate model analyst (Ref "staff") diffPipeline with
+              | Error(PolicyRefusal.DifferencingRisk(2, [ "salary"; "without_one" ], _) as r) ->
+                  Expect.equal (Policy.code r) "DB-POLICY-DIFFERENCING" "DifferencingRisk code"
+              | other -> failtestf "RegisteredTemplate diffPipeline: expected DifferencingRisk(2), got %A" other
+
+              // Even without Derive, two distinct raw classified columns in one GroupBy at MinGroupSize > 1 are refused
+              let twoRawClassified =
+                  [ GroupBy([ "region" ], [ agg "n_dept" Count "dept"; agg "total_sal" Sum "salary" ])
+                    page 50 ]
+
+              for mode in [ AdmitMode.AdHoc; AdmitMode.RegisteredTemplate ] do
+                  match Policy.admitMode mode model keyholder (Ref "staff") twoRawClassified with
+                  | Error(PolicyRefusal.DifferencingRisk(1, [ "dept"; "salary" ], _)) -> ()
+                  | other -> failtestf "%A twoRawClassified: expected DifferencingRisk(1), got %A" mode other
+
+              // Multiple aggregates over the SAME classified input column are admitted (identical contributor set)
+              match
+                  Policy.admit
+                      model
+                      analyst
+                      (Ref "staff")
+                      [ GroupBy(
+                            [ "dept" ],
+                            [ agg "n" Count "salary"; agg "total" Sum "salary"; agg "avg" Mean "salary" ]
+                        )
+                        page 50 ]
+              with
+              | Ok _ -> ()
+              | Error r -> failtestf "same-column multi-agg refused: %s" (Policy.describe r)
+
+              // At MinGroupSize = 1 (no minimum group floor), Tier 1 RegisteredTemplate admits diffPipeline
+              let floor1Model = modelWith [ { fullLimit with MinGroupSize = Some 1 } ]
+
+              match Policy.admitMode AdmitMode.RegisteredTemplate floor1Model analyst (Ref "staff") diffPipeline with
+              | Ok _ -> ()
+              | Error r -> failtestf "floor 1 RegisteredTemplate refused: %s" (Policy.describe r)
+
+          testCase
+              "Phase 73 (D29): Tier 2 AdHoc enforces closed SafeAggregate normal form over Aggregate/Keyed and leaves RowLevel unrestricted"
+          <| fun _ ->
+              let expectNonSafe (label: string) (subject: Subject) (step: int) (pipeline: Transform list) =
+                  match Policy.admit model subject (Ref "staff") pipeline with
+                  | Error(PolicyRefusal.NonSafeAggregate(s, _) as r) when s = step ->
+                      Expect.equal (Policy.code r) "DB-POLICY-SAFE-AGGREGATE" (label + ": code")
+                  | other -> failtestf "%s: expected NonSafeAggregate(%d), got %A" label step other
+
+              // Pre-GroupBy arithmetic Derive over Aggregate column
+              expectNonSafe
+                  "pre-GroupBy Derive over Aggregate"
+                  analyst
+                  1
+                  [ Derive("scaled", Binary(Mul, Col "salary", Lit(dec 2)))
+                    GroupBy([ "dept" ], [ agg "s" Sum "scaled" ])
+                    page 50 ]
+
+              // Post-GroupBy Derive over Aggregate output
+              expectNonSafe
+                  "post-GroupBy Derive"
+                  analyst
+                  2
+                  [ GroupBy([ "dept" ], [ agg "total" Sum "salary"; agg "n" Count "salary" ])
+                    Derive("ratio", Binary(Div, Col "total", Col "n"))
+                    page 50 ]
+
+              // Multi-stage GroupBy over Keyed column
+              expectNonSafe
+                  "multi-stage GroupBy over Keyed"
+                  keyholder
+                  2
+                  [ GroupBy([ "dept" ], [ agg "n" Count "staff_id" ])
+                    GroupBy([], [ agg "depts" Count "dept"; agg "heads" Sum "n" ])
+                    page 50 ]
+
+              // Out-of-order Filter after Project
+              expectNonSafe
+                  "Filter after Project"
+                  analyst
+                  3
+                  [ GroupBy([ "dept" ], [ agg "total" Sum "salary" ])
+                    Project [ "dept", "dept"; "total", "total" ]
+                    Filter(Binary(Gt, Col "total", Lit(dec 1000)))
+                    page 50 ]
+
+              // Valid closed SafeAggregate normal form: Filter -> Join -> GroupBy -> Having -> Project -> Sort -> Limit
+              let validSafeAggregate =
+                  [ Filter(Binary(Gt, Col "staff_id", Lit(Int 0)))
+                    Join(Ref "depts", onDept, Inner)
+                    GroupBy([ "dept" ], [ agg "total" Sum "salary"; agg "n" Count "salary" ])
+                    Filter(Binary(Gt, Col "total", Lit(dec 0)))
+                    Project [ "dept", "department"; "total", "total_pay" ]
+                    Sort [ Slot.Lit "department", Asc ]
+                    page 50 ]
+
+              match Policy.admit model analyst (Ref "staff") validSafeAggregate with
+              | Ok _ -> ()
+              | Error r -> failtestf "valid SafeAggregate refused: %s" (Policy.describe r)
+
+              // RowLevel-only ad hoc pipelines remain unrestricted (Derive + multi-stage GroupBy admitted)
+              let rowLevelAdHoc =
+                  [ Derive("doubled", Binary(Mul, Col "salary", Lit(dec 2)))
+                    GroupBy([ "dept" ], [ agg "s" Sum "doubled" ])
+                    Derive("labeled", Binary(Add, Col "s", Lit(dec 1)))
+                    GroupBy([], [ agg "grand" Sum "labeled" ])
+                    page 50 ]
+
+              match Policy.admit model hr (Ref "staff") rowLevelAdHoc with
+              | Ok _ -> ()
+              | Error r -> failtestf "RowLevel ad hoc pipeline refused: %s" (Policy.describe r)
+
+          testCase
+              "Phase 73 (D29): Tier 1 TemplateRegistry binds Fuaran.Compute.PipelineQuery, validates at registration, substitutes params, and executes"
+          <| fun _ ->
+              let modelSchemas = Model.schemas model
+
+              let scaledDeptTemplate: PipelineQuery =
+                  { Query =
+                      { Id = "dept-scaled-salary"
+                        Source = Ref "staff"
+                        Params =
+                          [ { Name = "min_id"
+                              Type = IntType
+                              Required = true }
+                            { Name = "max_rows"
+                              Type = IntType
+                              Required = true } ]
+                        ResultSchema = [ Field.create "dept" StringType; Field.create "total" DecimalType ]
+                        Effect =
+                          { Host = ReadsHost
+                            Determinism = Effect.network }
+                        TimeoutMs = None
+                        PageSize = None
+                        Where = []
+                        OrderBy = [] }
+                    Pipeline =
+                      [ Filter(Binary(Ge, Col "staff_id", Param "min_id"))
+                        Derive("scaled", Binary(Mul, Col "salary", Lit(dec 2)))
+                        GroupBy([ "dept" ], [ agg "total" Sum "scaled" ])
+                        Sort [ Slot.Lit "dept", Asc ]
+                        Limit(Slot.Param "max_rows", Slot.Lit 0) ]
+                    Sources = modelSchemas }
+
+              let reg =
+                  match TemplateRegistry.empty model |> TemplateRegistry.register scaledDeptTemplate with
+                  | Ok r -> r
+                  | Error e -> failtestf "valid template registration failed: %A" e
+
+              Expect.isSome (TemplateRegistry.tryFind "dept-scaled-salary" reg) "template registered"
+              Expect.equal (TemplateRegistry.enumerate reg |> List.length) 1 "one template enumerated"
+
+              // Registration refuses duplicate id (PipelineQueryError.QueryRefused DuplicateQuery)
+              match TemplateRegistry.register scaledDeptTemplate reg with
+              | Error(TemplateRegistrationError.PipelineQuery(PipelineQueryError.QueryRefused(QueryError.DuplicateQuery _))) ->
+                  ()
+              | other -> failtestf "duplicate id: expected DuplicateQuery, got %A" other
+
+              // Registration refuses PipelineQueryError (undeclared parameter)
+              let badParamTemplate =
+                  { scaledDeptTemplate with
+                      Query =
+                          { scaledDeptTemplate.Query with
+                              Id = "bad-param"
+                              Params = [] } }
+
+              match TemplateRegistry.register badParamTemplate reg with
+              | Error(TemplateRegistrationError.PipelineQuery(PipelineQueryError.ParamUndeclared("min_id", _))) -> ()
+              | other -> failtestf "undeclared param: expected ParamUndeclared, got %A" other
+
+              // Registration refuses SourceSchemaMismatch (forged schema disagreeing with DatasetModel)
+              let forgedSchemaTemplate =
+                  { scaledDeptTemplate with
+                      Query =
+                          { scaledDeptTemplate.Query with
+                              Id = "forged-schema" }
+                      Sources = Map.add "staff" [ Field.create "staff_id" IntType ] modelSchemas }
+
+              match TemplateRegistry.register forgedSchemaTemplate reg with
+              | Error(TemplateRegistrationError.SourceSchemaMismatch("staff", _))
+              | Error(TemplateRegistrationError.PipelineQuery _) -> ()
+              | other -> failtestf "forged schema: expected refusal, got %A" other
+
+              // Dispatch refuses unknown template id and missing/mistyped params via PipelineQueryRegistry.dispatch
+              match TemplateRegistry.admit reg "no-such-template" analyst [] with
+              | Error(TemplateDispatchError.Query(QueryError.NoSuchQuery _)) -> ()
+              | other -> failtestf "unknown id: expected NoSuchQuery, got %A" other
+
+              match TemplateRegistry.admit reg "dept-scaled-salary" analyst [ "min_id", Int 1 ] with
+              | Error(TemplateDispatchError.Query(QueryError.RequiredParamsUnbound [ "max_rows" ])) -> ()
+              | other -> failtestf "missing param: expected RequiredParamsUnbound [max_rows], got %A" other
+
+              match
+                  TemplateRegistry.admit
+                      reg
+                      "dept-scaled-salary"
+                      analyst
+                      [ "min_id", Str "not-an-int"; "max_rows", Int 10 ]
+              with
+              | Error(TemplateDispatchError.Query(QueryError.ParamTypeMismatch _)) -> ()
+              | other -> failtestf "mistyped param: expected ParamTypeMismatch, got %A" other
+
+              // Runtime dispatch substitutes Cell values and admits under AdmitMode.RegisteredTemplate
+              // (even though the template has a pre-GroupBy Derive over salary that Tier 2 AdHoc refuses),
+              // while still enforcing row policy, group floor, and cost limits.
+              let admittedTemplate =
+                  match
+                      TemplateRegistry.admit reg "dept-scaled-salary" analyst [ "min_id", Int 1; "max_rows", Int 10 ]
+                  with
+                  | Ok a -> a
+                  | Error e -> failtestf "valid template admit failed: %A" e
+
+              Expect.equal
+                  (floorsApplied admittedTemplate)
+                  [ 3, 3, [ staffCol "salary" "personal" ] ]
+                  "Tier 1 template still applies the group floor"
+
+              // Cost limit still enforced on substituted max_rows > 500
+              match
+                  TemplateRegistry.admit reg "dept-scaled-salary" analyst [ "min_id", Int 1; "max_rows", Int 9999 ]
+              with
+              | Error(TemplateDispatchError.Policy(PolicyRefusal.LimitAboveCeiling(_, 9999, 500))) -> ()
+              | other -> failtestf "limit above ceiling: expected LimitAboveCeiling, got %A" other
+
+              // End-to-end execution through TemplateRegistry.dispatch -> FoldSplit.lower -> ReferenceDialect.execute
+              let execResult =
+                  TemplateRegistry.dispatch
+                      reg
+                      "dept-scaled-salary"
+                      analyst
+                      [ "min_id", Int 1; "max_rows", Int 10 ]
+                      (fun a ->
+                          match FoldSplit.lower a ReferenceDialect.dialect Bindings.none with
+                          | Error r -> Deferred.Failed(Refusal.describe r)
+                          | Ok lowered ->
+                              let case: PlacementCase =
+                                  { Model = model
+                                    Source = Ref "staff"
+                                    Pipeline = a.Pipeline
+                                    Operands = a.Operands
+                                    Bindings = Bindings.none
+                                    Tables = tables }
+
+                              match PlacementLaws.placed ReferenceDialect.execute case lowered with
+                              | PlacementLaws.Answered(Ok final) ->
+                                  Deferred.Ready
+                                      { Rows = final
+                                        PageNum = 0
+                                        TotalRowCount = Some(Table.rowCount final)
+                                        NextPageToken = None }
+                              | other -> Deferred.Failed(sprintf "%A" other))
+
+              match execResult with
+              | Ok(Deferred.Ready qr) ->
+                  Expect.equal
+                      (qr.Rows.Schema |> List.map _.Name)
+                      [ "dept"; "total" ]
+                      "result columns match declaration"
+
+                  Expect.equal (Table.rowCount qr.Rows) 2 "eng (5 rows) and ops (3 rows) pass floor 3 in north"
+              | other -> failtestf "end-to-end template dispatch failed: %A" other ]

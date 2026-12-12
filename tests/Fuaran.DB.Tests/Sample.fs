@@ -585,9 +585,9 @@ module Staged =
     let shape (name: string) : Transform list =
         shapes |> List.find (fun (n, _) -> n = name) |> snd
 
-    /// The policy over a shape for `holder`.
+    /// The policy over a shape for `holder` (Tier 1 registered template, DECISIONS.md D29).
     let admit (holder: Subject) (pipeline: Transform list) : Result<Admitted, PolicyRefusal> =
-        Policy.admitWith model holder operands (Ref "order_headers") pipeline
+        Policy.admitWithMode AdmitMode.RegisteredTemplate model holder operands (Ref "order_headers") pipeline
 
     /// The staged model with its group floor at `floor`.
     let withFloor (floor: int) : ModelNode =
@@ -601,9 +601,16 @@ module Staged =
                 | _ -> n)
             model
 
-    /// The policy over a pipeline for `holder`, against the staged model with its floor at `floor`.
+    /// The policy over a pipeline for `holder`, against the staged model with its floor at `floor`
+    /// (Tier 1 registered template, DECISIONS.md D29).
     let admitAt (floor: int) (holder: Subject) (pipeline: Transform list) : Result<Admitted, PolicyRefusal> =
-        Policy.admitWith (withFloor floor) holder operands (Ref "order_headers") pipeline
+        Policy.admitWithMode
+            AdmitMode.RegisteredTemplate
+            (withFloor floor)
+            holder
+            operands
+            (Ref "order_headers")
+            pipeline
 
     /// Not a staged shape: a probe of what a kept group answers over an input with no contributor
     /// (DECISIONS.md D21). Per store, the orders and the shoppers, and every aggregate over a copy of the
@@ -629,11 +636,11 @@ module Staged =
         @ page [ "store" ]
 
     /// What an engine leg runs, by name, with the floor each is admitted at: the six shapes at the staged
-    /// model's own floor, and the empty-input probe at a floor of 1 and of 2 (DECISIONS.md D21).
+    /// model's own floor, and the empty-input probe at a floor of 1 (DECISIONS.md D21; at floor > 1,
+    /// multiple distinct classified inputs in one GroupBy are refused by D29 differencing closure).
     let engineRuns: (string * int * Transform list) list =
         [ for name, pipeline in shapes -> name, 1, pipeline ]
-        @ [ "empty inputs at a floor of 1", 1, emptyInputs
-            "empty inputs at a floor of 2", 2, emptyInputs ]
+        @ [ "empty inputs at a floor of 1", 1, emptyInputs ]
 
     /// The reference evaluator's answer to an admitted shape: its pipeline and operands as admitted.
     let reference (admitted: Admitted) : Result<Table, EvalError> =
