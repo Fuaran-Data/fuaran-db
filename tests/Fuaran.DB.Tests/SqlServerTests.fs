@@ -1150,10 +1150,12 @@ let tests =
                                            [ "entity_id" ],
                                            [ { Name = "total_val"
                                                Fn = Sum
-                                               Of = "val" }
+                                               Of = "val"
+                                               Weight = None }
                                              { Name = "n_val"
                                                Fn = Count
-                                               Of = "val" } ]
+                                               Of = "val"
+                                               Weight = None } ]
                                        ) ] }
 
                              let subject: Subject =

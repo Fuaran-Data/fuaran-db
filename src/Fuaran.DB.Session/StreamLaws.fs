@@ -47,7 +47,13 @@ module StreamLaws =
           Table = "t"
           Pipeline =
             [ Filter(Binary(Gt, Col "b", Lit(Int n)))
-              GroupBy([ "a" ], [ { Name = "b"; Fn = Max; Of = "b" } ]) ]
+              GroupBy(
+                  [ "a" ],
+                  [ { Name = "b"
+                      Fn = Max
+                      Of = "b"
+                      Weight = None } ]
+              ) ]
           Redacted = 0 }
 
     /// One op drawn over five requests and every op kind, so a chain mixes ops the reducer admits with
@@ -214,7 +220,14 @@ module StreamLaws =
         let operand (name: string) (table: string) : OperandRecord =
             { Name = name
               Table = table
-              Pipeline = [ GroupBy([ "a" ], [ { Name = "b"; Fn = Max; Of = "b" } ]) ]
+              Pipeline =
+                [ GroupBy(
+                      [ "a" ],
+                      [ { Name = "b"
+                          Fn = Max
+                          Of = "b"
+                          Weight = None } ]
+                  ) ]
               Redacted = 0 }
 
         let rec draw (i: int) (rng: ConfRng.T) (admitted: int) (refused: int) : string option =

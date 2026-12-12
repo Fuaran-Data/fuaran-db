@@ -146,9 +146,26 @@ module ModelWire =
         | First -> "first"
         | Last -> "last"
         | CountDistinct -> "countDistinct"
+        | WeightedSum -> "weightedSum"
+        | WeightedMean -> "weightedMean"
+        | WeightedVariance -> "weightedVariance"
+        | EffectiveN -> "effectiveN"
 
     let private allAggs =
-        [ Sum; Mean; Min; Max; Count; Median; StdDev; First; Last; CountDistinct ]
+        [ Sum
+          Mean
+          Min
+          Max
+          Count
+          Median
+          StdDev
+          First
+          Last
+          CountDistinct
+          WeightedSum
+          WeightedMean
+          WeightedVariance
+          EffectiveN ]
 
     let private aggOf (tag: string) : AggFn option =
         allAggs |> List.tryFind (fun a -> aggTag a = tag)

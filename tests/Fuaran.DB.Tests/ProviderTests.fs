@@ -98,10 +98,12 @@ let private seeded (seed: int64) : (string * string * Transform) list =
             { BootstrapSpec.create
                   [ { Name = "mean_spend"
                       Fn = Mean
-                      Of = "spend" }
+                      Of = "spend"
+                      Weight = None }
                     { Name = "units"
                       Fn = Sum
-                      Of = "units" } ]
+                      Of = "units"
+                      Weight = None } ]
                   25
                   seed with
                 GroupBy = [ "store" ]
@@ -304,7 +306,14 @@ let tests =
               // the boundary falls at the step and the suffix meets the reference's own refusal.
               let pipelines =
                   [ [ Project [ "id", "req_x"; "s", "req_x" ] ], "req_x"
-                    [ GroupBy([ "s" ], [ { Name = "s"; Fn = Count; Of = "id" } ]) ], "s" ]
+                    [ GroupBy(
+                          [ "s" ],
+                          [ { Name = "s"
+                              Fn = Count
+                              Of = "id"
+                              Weight = None } ]
+                      ) ],
+                    "s" ]
 
               let case0 = PlacementLaws.sample seed 1 |> List.head
 
@@ -398,7 +407,13 @@ let tests =
           <| fun _ ->
               let pipeline =
                   [ Filter(Binary(Gt, Col "id", Lit(Int 0)))
-                    GroupBy([ "b"; "s" ], [ { Name = "n"; Fn = Count; Of = "id" } ])
+                    GroupBy(
+                        [ "b"; "s" ],
+                        [ { Name = "n"
+                            Fn = Count
+                            Of = "id"
+                            Weight = None } ]
+                    )
                     Pivot
                         { Index = [ "b" ]
                           On = "s"
@@ -451,13 +466,18 @@ let tests =
                     Derive("stated", Case([ IsNull(Col "amt"), Lit(Int 0) ], Lit(Int 1)))
                     GroupBy(
                         [ "band"; "shopper"; "channel" ],
-                        [ { Name = "spend"; Fn = Sum; Of = "amt" }
+                        [ { Name = "spend"
+                            Fn = Sum
+                            Of = "amt"
+                            Weight = None }
                           { Name = "orders"
                             Fn = CountDistinct
-                            Of = "id" }
+                            Of = "id"
+                            Weight = None }
                           { Name = "stating"
                             Fn = Sum
-                            Of = "stated" } ]
+                            Of = "stated"
+                            Weight = None } ]
                     ) ]
 
               let l = lower pipeline Bindings.none
@@ -536,17 +556,27 @@ let tests =
                     Table = "touches"
                     Pipeline =
                       [ Filter(Binary(Gt, Col "w", Param "p_floor"))
-                        GroupBy([ "ref" ], [ { Name = "weight"; Fn = Max; Of = "w" } ]) ] }
+                        GroupBy(
+                            [ "ref" ],
+                            [ { Name = "weight"
+                                Fn = Max
+                                Of = "w"
+                                Weight = None } ]
+                        ) ] }
 
               let pipeline =
                   [ Filter(Binary(Ne, Col "s", Param "p_s"))
                     Join(Ref "attribution", [ "id", "ref" ], Left)
                     GroupBy(
                         [ "weight" ],
-                        [ { Name = "spend"; Fn = Sum; Of = "amt" }
+                        [ { Name = "spend"
+                            Fn = Sum
+                            Of = "amt"
+                            Weight = None }
                           { Name = "customers"
                             Fn = CountDistinct
-                            Of = "fk" } ]
+                            Of = "fk"
+                            Weight = None } ]
                     ) ]
 
               let bindings =
@@ -600,7 +630,11 @@ let tests =
                     Table = "touches"
                     Pipeline = steps }
 
-              let count = { Name = "n"; Fn = Count; Of = "w" }
+              let count =
+                  { Name = "n"
+                    Fn = Count
+                    Of = "w"
+                    Weight = None }
 
               let boundaryOf (o: Operand) =
                   match
@@ -748,7 +782,13 @@ let tests =
                   lower
                       [ Filter(Binary(Gt, Col "id", Lit(Int 2)))
                         Join(Ref "customers", [ "fk", "id" ], Inner)
-                        GroupBy([ "name" ], [ { Name = "total"; Fn = Sum; Of = "amt" } ]) ]
+                        GroupBy(
+                            [ "name" ],
+                            [ { Name = "total"
+                                Fn = Sum
+                                Of = "amt"
+                                Weight = None } ]
+                        ) ]
                       Bindings.none
 
               Expect.equal
@@ -1895,7 +1935,8 @@ let tests =
                             [ "entity_id" ],
                             [ { Name = "max_score"
                                 Fn = Max
-                                Of = "score" } ]
+                                Of = "score"
+                                Weight = None } ]
                         ) ] }
 
               let opB: Operand =
@@ -1906,7 +1947,8 @@ let tests =
                             [ "entity_id" ],
                             [ { Name = "sum_weight"
                                 Fn = Sum
-                                Of = "weight" } ]
+                                Of = "weight"
+                                Weight = None } ]
                         ) ] }
 
               let pipeline =
@@ -2097,10 +2139,12 @@ let tests =
                             [ "entity_id" ],
                             [ { Name = "total_val"
                                 Fn = Sum
-                                Of = "val" }
+                                Of = "val"
+                                Weight = None }
                               { Name = "n_val"
                                 Fn = Count
-                                Of = "val" } ]
+                                Of = "val"
+                                Weight = None } ]
                         ) ] }
 
               let subject: Subject =

@@ -27,7 +27,8 @@ let tests =
                         [ "channel" ],
                         [ { Name = "rev"
                             Fn = Sum
-                            Of = "line_revenue" } ]
+                            Of = "line_revenue"
+                            Weight = None } ]
                     )
                     Sort [ Slot.Lit "rev", Desc ]
                     Transform.limit 10 0 ]
@@ -54,7 +55,8 @@ let tests =
                         [ "channel" ],
                         [ { Name = "n"
                             Fn = Count
-                            Of = "order_id" } ]
+                            Of = "order_id"
+                            Weight = None } ]
                     )
                     Filter(Binary(Gt, Col "revenue", Lit(Int 0))) ]
 
@@ -164,7 +166,8 @@ let tests =
                         [ "customer_id" ],
                         [ { Name = "spend"
                             Fn = Sum
-                            Of = "revenue" } ]
+                            Of = "revenue"
+                            Weight = None } ]
                     )
                     Join(Ref "customers", [ "customer_id", "customer_id" ], Left) ]
 
@@ -177,7 +180,8 @@ let tests =
                         [ "channel" ],
                         [ { Name = "customer_id"
                             Fn = Max
-                            Of = "customer_id" } ]
+                            Of = "customer_id"
+                            Weight = None } ]
                     )
                     Join(Ref "customers", [ "customer_id", "customer_id" ], Left) ]
 
@@ -195,7 +199,8 @@ let tests =
                         [ "channel" ],
                         [ { Name = "spend"
                             Fn = Sum
-                            Of = "revenue" } ]
+                            Of = "revenue"
+                            Weight = None } ]
                     )
                     Join(Ref "customers", [ "customer_id", "customer_id" ], Left) ]
 
@@ -256,7 +261,8 @@ let tests =
                             [ "order_id" ],
                             [ { Name = "items"
                                 Fn = Count
-                                Of = "sku" } ]
+                                Of = "sku"
+                                Weight = None } ]
                         ) ] }
 
               let renamed =
@@ -336,7 +342,8 @@ let tests =
                       { BootstrapSpec.create
                             [ { Name = "rev"
                                 Fn = Sum
-                                Of = "revenue" } ]
+                                Of = "revenue"
+                                Weight = None } ]
                             20
                             7L with
                           GroupBy = [ "channel" ]
@@ -361,7 +368,8 @@ let tests =
                       { BootstrapSpec.create
                             [ { Name = "rev"
                                 Fn = Sum
-                                Of = "revenue" } ]
+                                Of = "revenue"
+                                Weight = None } ]
                             20
                             7L with
                           Cluster = Some "no_such_column" }
@@ -387,7 +395,8 @@ let tests =
                       { BootstrapSpec.create
                             [ { Name = "rev"
                                 Fn = Sum
-                                Of = "revenue" } ]
+                                Of = "revenue"
+                                Weight = None } ]
                             20
                             7L with
                           GroupBy = [ "customer_id" ] }

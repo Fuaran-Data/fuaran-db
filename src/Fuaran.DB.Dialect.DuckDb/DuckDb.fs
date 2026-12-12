@@ -201,7 +201,11 @@ module DuckDb =
             | Min
             | Max
             | Count
-            | CountDistinct -> None
+            | CountDistinct
+            | WeightedSum
+            | WeightedMean
+            | WeightedVariance
+            | EffectiveN -> None
             | Median -> Some "DuckDB's median answers a double or engine-typed result; not measured"
             | StdDev -> Some "DuckDB's stddev_pop sums in the engine's order; not measured"
             | First
@@ -350,7 +354,11 @@ module DuckDb =
         | Median
         | StdDev
         | First
-        | Last -> render (Construct.Aggregate fn) [ arg ]
+        | Last
+        | WeightedSum
+        | WeightedMean
+        | WeightedVariance
+        | EffectiveN -> render (Construct.Aggregate fn) [ arg ]
 
     /// `ORDER BY` the keys with nulls last in either direction, then `LIMIT … OFFSET`. The provider
     /// clamps both counts at zero, and `LIMIT 0` keeps no rows.

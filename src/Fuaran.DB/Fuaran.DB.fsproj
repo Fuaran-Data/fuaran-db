@@ -21,7 +21,14 @@
     <Compile Include="Fingerprint.fs" />
     <Compile Include="Exprs.fs" />
     <Compile Include="Rules.fs" />
+    <Compile Include="RefusalRemedy.fs" />
     <Compile Include="Pipeline.fs" />
+    <Compile Include="Policy.Types.fs" />
+    <Compile Include="Policy.Lineage.fs" />
+    <Compile Include="Policy.Grants.fs" />
+    <Compile Include="Policy.Limits.fs" />
+    <Compile Include="Policy.Floor.fs" />
+    <Compile Include="Policy.Admit.fs" />
     <Compile Include="Policy.fs" />
     <Compile Include="Drift.fs" />
     <Compile Include="Wire.fs" />
@@ -31,17 +38,16 @@
 
   <ItemGroup>
     <!-- Released versions, resolvable from the public feed alone (DECISIONS.md D3). -->
-    <PackageReference Update="FSharp.Core" Version="10.1.300" />
-    <PackageReference Include="Fuaran.Core.Tree" Version="$(FuaranCoreVersion)" />
-    <PackageReference Include="Fuaran.Core.Ops" Version="$(FuaranCoreVersion)" />
-    <PackageReference Include="Fuaran.Core.OpStream" Version="$(FuaranCoreVersion)" />
-    <PackageReference Include="Fuaran.Core.Validator" Version="$(FuaranCoreVersion)" />
-    <PackageReference Include="Fuaran.Core.Wire" Version="$(FuaranCoreVersion)" />
-    <PackageReference Include="Fuaran.Core.Column" Version="$(FuaranCoreVersion)" />
-    <PackageReference Include="Fuaran.Core.AiSurface" Version="$(FuaranCoreVersion)" />
-    <PackageReference Include="Fuaran.Core.Conformance" Version="$(FuaranCoreVersion)" />
-    <PackageReference Include="Fuaran.Compute.DataFrame" Version="$(FuaranComputeVersion)" />
-    <PackageReference Include="Fuaran.Compute.PipelineQuery" Version="$(FuaranComputeVersion)" />
+    <PackageReference Update="FSharp.Core" />
+    <PackageReference Include="Fuaran.Core.Tree" />
+    <PackageReference Include="Fuaran.Core.Ops" />
+    <PackageReference Include="Fuaran.Core.OpStream" />
+    <PackageReference Include="Fuaran.Core.Validator" />
+    <PackageReference Include="Fuaran.Core.Wire" />
+    <PackageReference Include="Fuaran.Core.Column" />
+    <PackageReference Include="Fuaran.Core.AiSurface" />
+    <PackageReference Include="Fuaran.Compute.DataFrame" />
+    <PackageReference Include="Fuaran.Compute.PipelineQuery" />
   </ItemGroup>
 
 </Project>

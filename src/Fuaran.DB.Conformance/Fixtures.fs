@@ -308,7 +308,11 @@ module Fixtures =
     let private bound (steps: Transform list) =
         steps @ [ Limit(Slot.Lit ceiling, Slot.Lit 0) ]
 
-    let private agg (name: string) (fn: AggFn) (over: string) : Agg = { Name = name; Fn = fn; Of = over }
+    let private agg (name: string) (fn: AggFn) (over: string) : Agg =
+        { Name = name
+          Fn = fn
+          Of = over
+          Weight = None }
 
     let private page (key: Slot<string>) (dir: SortDir) (n: Slot<int>) (offset: Slot<int>) =
         [ Sort [ key, dir ]; Limit(n, offset) ]

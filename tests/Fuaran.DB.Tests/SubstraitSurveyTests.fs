@@ -146,6 +146,10 @@ let tests =
                      "StdDev"
                      "First"
                      "Last"
+                     "WeightedSum"
+                     "WeightedMean"
+                     "WeightedVariance"
+                     "EffectiveN"
                      "Right"
                      "Outer" ]
                    |> List.sort)
