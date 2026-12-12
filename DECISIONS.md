@@ -1,5 +1,36 @@
 # Fuaran.DB — decisions (newest first)
 
+## 2026-12-12 — D30: F\* Policy Noninterference Proof Kernel, `GrantLevel` Diamond Lattice, and Claims Ladder (`Proofs.Oracle` / `Proofs.Ladder`) (Phase 74)
+
+Adds a formal F\* proof kernel (`proofs/PolicyNoninterference.fst`) over `Fuaran.DB.Policy`, `Fuaran.DB.ModelProjection` admissibility order, and `Fuaran.Compute.DataFrame.joinRightNames`, extracted to a standalone oracle (`proofs/oracle/`) and held to the shipped F# code via a machine-checked claims ladder (`proofs.json`).
+
+1. **Proof Kit Adoption (`proofs/proofs-kit.json`, Custard `0.47.1`).**
+   - Adopts the `Fuaran.Core` proof kit via `proofs/proofs-kit.json` (`leg: "custard"`, `proofs-kit-0.47.1.tar` SHA-256 `f0c13381a3934def05613220441262aaa9681fb76f69977a441c81bbe2748584`, F\* `v2026.10.11`, Z3 `4.13.3`) rather than a root `copies.json` (superseded by `proofs-kit.json`).
+   - `proofs/check.ps1` checks `proofs/PolicyNoninterference.fst` from a cold cache under `--z3rlimit 40 --quake 3 --report_assumes error` (measured 8s cold, `budgetSeconds: 20` in `proofs/modules.json`), extracts `proofs/oracle/{Custard.fsproj,FStarCustard.fs,PolicyNoninterference.fs}` byte-for-byte with zero warnings, and verifies oracle independence (`Custard.fsproj` references `FSharp.Core` alone and zero production assemblies).
+
+2. **`GrantLevel` Diamond Lattice Refutation and `Policy.level` Precedence (`T1`).**
+   - Formalizing `Policy.fs` alongside `ModelProjection.fs` established that `GrantLevel` does **not** form a linear order `None < Keyed < Aggregate < RowLevel`.
+   - `Policy.level` selects the highest grant by precedence `RowLevel > Keyed > Aggregate > None` (`resolve_level_precedence`).
+   - By column-use admissibility (`grant_covers`, matching `ModelProjection.covers`), `None` is bottom and `RowLevel` is top, while `Aggregate` and `Keyed` form an **incomparable diamond lattice** (`grant_covers_diamond_incomparable`, `keyed_vs_aggregate_separation`): `Keyed` admits `Use.Key` and D20 predicate tests refused by `Aggregate`, whereas `Aggregate` admits returning `Min`/`Max`/`Median` results refused by `Keyed` (`PolicyRefusal.KeyInResult`). Admissible column uses are proved monotone over every covering pair (`use_monotone_in_covers`).
+
+3. **Group Floor Noninterference, D29 Differencing Closure, and `Keyed` Bijection Invariance (`T1`).**
+   - **D21 floor noninterference:** for any single classified input under `floor > 1`, groups with contributor count strictly below `floor` produce identical `ONone` outputs (`single_record_noninterference_below_floor`), and single-record insertion below `floor` leaves admitted group aggregates unchanged (`single_record_insertion_below_floor`).
+   - **D29 single-query differencing closure:** `check_differencing` refuses `>= 2` distinct classified inputs at `floor > 1`, closing the two-aggregate subtraction attack exhibited by `diff_attack_group` (`differencing_closure_closes_two_agg_attack`).
+   - **`Keyed` bijection invariance:** any presence-preserving bijection (leaving `VNull` fixed) on a `Keyed` column commutes with `filter_presence`, `equi_join_pairs`, and `group_by_pub_and_keyed`, and preserves `count_distinct_vals` and two-stage public grain rollups `rollup_by_public_after_keyed` (`keyed_rollup_bijection_invariant`, witness `swap_dept`).
+   - **Non-invariance boundary for numeric `Sum`:** `swap_int_10_99` exhibits a counterexample (`sum_on_keyed_not_bijection_invariant`) proving why numeric sums/means on `Keyed` columns remain governed by D21 group-size floor suppression (`Policy.fs`).
+
+4. **Monotone and Order-Invariant `CostLimits` Composition (`T2`).**
+   - `combine_limits` (`Policy.cost`) is invariant to declaration order (`combine_limits_order_invariant`) and monotonically tightens `CostLimits` (`combine_limits_monotone`, `cost_admitted_monotone`) whenever existing declarations already bound `MaxJoins` and `MaxGroupKeys` or the added `LimitSpec` omits them; adding `MaxJoins = Some c` or `MaxGroupKeys = Some c` onto `None` intentionally widens that optional cap from zero-only to `<= c` (`Policy.within`).
+
+5. **Join Column Renaming, `SafeAggregate` Normal Form, and Lineage Totality (`T3`).**
+   - `join_right_names` (`Fuaran.Compute.DataFrame.joinRightNames`) preserves uncollided right column names, guarantees disjointness from left column names, preserves right schema length, and eliminates duplicates (`join_right_names_properties`) via base-10 string injectivity (`nat_to_str_inj`, `suffix_for_inj`) and pigeonhole collision counting (`count_hits_bound`).
+   - `lin_of` (`Policy.linOf`) fails closed with `ONone` on absent columns when `f_rest = ONone` (`lin_of_fails_closed`).
+   - `check_safe_step` (`AdmitMode.AdHoc`) monotonically advances `SafeStage`, forbids second `GroupBy` (`safe_steps_never_admit_second_groupby`), pre-`GroupBy` `Derive` over restricted columns, post-`GroupBy` `Derive` (`safe_steps_no_post_groupby_derive`), and analytical/set operators; admitted pipelines preserve schema lineage totality end-to-end (`pipeline_lineage_total`).
+
+6. **Claims Ladder, Host Differentials, and Gate Census (`Proofs.Oracle` / `Proofs.Ladder`).**
+   - `proofs.json` records `proved`, `tested`, `assumed`, and `policy` claims covering all 84 lemmas in `proofs/PolicyNoninterference.fst`.
+   - `tests/Fuaran.DB.Tests/PolicyTests.fs` hosts `Proofs.Oracle` (adversarial property and end-to-end parity differentials plus go-red mutant checks and deterministic corpus digest) and `Proofs.Ladder` (claims ladder verification, oracle project independence checks, and go-red ladder mutations); `tests/Fuaran.DB.Tests/GateReadsCensusTests.fs` allowlists `check.ps1` alongside `check-publication-boundary.ps1`.
+
 ## 2026-12-12 — D29: Two-Tier Disclosure Boundary (`SafeAggregate` normal form), Tier 1 `PipelineQuery` templates, single-query differencing closure, and `IQueryBudgetLedger` (Phase 73)
 
 D26 tightened structural `ColExpr` exposure inside `Derive`, leaving two architectural disclosure gaps identified in D21.4 and the `2026-12-08` robustness review:

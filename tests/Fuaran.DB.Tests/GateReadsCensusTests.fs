@@ -187,7 +187,7 @@ let census (sources: (string * string) list) (candidates: string list) : (string
 // ── the real repository ──────────────────────────────────────────────────────────────────────────────
 
 let private skippedDirs =
-    set [ ".git"; "bin"; "obj"; ".vs"; "node_modules"; "TestResults" ]
+    set [ ".git"; "bin"; "obj"; ".vs"; "node_modules"; "TestResults"; ".fstar"; ".kit" ]
 
 /// Every file under the root but git's own: `.git` is a directory in a clone and a FILE in a linked
 /// worktree, and in neither is it something a commit can change.
@@ -214,9 +214,11 @@ let private testSources () : (string * string) list =
 let private candidates () =
     files.Value |> List.filter (fun f -> not (matchesAny implied f))
 
-/// The publication-boundary sweep (DECISIONS D14): the one script besides `run.ps1` the gate may run.
-/// It reads every tracked file.
+/// The publication-boundary sweep (DECISIONS D14) and the proof leg (`proofs/check.ps1`, D30):
+/// the scripts besides `run.ps1` the gate may run. The sweep reads every tracked file; `proofs/check.ps1`
+/// checks the `.fst` model, extracts `proofs/oracle/`, and invokes `Proofs.Oracle` and `Proofs.Ladder`.
 let private boundaryScript = "check-publication-boundary.ps1"
+let private proofsScript = "check.ps1"
 
 /// A script the gate entry points invoke, by its `.ps1` file name.
 let private invokedScripts (text: string) : string list =
@@ -244,7 +246,8 @@ let tests =
 
               let others =
                   invokedScripts gate
-                  |> List.filter (fun s -> s <> "verify.ps1" && s <> "run.ps1" && s <> boundaryScript)
+                  |> List.filter (fun s ->
+                      s <> "verify.ps1" && s <> "run.ps1" && s <> boundaryScript && s <> proofsScript)
 
               Expect.isEmpty
                   others

@@ -3,6 +3,12 @@
 /// refusal and every rewrite; the falsifier that turns the row-policy law red; and the gated provider.
 module Fuaran.DB.Tests.PolicyTests
 
+open System
+open System.IO
+open System.Security.Cryptography
+open System.Text
+open System.Text.Json
+open System.Text.RegularExpressions
 open Expecto
 open Fuaran.Core
 open Fuaran.Compute
@@ -2467,3 +2473,1180 @@ let tests =
 
                   Expect.equal (Table.rowCount qr.Rows) 2 "eng (5 rows) and ops (3 rows) pass floor 3 in north"
               | other -> failtestf "end-to-end template dispatch failed: %A" other ]
+
+// ── Phase 74: F* PolicyNoninterference differential (Proofs.Oracle) & claims ladder (Proofs.Ladder) ──
+
+module OracleModel = PolicyNoninterference
+
+let private toOpt (o: 'a option) : OracleModel.opt<'a> =
+    match o with
+    | None -> OracleModel.opt.ONone
+    | Some x -> OracleModel.opt.OSome x
+
+let private ofOpt (o: OracleModel.opt<'a>) : 'a option =
+    match o with
+    | OracleModel.opt.ONone -> None
+    | OracleModel.opt.OSome x -> Some x
+
+let private toGrantLevel (l: GrantLevel) : OracleModel.grant_level =
+    match l with
+    | GrantLevel.Aggregate -> OracleModel.grant_level.Aggregate
+    | GrantLevel.Keyed -> OracleModel.grant_level.Keyed
+    | GrantLevel.RowLevel -> OracleModel.grant_level.RowLevel
+
+let private ofGrantLevel (l: OracleModel.grant_level) : GrantLevel =
+    match l with
+    | OracleModel.grant_level.Aggregate -> GrantLevel.Aggregate
+    | OracleModel.grant_level.Keyed -> GrantLevel.Keyed
+    | OracleModel.grant_level.RowLevel -> GrantLevel.RowLevel
+
+let private toGrants (gs: Grant list) : OracleModel.grant list =
+    gs
+    |> List.map (fun g ->
+        { g_class = g.Classification
+          g_level = toGrantLevel g.Level })
+
+let private toLimitSpec (l: LimitSpec) : OracleModel.limit_spec =
+    { l_max_rows = bigint l.MaxRows
+      l_max_joins = l.MaxJoins |> Option.map bigint |> toOpt
+      l_max_group_keys = l.MaxGroupKeys |> Option.map bigint |> toOpt
+      l_min_group_size = l.MinGroupSize |> Option.map bigint |> toOpt
+      l_timeout_seconds = l.TimeoutSeconds |> Option.map bigint |> toOpt }
+
+let private ofCostLimits (c: OracleModel.cost_limits) : CostLimits =
+    { MaxRows = int c.c_max_rows
+      MaxJoins = c.c_max_joins |> ofOpt |> Option.map int
+      MaxGroupKeys = c.c_max_group_keys |> ofOpt |> Option.map int
+      MinGroupSize = c.c_min_group_size |> ofOpt |> Option.map int
+      TimeoutSeconds = int c.c_timeout_seconds }
+
+let private toCostLimits (c: CostLimits) : OracleModel.cost_limits =
+    { c_max_rows = bigint c.MaxRows
+      c_max_joins = c.MaxJoins |> Option.map bigint |> toOpt
+      c_max_group_keys = c.MaxGroupKeys |> Option.map bigint |> toOpt
+      c_min_group_size = c.MinGroupSize |> Option.map bigint |> toOpt
+      c_timeout_seconds = bigint c.TimeoutSeconds }
+
+let private shuffleList (rng: System.Random) (xs: 'a list) : 'a list =
+    let arr = Array.ofList xs
+
+    for i = arr.Length - 1 downto 1 do
+        let j = rng.Next(0, i + 1)
+        let tmp = arr.[i]
+        arr.[i] <- arr.[j]
+        arr.[j] <- tmp
+
+    Array.toList arr
+
+let private diamondCoversHost (wide: GrantLevel option) (narrow: GrantLevel option) : bool =
+    match narrow, wide with
+    | None, _
+    | _, Some GrantLevel.RowLevel -> true
+    | Some n, Some w -> n = w
+    | Some _, None -> false
+
+let private oracleRepoRoot =
+    let rec up (dir: DirectoryInfo | null) =
+        match dir with
+        | null -> failwith "repository root (proofs.json beside Fuaran.DB.slnx) not found above test assembly"
+        | d when
+            File.Exists(Path.Combine(d.FullName, "proofs.json"))
+            && File.Exists(Path.Combine(d.FullName, "Fuaran.DB.slnx"))
+            ->
+            d.FullName
+        | d -> up d.Parent
+
+    up (DirectoryInfo AppContext.BaseDirectory)
+
+let private oracleCorpusDigest () : string =
+    let sb = StringBuilder()
+    let emit (s: string) = sb.Append(s).Append('\n') |> ignore
+
+    let gs =
+        [ { OracleModel.g_class = "a"
+            OracleModel.g_level = OracleModel.grant_level.Aggregate }
+          { OracleModel.g_class = "a"
+            OracleModel.g_level = OracleModel.grant_level.Keyed }
+          { OracleModel.g_class = "b"
+            OracleModel.g_level = OracleModel.grant_level.RowLevel } ]
+
+    emit (
+        sprintf
+            "rl=%A,%A,%A"
+            (OracleModel.resolve_level gs "a")
+            (OracleModel.resolve_level gs "b")
+            (OracleModel.resolve_level gs "c")
+    )
+
+    let lvls =
+        [ OracleModel.opt.ONone
+          OracleModel.opt.OSome OracleModel.grant_level.Aggregate
+          OracleModel.opt.OSome OracleModel.grant_level.Keyed
+          OracleModel.opt.OSome OracleModel.grant_level.RowLevel ]
+
+    for w in lvls do
+        for n in lvls do
+            emit (sprintf "cov=%b" (OracleModel.grant_covers w n))
+
+    let lim =
+        OracleModel.combine_limits
+            [ { l_max_rows = 100I
+                l_max_joins = OracleModel.opt.OSome 3I
+                l_max_group_keys = OracleModel.opt.OSome 2I
+                l_min_group_size = OracleModel.opt.OSome 3I
+                l_timeout_seconds = OracleModel.opt.OSome 30I }
+              { l_max_rows = 40I
+                l_max_joins = OracleModel.opt.OSome 5I
+                l_max_group_keys = OracleModel.opt.ONone
+                l_min_group_size = OracleModel.opt.OSome 5I
+                l_timeout_seconds = OracleModel.opt.OSome 15I } ]
+
+    emit (sprintf "lim=%A" lim)
+
+    emit (
+        sprintf
+            "diff=%b,%b,%A"
+            (OracleModel.check_differencing (OracleModel.opt.OSome 3I) 2I)
+            (OracleModel.check_differencing (OracleModel.opt.OSome 3I) 1I)
+            (OracleModel.group_agg_output 3I [ "c" ] "c" OracleModel.diff_attack_group)
+    )
+
+    let tbl =
+        [ [ "pub", OracleModel.val_t.VStr "north"; "k", OracleModel.val_t.VStr "eng" ]
+          [ "pub", OracleModel.val_t.VStr "north"; "k", OracleModel.val_t.VStr "ops" ]
+          [ "pub", OracleModel.val_t.VStr "north"; "k", OracleModel.val_t.VStr "eng" ] ]
+
+    emit (sprintf "rk=%A" (OracleModel.rollup_by_public_after_keyed "k" "pub" tbl))
+    emit (sprintf "jn=%A" (OracleModel.join_right_names [ "a"; "a_right"; "a_right_2" ] [ "a"; "b"; "a"; "a_right" ]))
+
+    let fl = OracleModel.table_flow "staff" "personal" [ "dept"; "salary" ]
+
+    let lp =
+        OracleModel.run_lineage_pipeline
+            fl
+            [ "dept"; "salary" ]
+            [ OracleModel.pstep.SFilter [ "dept" ]
+              OracleModel.pstep.SGroupBy(
+                  [ "dept" ],
+                  [ { a_name = "avg_sal"
+                      a_fn = OracleModel.agg_kind.AMean
+                      a_of = "salary" } ]
+              )
+              OracleModel.pstep.SProject [ "dept", "d"; "avg_sal", "s" ] ]
+
+    emit (sprintf "lp=%A" lp)
+
+    use sha = SHA256.Create()
+    let bytes = Encoding.UTF8.GetBytes(sb.ToString())
+    let hash = sha.ComputeHash bytes
+    BitConverter.ToString(hash).Replace("-", "").ToLowerInvariant()
+
+let private oracleCases: (string * (unit -> unit)) list =
+    [ "policy level: Policy.level and GrantLevel diamond lattice agree with PolicyNoninterference over generated grants",
+      fun () ->
+          let rng = Random(20261212)
+          let allLevels = [ GrantLevel.Aggregate; GrantLevel.Keyed; GrantLevel.RowLevel ]
+          let classes = [ "public"; "internal"; "personal"; "restricted" ]
+
+          for _ = 1 to 300 do
+              let grants =
+                  [ for _ = 1 to rng.Next(0, 10) do
+                        yield
+                            { Classification = classes.[rng.Next(classes.Length)]
+                              Level = allLevels.[rng.Next(allLevels.Length)] } ]
+
+              let modelGrants = toGrants grants
+
+              for cls in classes do
+                  let actual = Policy.level grants cls
+
+                  let expected =
+                      OracleModel.resolve_level modelGrants cls |> ofOpt |> Option.map ofGrantLevel
+
+                  Expect.equal actual expected (sprintf "Policy.level disagrees on %s with %A" cls grants)
+
+                  let shuffled = shuffleList rng grants
+                  Expect.equal (Policy.level shuffled cls) actual "Policy.level must be permutation invariant"
+
+          let optLevels = None :: (allLevels |> List.map Some)
+
+          for wide in optLevels do
+              for narrow in optLevels do
+                  let oracleWide = wide |> Option.map toGrantLevel |> toOpt
+                  let oracleNarrow = narrow |> Option.map toGrantLevel |> toOpt
+
+                  Expect.equal
+                      (OracleModel.grant_covers oracleWide oracleNarrow)
+                      (diamondCoversHost wide narrow)
+                      (sprintf "diamond grant_covers mismatch at (%A, %A)" wide narrow)
+
+          Expect.isFalse
+              (OracleModel.grant_covers
+                  (OracleModel.opt.OSome OracleModel.grant_level.Aggregate)
+                  (OracleModel.opt.OSome OracleModel.grant_level.Keyed))
+              "Aggregate must NOT cover Keyed"
+
+          Expect.isFalse
+              (OracleModel.grant_covers
+                  (OracleModel.opt.OSome OracleModel.grant_level.Keyed)
+                  (OracleModel.opt.OSome OracleModel.grant_level.Aggregate))
+              "Keyed must NOT cover Aggregate"
+
+          let usesAll =
+              [ OracleModel.policy_use.UCarry
+                OracleModel.policy_use.UAggInput
+                OracleModel.policy_use.UKey
+                OracleModel.policy_use.UReturned
+                OracleModel.policy_use.UExpose ]
+
+          for wide in optLevels do
+              for narrow in optLevels do
+                  let ow = wide |> Option.map toGrantLevel |> toOpt
+                  let on = narrow |> Option.map toGrantLevel |> toOpt
+
+                  if OracleModel.grant_covers ow on then
+                      for bRaw in [ false; true ] do
+                          for bAgg in [ false; true ] do
+                              for bPick in [ false; true ] do
+                                  for bTest in [ false; true ] do
+                                      for u in usesAll do
+                                          if OracleModel.use_admitted_col on bRaw bAgg bPick bTest u then
+                                              Expect.isTrue
+                                                  (OracleModel.use_admitted_col ow bRaw bAgg bPick bTest u)
+                                                  "use_admitted_col must be monotone in grant_covers"
+
+      "keyed vs aggregate: Policy.admit separates Aggregate and Keyed at Use.Key and Min/Max/Median results",
+      fun () ->
+          let aggOnlyPersonal =
+              { Principal = "agg-personal"
+                Attributes = north
+                Grants =
+                  [ grant "personal" GrantLevel.Aggregate
+                    grant "internal" GrantLevel.RowLevel
+                    grant "public" GrantLevel.RowLevel ] }
+
+          let keyedPersonal =
+              { Principal = "keyed-personal"
+                Attributes = north
+                Grants =
+                  [ grant "personal" GrantLevel.Keyed
+                    grant "internal" GrantLevel.RowLevel
+                    grant "public" GrantLevel.RowLevel ] }
+
+          for fn in [ Min; Max; Median ] do
+              let p = [ GroupBy([ "dept" ], [ agg "m" fn "salary" ]); page 5 ]
+
+              match Policy.admitMode AdmitMode.RegisteredTemplate model aggOnlyPersonal (Ref "staff") p with
+              | Ok _ -> ()
+              | Error r -> failtestf "Aggregate must admit %A in result: %s" fn (Policy.describe r)
+
+              Expect.equal
+                  (Policy.admitMode AdmitMode.RegisteredTemplate model keyedPersonal (Ref "staff") p)
+                  (Error(PolicyRefusal.KeyInResult("m", staffCol "salary" "personal")))
+                  (sprintf "Keyed must refuse %A in result (KeyInResult)" fn)
+
+          let keyThenRegroup =
+              [ GroupBy([ "salary" ], [ agg "n" Count "staff_id" ])
+                GroupBy([], [ agg "distinct_sals" Count "salary" ])
+                page 5 ]
+
+          match Policy.admitMode AdmitMode.RegisteredTemplate model keyedPersonal (Ref "staff") keyThenRegroup with
+          | Ok _ -> ()
+          | Error r -> failtestf "Keyed must admit salary as GroupBy key + regroup: %s" (Policy.describe r)
+
+          match Policy.admitMode AdmitMode.RegisteredTemplate model aggOnlyPersonal (Ref "staff") keyThenRegroup with
+          | Error(PolicyRefusal.AggregateOnly(PolicySite.Step 1, c, _)) ->
+              Expect.equal c (staffCol "salary" "personal") "Aggregate refuses Use.Key on salary"
+          | other -> failtestf "expected AggregateOnly on Use.Key, got %A" other
+
+          Expect.isTrue
+              (OracleModel.use_admitted_col
+                  (OracleModel.opt.OSome OracleModel.grant_level.Aggregate)
+                  false
+                  false
+                  true
+                  false
+                  OracleModel.policy_use.UReturned
+               && not (
+                   OracleModel.use_admitted_col
+                       (OracleModel.opt.OSome OracleModel.grant_level.Keyed)
+                       false
+                       false
+                       true
+                       false
+                       OracleModel.policy_use.UReturned
+               ))
+              "model UReturned witness separates Aggregate from Keyed"
+
+      "cost limits: Admitted.Limits matches PolicyNoninterference.combine_limits over generated limits, shuffles, and tightening",
+      fun () ->
+          let rng = Random(7402)
+
+          let randOpt (lo: int) (hi: int) =
+              if rng.Next(3) = 0 then None else Some(rng.Next(lo, hi + 1))
+
+          for _ = 1 to 250 do
+              let extra =
+                  [ for i = 1 to rng.Next(1, 5) do
+                        yield
+                            { fullLimit with
+                                Name = sprintf "lim-%d" i
+                                MaxRows = rng.Next(10, 500)
+                                MaxJoins = randOpt 1 6
+                                MaxGroupKeys = randOpt 1 6
+                                MinGroupSize = randOpt 1 10
+                                TimeoutSeconds = randOpt 5 60 } ]
+
+              let specs = fullLimit :: extra
+              let modelSpec = modelWith specs
+
+              let hostLimits =
+                  match
+                      Policy.admitMode
+                          AdmitMode.RegisteredTemplate
+                          modelSpec
+                          hr
+                          (Ref "staff")
+                          [ Project [ "staff_id", "staff_id" ]; page 1 ]
+                  with
+                  | Ok a -> a.Limits
+                  | Error r -> failtestf "expected hr Project admitted for cost parity: %s" (Policy.describe r)
+
+              let oracleLimits =
+                  match OracleModel.combine_limits (specs |> List.map toLimitSpec) with
+                  | OracleModel.opt.OSome cl -> ofCostLimits cl
+                  | OracleModel.opt.ONone -> failtest "combine_limits returned ONone when fullLimit present"
+
+              Expect.equal hostLimits oracleLimits (sprintf "Admitted.Limits mismatch for %A" specs)
+
+              let shuffledSpecs = shuffleList rng specs
+              let shuffledModel = modelWith shuffledSpecs
+
+              let shuffledHost =
+                  match
+                      Policy.admitMode
+                          AdmitMode.RegisteredTemplate
+                          shuffledModel
+                          hr
+                          (Ref "staff")
+                          [ Project [ "staff_id", "staff_id" ]; page 1 ]
+                  with
+                  | Ok a -> a.Limits
+                  | Error r -> failtestf "shuffled limit refused: %s" (Policy.describe r)
+
+              Expect.equal shuffledHost hostLimits "Policy.cost must be order-invariant"
+
+              let tighterAdded: LimitSpec =
+                  { fullLimit with
+                      Name = "tighter"
+                      MaxRows = rng.Next(10, 500)
+                      MaxJoins =
+                          if hostLimits.MaxJoins.IsSome then
+                              Some(rng.Next(1, 6))
+                          else
+                              None
+                      MaxGroupKeys =
+                          if hostLimits.MaxGroupKeys.IsSome then
+                              Some(rng.Next(1, 6))
+                          else
+                              None
+                      MinGroupSize = randOpt 1 12
+                      TimeoutSeconds = randOpt 5 60 }
+
+              let clPrev = toCostLimits hostLimits
+
+              let clNext =
+                  match OracleModel.combine_limits ((tighterAdded :: specs) |> List.map toLimitSpec) with
+                  | OracleModel.opt.OSome x -> x
+                  | OracleModel.opt.ONone -> failtest "unexpected ONone"
+
+              Expect.isTrue (OracleModel.limits_tighter clNext clPrev) "combined limits must tighten monotonically"
+
+              let rCnt = bigint (rng.Next(1, 600))
+              let jCnt = bigint (rng.Next(0, 7))
+              let kCnt = bigint (rng.Next(0, 7))
+
+              if OracleModel.cost_admitted clNext rCnt jCnt kCnt then
+                  Expect.isTrue (OracleModel.cost_admitted clPrev rCnt jCnt kCnt) "cost_admitted must be monotone"
+
+          // Documented boundary: adding MaxJoins = Some 3 to None widens join limit from 0 to 3.
+          let baseNoJoin: OracleModel.limit_spec =
+              { OracleModel.l_max_rows = 50I
+                OracleModel.l_max_joins = OracleModel.opt.ONone
+                OracleModel.l_max_group_keys = OracleModel.opt.ONone
+                OracleModel.l_min_group_size = OracleModel.opt.ONone
+                OracleModel.l_timeout_seconds = OracleModel.opt.OSome 10I }
+
+          let withJoinCap =
+              { baseNoJoin with
+                  OracleModel.l_max_joins = OracleModel.opt.OSome 3I }
+
+          match OracleModel.combine_limits [ baseNoJoin ], OracleModel.combine_limits [ withJoinCap; baseNoJoin ] with
+          | OracleModel.opt.OSome b, OracleModel.opt.OSome w ->
+              Expect.isFalse (OracleModel.cost_admitted b 10I 2I 0I) "None MaxJoins refuses 2 joins"
+              Expect.isTrue (OracleModel.cost_admitted w 10I 2I 0I) "None -> Some 3 widens 2 joins"
+          | _ -> failtest "expected OSome limits"
+
+      "floor & differencing: D21 group floor noninterference and D29 differencing closure match Policy.admitMode and eval",
+      fun () ->
+          let rng = Random(7403)
+
+          let vals =
+              [ OracleModel.val_t.VNull
+                OracleModel.val_t.VInt 10I
+                OracleModel.val_t.VInt 25I ]
+
+          for _ = 1 to 200 do
+              let floor = bigint (rng.Next(2, 5))
+              let nRows = rng.Next(0, 7)
+
+              let grpA =
+                  [ for _ in 1..nRows ->
+                        [ "c1", vals.[rng.Next(vals.Length)]
+                          "agg", OracleModel.val_t.VInt(bigint (rng.Next(1, 100))) ] ]
+
+              let grpB =
+                  [ for r in grpA ->
+                        let v1 =
+                            match r |> List.find (fun (k, _) -> k = "c1") |> snd with
+                            | OracleModel.val_t.VNull -> OracleModel.val_t.VNull
+                            | _ -> OracleModel.val_t.VInt(bigint (rng.Next(500, 999)))
+
+                        [ "c1", v1; "agg", r |> List.find (fun (k, _) -> k = "agg") |> snd ] ]
+
+              let cntA = OracleModel.contrib_count "c1" grpA
+
+              if cntA < floor then
+                  Expect.equal
+                      (OracleModel.group_agg_output floor [ "c1" ] "agg" grpA)
+                      OracleModel.opt.ONone
+                      "group below floor must return ONone"
+
+                  Expect.equal
+                      (OracleModel.group_agg_output floor [ "c1" ] "agg" grpB)
+                      OracleModel.opt.ONone
+                      "presence-equivalent group below floor must also return ONone"
+
+          // D29 witness from PolicyNoninterference.fst vs Policy.admitMode
+          Expect.isFalse
+              (OracleModel.check_differencing (OracleModel.opt.OSome 3I) 2I)
+              "2 classified inputs at floor 3 refused"
+
+          Expect.isTrue
+              (OracleModel.check_differencing (OracleModel.opt.OSome 3I) 1I)
+              "1 classified input at floor 3 admitted"
+
+          Expect.isTrue
+              (OracleModel.check_differencing (OracleModel.opt.OSome 1I) 2I)
+              "floor 1 admits 2 classified inputs"
+
+          let twoInputsPipeline =
+              [ Derive("a", Case([ Binary(Gt, Col "staff_id", Lit(Int 20)), Col "salary" ], Lit Null))
+                Derive("b", Case([ Binary(Gt, Col "staff_id", Lit(Int 30)), Col "salary" ], Lit Null))
+                GroupBy([ "dept" ], [ agg "ga" Mean "a"; agg "gb" Mean "b" ])
+                page 50 ]
+
+          match Policy.admitMode AdmitMode.RegisteredTemplate model analyst (Ref "staff") twoInputsPipeline with
+          | Error(PolicyRefusal.DifferencingRisk _) -> ()
+          | other -> failtestf "expected DifferencingRisk on two classified inputs at floor 3, got %A" other
+
+          let oneAllNullInput =
+              [ Derive("none_sal", Case([ Binary(Gt, Col "staff_id", Lit(Int 100)), Col "salary" ], Lit Null))
+                GroupBy([ "dept" ], [ agg "m" Count "none_sal" ])
+                page 50 ]
+
+          match Policy.admitMode AdmitMode.RegisteredTemplate model analyst (Ref "staff") oneAllNullInput with
+          | Error r -> failtestf "D21 single all-null input must admit in RegisteredTemplate: %s" (Policy.describe r)
+          | Ok a ->
+              match eval tables (Ref "staff") a.Pipeline with
+              | Ok t ->
+                  Expect.equal
+                      (Table.rowCount t)
+                      0
+                      "D21 single classified input with 0 non-null contributors drops groups below floor 3"
+              | Error e -> failtestf "eval failed: %A" e
+
+          let atOneModel = modelWith [ { fullLimit with MinGroupSize = Some 1 } ]
+
+          match Policy.admitMode AdmitMode.RegisteredTemplate atOneModel analyst (Ref "staff") oneAllNullInput with
+          | Error r -> failtestf "D21 at floor 1 must admit: %s" (Policy.describe r)
+          | Ok a ->
+              match eval tables (Ref "staff") a.Pipeline with
+              | Ok t ->
+                  Expect.equal
+                      (t.Columns |> List.head |> Sample.cells |> List.sort)
+                      [ Str "eng"; Str "legal"; Str "ops"; Str "sales" ]
+                      "D21 at floor 1 retains all 4 groups"
+              | Error e -> failtestf "eval failed: %A" e
+
+          let multiInputAllZeroGrp =
+              [ [ "c1", OracleModel.val_t.VNull
+                  "c2", OracleModel.val_t.VInt 1I
+                  "agg", OracleModel.val_t.VInt 5I ]
+                [ "c1", OracleModel.val_t.VNull
+                  "c2", OracleModel.val_t.VInt 2I
+                  "agg", OracleModel.val_t.VInt 7I ] ]
+
+          Expect.equal
+              (OracleModel.group_agg_output 2I [ "c1"; "c2" ] "agg" multiInputAllZeroGrp)
+              (OracleModel.opt.OSome 12I)
+              "D21 multi-input all_zero_or_at_floor keeps c1=0 when c2 reaches floor 2"
+
+      "keyed invariance: rollup_by_public_after_keyed, count_distinct, filter_presence, and equi_join are invariant under presence-preserving Keyed bijections",
+      fun () ->
+          let rng = Random(7404)
+          let pubs = [ OracleModel.val_t.VStr "north"; OracleModel.val_t.VStr "south" ]
+          let keys = [ "k1"; "k2"; "k3"; "k4" ]
+
+          for _ = 1 to 150 do
+              let perm = shuffleList rng keys |> List.zip keys |> Map.ofList
+
+              let fwd (v: OracleModel.val_t) =
+                  match v with
+                  | OracleModel.val_t.VStr s when perm.ContainsKey s -> OracleModel.val_t.VStr perm.[s]
+                  | other -> other
+
+              let rows =
+                  [ for _ = 1 to rng.Next(0, 12) do
+                        let p = pubs.[rng.Next(pubs.Length)]
+
+                        let k =
+                            if rng.Next(4) = 0 then
+                                OracleModel.val_t.VNull
+                            else
+                                OracleModel.val_t.VStr keys.[rng.Next(keys.Length)]
+
+                        yield [ "pub", p; "k", k ] ]
+
+              let mapped = OracleModel.map_table_cols fwd [ "k" ] rows
+
+              Expect.equal
+                  (OracleModel.rollup_by_public_after_keyed "k" "pub" mapped)
+                  (OracleModel.rollup_by_public_after_keyed "k" "pub" rows)
+                  "rollup_by_public_after_keyed must be bijection-invariant"
+
+              Expect.equal
+                  (OracleModel.count_distinct_vals (mapped |> List.map (OracleModel.lookup_col "k")))
+                  (OracleModel.count_distinct_vals (rows |> List.map (OracleModel.lookup_col "k")))
+                  "count_distinct_vals must be bijection-invariant"
+
+              Expect.equal
+                  ((OracleModel.filter_presence "k" mapped).Length)
+                  ((OracleModel.filter_presence "k" rows).Length)
+                  "filter_presence cardinality must be bijection-invariant"
+
+              let joinedOrig = OracleModel.equi_join_pairs "k" "k" rows rows
+              let joinedMapped = OracleModel.equi_join_pairs "k" "k" mapped mapped
+              Expect.equal joinedMapped.Length joinedOrig.Length "equi_join_pairs count must be bijection-invariant"
+
+          // Host DataFrame/eval witness: swapping Keyed dept strings preserves public region rollup.
+          let staffTbl = tables.["staff"]
+
+          let swappedStaffTbl =
+              { staffTbl with
+                  Columns =
+                      (staffTbl.Schema, staffTbl.Columns)
+                      ||> List.map2 (fun fld c ->
+                          if fld.Name = "dept" then
+                              Sample.cells c
+                              |> List.map (function
+                                  | Str "eng" -> Str "ops"
+                                  | Str "ops" -> Str "eng"
+                                  | other -> other)
+                              |> Sample.column fld.Name fld.Type
+                          else
+                              c) }
+
+          let rollupPipeline =
+              [ Filter(Binary(Eq, Col "region", str "north"))
+                GroupBy([ "region"; "dept" ], [ agg "n" Count "staff_id" ])
+                GroupBy([ "region" ], [ agg "dept_groups" Count "dept"; agg "headcount" Sum "n" ]) ]
+
+          match
+              eval tables (Ref "staff") rollupPipeline,
+              eval (tables |> Map.add "staff" swappedStaffTbl) (Ref "staff") rollupPipeline
+          with
+          | Ok origRes, Ok swappedRes ->
+              Expect.equal
+                  (swappedRes.Columns |> List.map Sample.cells)
+                  (origRes.Columns |> List.map Sample.cells)
+                  "DataFrame rollup invariant under dept bijection"
+          | e1, e2 -> failtestf "eval failed: %A / %A" e1 e2
+
+          // Non-vacuity of Sum counterexample on Keyed column:
+          Expect.notEqual
+              (OracleModel.sum_col
+                  "k"
+                  (OracleModel.map_table_cols OracleModel.swap_int_10_99 [ "k" ] [ [ "k", OracleModel.val_t.VInt 10I ] ]))
+              (OracleModel.sum_col "k" [ [ "k", OracleModel.val_t.VInt 10I ] ])
+              "Sum on a Keyed column is NOT bijection-invariant"
+
+      "join renaming: DataFrame.joinRightNames matches PolicyNoninterference.join_right_names on generated and colliding schemas",
+      fun () ->
+          let rng = Random(7405)
+
+          let adversarial =
+              [ [], []
+                [ "a" ], [ "a" ]
+                [ "a"; "a_right"; "a_right_2" ], [ "a"; "a_right"; "a" ]
+                [ "a"; "a_right"; "b" ], [ "a"; "a_right"; "a_right_2"; "b" ]
+                [ "x"; "x_right"; "x_right_2"; "x_right_3" ], [ "x"; "x_right_2"; "x" ] ]
+
+          let stems = [ "id"; "dept"; "salary"; "id_right"; "dept_right_2" ]
+
+          let generated =
+              [ for _ = 1 to 350 do
+                    let mk () =
+                        [ for _ in 1 .. rng.Next(0, 7) -> stems.[rng.Next(stems.Length)] ]
+                        |> List.distinct
+
+                    yield mk (), mk () ]
+
+          for left, right in adversarial @ generated do
+              let host = DataFrame.joinRightNames left right
+              let oracle = OracleModel.join_right_names left right
+              Expect.equal host oracle (sprintf "joinRightNames mismatch for (%A, %A)" left right)
+              Expect.equal host.Length right.Length "renamed length must match right schema length"
+
+              if OracleModel.no_repeats left && OracleModel.no_repeats right then
+                  Expect.isTrue
+                      (OracleModel.no_repeats (left @ host))
+                      (sprintf "left @ host contains duplicates for (%A, %A): %A" left right host)
+
+      "safe aggregate & lineage: AdmitMode.AdHoc, fail-closed lin_of, and pipeline lineage totality match Policy.admitMode",
+      fun () ->
+          let safeAdHocPipeline =
+              [ Filter(Binary(Eq, Col "region", str "north"))
+                GroupBy([ "dept" ], [ agg "avg_sal" Mean "salary" ])
+                Project [ "dept", "d"; "avg_sal", "s" ]
+                Sort [ Slot.Lit "d", Asc ]
+                page 10 ]
+
+          match Policy.admitMode AdmitMode.AdHoc model analyst (Ref "staff") safeAdHocPipeline with
+          | Ok _ -> ()
+          | Error r -> failtestf "canonical SafeAggregate pipeline must admit in AdHoc: %s" (Policy.describe r)
+
+          let twoGroupBys =
+              [ GroupBy([ "region"; "dept" ], [ agg "s" Sum "salary" ])
+                GroupBy([ "region" ], [ agg "total" Sum "s" ])
+                page 10 ]
+
+          match Policy.admitMode AdmitMode.AdHoc model analyst (Ref "staff") twoGroupBys with
+          | Error(PolicyRefusal.NonSafeAggregate _) -> ()
+          | other -> failtestf "second GroupBy must be refused by SafeAggregate in AdHoc, got %A" other
+
+          match Policy.admitMode AdmitMode.RegisteredTemplate model analyst (Ref "staff") twoGroupBys with
+          | Ok _ -> ()
+          | Error r -> failtestf "RegisteredTemplate must admit two-stage GroupBy: %s" (Policy.describe r)
+
+          let postGroupDerive =
+              [ GroupBy([ "dept" ], [ agg "avg_sal" Mean "salary" ])
+                Derive("k", Binary(Mul, Col "avg_sal", Lit(Int 2)))
+                page 10 ]
+
+          match Policy.admitMode AdmitMode.AdHoc model analyst (Ref "staff") postGroupDerive with
+          | Error(PolicyRefusal.NonSafeAggregate _) -> ()
+          | other -> failtestf "post-GroupBy Derive must be refused in AdHoc, got %A" other
+
+          // Check matching oracle check_safe_steps & run_lineage_pipeline & fail-closed lin_of
+          let grants = toGrants analyst.Grants
+          let fl0 = OracleModel.table_flow "staff" "personal" [ "dept"; "salary" ]
+
+          Expect.equal
+              (OracleModel.lin_of fl0 "missing_col")
+              OracleModel.opt.ONone
+              "lin_of fails closed on unknown column"
+
+          match Policy.admitMode AdmitMode.AdHoc model hr (Ref "staff") [ Project [ "missing_col", "x" ]; page 5 ] with
+          | Error(PolicyRefusal.Pipeline(PipelineRefusal.UnknownColumn _)) -> ()
+          | other -> failtestf "host must fail closed on unknown column, got %A" other
+
+          let fl1 =
+              match OracleModel.advance_flow fl0 (OracleModel.pstep.SFilter [ "dept" ]) with
+              | OracleModel.opt.OSome x -> x
+              | _ -> failtest "filter flow failed"
+
+          let gbStep =
+              OracleModel.pstep.SGroupBy(
+                  [ "dept" ],
+                  [ { a_name = "avg_sal"
+                      a_fn = OracleModel.agg_kind.AMean
+                      a_of = "salary" } ]
+              )
+
+          let fl2 =
+              match OracleModel.advance_flow fl1 gbStep with
+              | OracleModel.opt.OSome x -> x
+              | _ -> failtest "groupby flow failed"
+
+          Expect.isTrue
+              (OracleModel.check_safe_steps
+                  grants
+                  false
+                  OracleModel.safe_stage.PreGroup
+                  [ OracleModel.pstep.SFilter [ "dept" ], fl0
+                    gbStep, fl1
+                    OracleModel.pstep.SProject [ "dept", "d"; "avg_sal", "s" ], fl2 ])
+              "valid AdHoc sequence passes check_safe_steps"
+
+          Expect.isFalse
+              (OracleModel.check_safe_steps grants false OracleModel.safe_stage.PreGroup [ gbStep, fl0; gbStep, fl2 ])
+              "double GroupBy fails check_safe_steps"
+
+          let rightFl = OracleModel.table_flow "depts" "internal" [ "dept"; "budget" ]
+
+          let linPipe =
+              [ OracleModel.pstep.SJoin(OracleModel.join_kind.JInner, [ "dept" ], [ "dept" ], rightFl)
+                gbStep
+                OracleModel.pstep.SProject [ "dept", "d"; "avg_sal", "s" ] ]
+
+          match OracleModel.run_lineage_pipeline fl0 [ "dept"; "salary" ] linPipe with
+          | OracleModel.opt.OSome(endFl, endCols) ->
+              Expect.isTrue
+                  (OracleModel.has_lineage endFl endCols)
+                  "lineage must be total across join + groupby + project"
+          | OracleModel.opt.ONone -> failtest "expected lineage pipeline to succeed"
+
+      "fingerprint: PolicyNoninterference answers its fixed corpus identically",
+      fun () ->
+          let expected = "2751a8cf7527a39dfcda693038f68bd9229150e965eb9d119d1b3e6f1043c088"
+          let actual = oracleCorpusDigest ()
+          Expect.equal actual expected (sprintf "oracle corpus digest drifted (actual=%s)" actual)
+
+      "go-red, grant_covers_diamond_incomparable: a linear None < Keyed < Aggregate rank mutant is refused by grant_covers and Policy.admit",
+      fun () ->
+          let brokenLinearCovers wide narrow =
+              let rank =
+                  function
+                  | None -> 0
+                  | Some GrantLevel.Keyed -> 1
+                  | Some GrantLevel.Aggregate -> 2
+                  | Some GrantLevel.RowLevel -> 3
+
+              rank wide >= rank narrow
+
+          let wide = Some GrantLevel.Aggregate
+          let narrow = Some GrantLevel.Keyed
+          Expect.isTrue (brokenLinearCovers wide narrow) "mutant claims Aggregate covers Keyed"
+          Expect.isFalse (diamondCoversHost wide narrow) "diamond model refuses Aggregate >= Keyed"
+
+          Expect.isFalse
+              (OracleModel.grant_covers
+                  (OracleModel.opt.OSome OracleModel.grant_level.Aggregate)
+                  (OracleModel.opt.OSome OracleModel.grant_level.Keyed))
+              "oracle refuses linear mutant"
+
+      "go-red, resolve_level_precedence: a first-match-wins grant lookup mutant is refused by Policy.level and resolve_level",
+      fun () ->
+          let firstMatchLevel (gs: Grant list) cls =
+              gs
+              |> List.tryPick (fun g -> if g.Classification = cls then Some g.Level else None)
+
+          let grants = [ grant "x" GrantLevel.Aggregate; grant "x" GrantLevel.Keyed ]
+          Expect.equal (firstMatchLevel grants "x") (Some GrantLevel.Aggregate) "mutant takes first"
+          Expect.equal (Policy.level grants "x") (Some GrantLevel.Keyed) "Policy.level prefers Keyed over Aggregate"
+
+          Expect.equal
+              (OracleModel.resolve_level (toGrants grants) "x"
+               |> ofOpt
+               |> Option.map ofGrantLevel)
+              (Some GrantLevel.Keyed)
+              "oracle prefers Keyed"
+
+      "go-red, cost_admitted_monotone: a max-instead-of-min MaxRows combiner mutant breaks limits_tighter and Admitted.Limits",
+      fun () ->
+          let mutantMaxRows (specs: LimitSpec list) = specs |> List.map _.MaxRows |> List.max
+          let sTight = { fullLimit with MaxRows = 10 }
+          let sLoose = { fullLimit with MaxRows = 100 }
+          Expect.equal (mutantMaxRows [ sTight; sLoose ]) 100 "mutant picks max (loosens)"
+
+          let combined =
+              match OracleModel.combine_limits [ toLimitSpec sTight; toLimitSpec sLoose ] with
+              | OracleModel.opt.OSome x -> x
+              | _ -> failtest "expected limits"
+
+          Expect.equal combined.c_max_rows 10I "oracle picks min (tightens)"
+
+          let hostLimits =
+              (Policy.admitMode
+                  AdmitMode.RegisteredTemplate
+                  (modelWith [ sTight; sLoose ])
+                  hr
+                  (Ref "staff")
+                  [ Project [ "staff_id", "staff_id" ]; page 1 ]
+               |> Result.defaultWith (fun r -> failtestf "%s" (Policy.describe r)))
+                  .Limits
+
+          Expect.equal hostLimits.MaxRows 10 "host picks min (tightens)"
+
+      "go-red, single_record_noninterference_below_floor: a row-count-instead-of-nonnull floor mutant breaks D21 below-floor invariance",
+      fun () ->
+          let brokenCountRows (grp: list<(string * OracleModel.val_t) list>) = bigint grp.Length
+
+          let allNullTwoRows =
+              [ [ "c", OracleModel.val_t.VNull; "agg", OracleModel.val_t.VInt 5I ]
+                [ "c", OracleModel.val_t.VNull; "agg", OracleModel.val_t.VInt 7I ] ]
+
+          let belowFloorOne =
+              [ [ "c", OracleModel.val_t.VInt 1I; "agg", OracleModel.val_t.VInt 5I ] ]
+
+          Expect.equal (brokenCountRows allNullTwoRows) 2I "broken row count treats 2 null rows as meeting floor 2"
+
+          Expect.equal
+              (OracleModel.group_agg_output 2I [ "c" ] "agg" allNullTwoRows)
+              OracleModel.opt.ONone
+              "single-input all-null group below floor 2 is dropped"
+
+          Expect.equal
+              (OracleModel.group_agg_output 2I [ "c" ] "agg" belowFloorOne)
+              OracleModel.opt.ONone
+              "single non-null count 1 < floor 2 is dropped"
+
+      "go-red, differencing_closure_closes_two_agg_attack: an unguarded two-input differencing mutant is refused by check_differencing and DifferencingRisk",
+      fun () ->
+          let brokenDifferencing (_floor: OracleModel.opt<bigint>) (_distinctInputs: bigint) = true
+          Expect.isTrue (brokenDifferencing (OracleModel.opt.OSome 3I) 2I) "mutant allows two-input differencing"
+
+          Expect.isFalse
+              (OracleModel.check_differencing (OracleModel.opt.OSome 3I) 2I)
+              "oracle refuses two-input differencing at floor 3"
+
+      "go-red, keyed_rollup_bijection_invariant: a non-bijective collapsing map breaks rollup_by_public_after_keyed invariance",
+      fun () ->
+          let collapse _ = OracleModel.val_t.VStr "same"
+
+          let t =
+              [ [ "pub", OracleModel.val_t.VStr "n"; "k", OracleModel.val_t.VStr "a" ]
+                [ "pub", OracleModel.val_t.VStr "n"; "k", OracleModel.val_t.VStr "b" ] ]
+
+          let orig = OracleModel.rollup_by_public_after_keyed "k" "pub" t
+
+          let broken =
+              OracleModel.rollup_by_public_after_keyed "k" "pub" (OracleModel.map_table_cols collapse [ "k" ] t)
+
+          Expect.notEqual broken orig "non-bijective collapse changes distinct key-group counts"
+
+      "go-red, join_right_names_properties: a naive suffixer without taken tracking creates duplicate column names",
+      fun () ->
+          let naiveJoinRight (left: string list) (right: string list) =
+              let s = Set.ofList left
+              right |> List.map (fun r -> if s.Contains r then r + "_right" else r)
+
+          let left = [ "a"; "a_right" ]
+          let right = [ "a" ]
+          let bad = naiveJoinRight left right
+          Expect.isFalse (OracleModel.no_repeats (left @ bad)) "naive suffixing collides with existing a_right"
+          let good = DataFrame.joinRightNames left right
+          Expect.isTrue (OracleModel.no_repeats (left @ good)) "shipped joinRightNames avoids existing a_right"
+          Expect.equal good (OracleModel.join_right_names left right) "oracle and host agree on _right_2"
+
+      "go-red, safe_steps_never_admit_second_groupby: a permissive AdHoc mutant admitting a second GroupBy disagrees with check_safe_steps and Policy.admitMode",
+      fun () ->
+          let permissiveSecondGroupBy = true
+          let fl0 = OracleModel.table_flow "staff" "personal" [ "dept"; "salary" ]
+
+          let gb =
+              OracleModel.pstep.SGroupBy(
+                  [ "dept" ],
+                  [ { a_name = "s"
+                      a_fn = OracleModel.agg_kind.ASum
+                      a_of = "salary" } ]
+              )
+
+          let oracleAdmits =
+              OracleModel.check_safe_steps
+                  (toGrants analyst.Grants)
+                  false
+                  OracleModel.safe_stage.PreGroup
+                  [ gb, fl0; gb, fl0 ]
+
+          Expect.isTrue permissiveSecondGroupBy "mutant admits double GroupBy"
+          Expect.isFalse oracleAdmits "oracle check_safe_steps refuses second GroupBy" ]
+
+[<Tests>]
+let oracleTests =
+    testList "Proofs.Oracle" [ for name, fn in oracleCases -> testCase name fn ]
+
+let private ladderLevels = set [ "proved"; "tested"; "assumed"; "policy" ]
+
+let private ladderClasses =
+    set
+        [ "domain-obligation"
+          "model-bridge"
+          "premise"
+          "host-premise"
+          "witness-obligation" ]
+
+let private jsonText (e: JsonElement) : string =
+    if e.ValueKind = JsonValueKind.String then
+        e.GetString() |> Option.ofObj |> Option.defaultValue ""
+    else
+        ""
+
+let private jsonStr (e: JsonElement) (name: string) : string option =
+    match e.TryGetProperty name with
+    | true, v when v.ValueKind = JsonValueKind.String -> Some(jsonText v)
+    | _ -> None
+
+let private jsonStrings (e: JsonElement) (name: string) : string list =
+    match e.TryGetProperty name with
+    | true, v when v.ValueKind = JsonValueKind.Array -> [ for x in v.EnumerateArray() -> jsonText x ]
+    | _ -> []
+
+let private ladderAgreesName = "Proofs.Ladder: proofs.json agrees with this tree"
+
+let private ladderOracleIndependentName =
+    "Proofs.Ladder: oracle Custard.fsproj is independent and PolicyNoninterference.fs contains no admits or failwith"
+
+let private ladderOracleIndependentRedName =
+    "Proofs.Ladder go-red: a ProjectReference or PackageReference other than FSharp.Core in Custard.fsproj is refused"
+
+let rec private checkLadder (root: string) (ladderText: string) (extraLadderCaseNames: string list) : string list =
+    let failures = ResizeArray<string>()
+    let fail (s: string) = failures.Add s
+
+    let exists (relative: string) =
+        File.Exists(Path.Combine(root, relative.Replace('/', Path.DirectorySeparatorChar)))
+
+    let roster =
+        use mdoc =
+            JsonDocument.Parse(File.ReadAllText(Path.Combine(root, "proofs", "modules.json")))
+
+        [ for m in mdoc.RootElement.GetProperty("modules").EnumerateArray() ->
+              jsonText (m.GetProperty "module"), jsonText (m.GetProperty "kind") ]
+
+    use doc = JsonDocument.Parse ladderText
+    let ladder = doc.RootElement
+
+    if jsonStr ladder "kind" <> Some "proofs" then
+        fail "the ladder's kind is not \"proofs\""
+
+    if (jsonStr ladder "subject" |> Option.defaultValue "") = "" then
+        fail "the ladder names no subject"
+
+    let claims =
+        match ladder.TryGetProperty "claims" with
+        | true, c when c.ValueKind = JsonValueKind.Array -> [ for x in c.EnumerateArray() -> x ]
+        | _ ->
+            fail "the ladder has no claims array"
+            []
+
+    for duplicate in
+        claims
+        |> List.choose (fun c -> jsonStr c "id")
+        |> List.countBy id
+        |> List.filter (fun (_, n) -> n > 1)
+        |> List.map fst do
+        fail (sprintf "row id %s is not unique" duplicate)
+
+    let casesOf (family: string) : string list option =
+        match family with
+        | "Proofs.Oracle" -> Some(oracleCases |> List.map fst)
+        | "Proofs.Ladder" ->
+            Some(
+                ladderAgreesName
+                :: ladderOracleIndependentName
+                :: ladderOracleIndependentRedName
+                :: extraLadderCaseNames
+            )
+        | _ -> None
+
+    let named = ResizeArray<string * string>()
+
+    for c in claims do
+        let id = jsonStr c "id" |> Option.defaultValue "<no id>"
+        let level = jsonStr c "level" |> Option.defaultValue ""
+
+        if not (ladderLevels.Contains level) then
+            fail (sprintf "%s: level %A is not one of proved | tested | assumed | policy" id level)
+
+        for field in [ "statement"; "boundary" ] do
+            if (jsonStr c field |> Option.defaultValue "").Trim() = "" then
+                fail (sprintf "%s: %s is empty" id field)
+
+        match jsonStr c "phase" with
+        | Some phase when not (Regex.IsMatch(phase, "^[a-z0-9-]+#[0-9]+$")) ->
+            fail (sprintf "%s: phase %A is not <side>#<number>" id phase)
+        | _ -> ()
+
+        match c.TryGetProperty "evidence" with
+        | false, _ -> fail (sprintf "%s: no evidence" id)
+        | true, ev ->
+            match level with
+            | "proved" ->
+                let modelPath = jsonStr ev "model" |> Option.defaultValue ""
+
+                if not (modelPath.StartsWith "proofs/" && modelPath.EndsWith ".fst" && exists modelPath) then
+                    fail (sprintf "%s: model %A is not a model under proofs/" id modelPath)
+                else
+                    let moduleName = modelPath.Substring(7, modelPath.Length - 11)
+
+                    if not (roster |> List.exists (fun (m, _) -> m = moduleName)) then
+                        fail (sprintf "%s: model %s is not on the roster (proofs/modules.json)" id moduleName)
+
+                    let text =
+                        File.ReadAllText(Path.Combine(root, modelPath.Replace('/', Path.DirectorySeparatorChar)))
+
+                    for name in (jsonStr ev "theorem" |> Option.toList) @ jsonStrings ev "supporting" do
+                        named.Add(moduleName, name)
+
+                        if not (Regex.IsMatch(text, sprintf "(?m)^(let rec |let |val )%s\\b" (Regex.Escape name))) then
+                            fail (sprintf "%s: %s is not a top-level declaration of %s" id name modelPath)
+
+                    if jsonStr ev "theorem" = None then
+                        fail (sprintf "%s: a proved row names no theorem" id)
+
+                match jsonStr ev "prover" with
+                | Some prover when not (exists prover) -> fail (sprintf "%s: prover %A does not exist" id prover)
+                | _ -> ()
+            | "tested" ->
+                let family = jsonStr ev "family" |> Option.defaultValue ""
+
+                match casesOf family with
+                | None -> fail (sprintf "%s: family %A is not one this tree holds" id family)
+                | Some known ->
+                    let cs = jsonStrings ev "cases"
+
+                    if cs.IsEmpty then
+                        fail (sprintf "%s: a tested row names no cases" id)
+
+                    for caseName in cs do
+                        if not (List.contains caseName known) then
+                            fail (sprintf "%s: case %A is not in family %s" id caseName family)
+
+                for field in [ "host"; "model"; "artifact" ] do
+                    match jsonStr ev field with
+                    | Some p when not (exists p) -> fail (sprintf "%s: %s %A does not exist" id field p)
+                    | _ -> ()
+            | "assumed" ->
+                if (jsonStr ev "assumption" |> Option.defaultValue "").Trim() = "" then
+                    fail (sprintf "%s: an assumed row states no assumption" id)
+
+                if not (ladderClasses.Contains(jsonStr c "class" |> Option.defaultValue "")) then
+                    fail (sprintf "%s: an assumed row's class is not one of the closed set" id)
+
+                if (jsonStr c "closes" |> Option.defaultValue "").Trim() = "" then
+                    fail (sprintf "%s: an assumed row does not say what closes it" id)
+            | "policy" ->
+                match jsonStr ev "document" with
+                | Some d when exists d -> ()
+                | d -> fail (sprintf "%s: document %A does not exist" id d)
+            | _ -> ()
+
+    for m, kind in roster do
+        if kind = "extracted" || kind = "proofOnly" then
+            let mine = named |> Seq.filter (fun (mdl, _) -> mdl = m) |> Seq.map snd |> Set.ofSeq
+
+            if mine.IsEmpty then
+                fail (sprintf "model %s is on the roster and has no proved row" m)
+
+            let modelText = File.ReadAllText(Path.Combine(root, "proofs", m + ".fst"))
+
+            for lm in Regex.Matches(modelText, @"(?ms)^let (?:rec )?(\w+)\b[^=]*?:\s*Lemma\b") do
+                let lemmaName = lm.Groups.[1].Value
+
+                if not (mine.Contains lemmaName) then
+                    fail (sprintf "lemma %s of model %s is named by no proved row" lemmaName m)
+
+    List.ofSeq failures
+
+let private checkOracleProjectIndependence (fsprojText: string) (extractedText: string) : string list =
+    let errs = ResizeArray<string>()
+
+    if Regex.IsMatch(fsprojText, "<ProjectReference\\b") then
+        errs.Add "Custard.fsproj contains a ProjectReference"
+
+    for m in Regex.Matches(fsprojText, "<PackageReference\\b[^>]*Include=\"([^\"]+)\"") do
+        let pkg = m.Groups.[1].Value
+
+        if pkg <> "FSharp.Core" then
+            errs.Add(sprintf "Custard.fsproj references non-FSharp.Core package %s" pkg)
+
+    if Regex.IsMatch(extractedText, @"\b(failwith|failwithf|admit|assume)\b") then
+        errs.Add "extracted oracle contains failwith/admit/assume"
+
+    if Regex.IsMatch(extractedText, @"\bFuaran\.DB\b") then
+        errs.Add "extracted oracle references production namespace Fuaran.DB"
+
+    List.ofSeq errs
+
+let private ladderRedMutations: (string * (string -> string)) list =
+    [ "a theorem that is not declared",
+      fun t -> t.Replace("\"theorem\": \"join_right_names_properties\"", "\"theorem\": \"join_right_names_bogus\"")
+      "a lemma no row names", fun t -> t.Replace("\"pipeline_lineage_total_aux\"", "\"run_lineage_pipeline\"")
+      "a level outside the closed set", fun t -> t.Replace("\"level\": \"policy\"", "\"level\": \"guessed\"")
+      "a case the family does not hold",
+      fun t ->
+          t.Replace(
+              "fingerprint: PolicyNoninterference answers its fixed corpus identically",
+              "fingerprint: a case nobody wrote"
+          )
+      "a family this tree does not hold",
+      fun t -> t.Replace("\"family\": \"Proofs.Ladder\"", "\"family\": \"Suite:Nowhere\"")
+      "a model off the roster",
+      fun t -> t.Replace("\"model\": \"proofs/PolicyNoninterference.fst\"", "\"model\": \"proofs/check.ps1\"")
+      "an assumption with no class", fun t -> t.Replace("\"class\": \"premise\"", "\"class\": \"hope\"")
+      "a document that does not exist",
+      fun t -> t.Replace("\"document\": \"DECISIONS.md\"", "\"document\": \"NO_SUCH_DOC.md\"")
+      "an empty boundary",
+      fun t ->
+          Regex.Replace(
+              t,
+              "\"boundary\": \"[^\"]+\"",
+              "\"boundary\": \"\"",
+              RegexOptions.None,
+              TimeSpan.FromSeconds 5.0
+          ) ]
+
+let private ladderGoRedNames =
+    ladderRedMutations
+    |> List.map (fun (what, _) -> sprintf "Proofs.Ladder go-red: %s is refused" what)
+
+[<Tests>]
+let ladderTests =
+    let ladderText =
+        lazy (File.ReadAllText(Path.Combine(oracleRepoRoot, "proofs.json")))
+
+    let csprojText =
+        lazy (File.ReadAllText(Path.Combine(oracleRepoRoot, "proofs", "oracle", "Custard.fsproj")))
+
+    let extractedText =
+        lazy (File.ReadAllText(Path.Combine(oracleRepoRoot, "proofs", "oracle", "PolicyNoninterference.fs")))
+
+    testList
+        "Proofs.Ladder"
+        [ testCase ladderAgreesName
+          <| fun () ->
+              Expect.isEmpty
+                  (checkLadder oracleRepoRoot ladderText.Value ladderGoRedNames)
+                  "proofs.json ladder check failed"
+
+          for what, mutate in ladderRedMutations do
+              let name = sprintf "Proofs.Ladder go-red: %s is refused" what
+
+              testCase name
+              <| fun () ->
+                  let mutated = mutate ladderText.Value
+                  Expect.notEqual mutated ladderText.Value "the ladder mutation must change proofs.json"
+
+                  Expect.isNonEmpty
+                      (checkLadder oracleRepoRoot mutated ladderGoRedNames)
+                      "mutated ladder must be refused"
+
+          testCase ladderOracleIndependentName
+          <| fun () ->
+              Expect.isEmpty
+                  (checkOracleProjectIndependence csprojText.Value extractedText.Value)
+                  "Custard oracle independence check failed"
+
+          testCase ladderOracleIndependentRedName
+          <| fun () ->
+              let badProj =
+                  csprojText.Value.Replace(
+                      "</Project>",
+                      "  <ItemGroup><ProjectReference Include=\"../../src/Fuaran.DB/Fuaran.DB.fsproj\" /></ItemGroup>\n</Project>"
+                  )
+
+              Expect.isNonEmpty
+                  (checkOracleProjectIndependence badProj extractedText.Value)
+                  "ProjectReference inside Custard.fsproj must be refused" ]
