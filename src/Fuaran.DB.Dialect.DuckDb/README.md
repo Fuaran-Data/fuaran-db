@@ -1,0 +1,118 @@
+# Fuaran.DB.Dialect.DuckDb
+
+The DuckDB dialect of the Fuaran.DB provider. It decides how a statement is spelled, which constructs it
+does not lower, and how a host binds a parameter and decodes a result cell. It opens no connection and
+references no driver. The host binds `DuckDb.parameterValue`, and hands each result cell, as its driver
+read it, to `DuckDb.decodeCell`.
+
+## Spelling
+
+- **Identifiers** are double-quoted, and a double quote inside one is doubled: `a"b` is `"a""b"`.
+- **Parameters** are positional markers, `$1`, `$2`, …. The marker for ordinal 0 is `$1`. A host adds the
+  parameters in ordinal order.
+- **Strings are read under the `POSIX` (binary) collation.** Every scanned string column and every string
+  parameter is written `(CAST(… AS VARCHAR) COLLATE "POSIX")`, so strings compare, group and order by
+  UTF-8 byte / code-point order regardless of any column or database collation (such as `NOCASE`), and so
+  a bound `NULL` parameter (`SQLNULL` in DuckDB) is typed as `VARCHAR` before applying the collation.
+- **Paging** is `ORDER BY key ASC|DESC NULLS LAST, … LIMIT $n OFFSET $m`. The provider has already clamped
+  both counts at zero.
+- **Booleans** are DuckDB's own `BOOLEAN`: a boolean value is a condition, and a condition is a value.
+
+## The type map
+
+| Column type | Engine type | Read back from |
+|---|---|---|
+| `int` | `INTEGER` | `integer`, `int`, `int4`, `signed`, `smallint`, `int2`, `short`, `tinyint`, `int1` |
+| `float` | `DOUBLE` | `double`, `float8`, `real`, `float4`, `float` |
+| `bool` | `BOOLEAN` | `boolean`, `bool`, `logical` |
+| `string` | `VARCHAR` | `varchar`, `text`, `string`, `character varying` |
+| `date` | `DATE` | `date` |
+| `timestamp` (seconds) | `TIMESTAMP_S` | `timestamp_s` |
+| `timestamp` (milliseconds) | `TIMESTAMP_MS` | `timestamp_ms` |
+| `timestamp` (microseconds) | `TIMESTAMP` | `timestamp`, `timestamp without time zone`, `datetime` |
+| `timestamp` (nanoseconds) | refused | `timestamp_ns` (reported, refused by `typeRefusal`) |
+| `decimal` | `DECIMAL(38, 10)` | `decimal`, `numeric` |
+
+The exact decimal is `DECIMAL(38, 10)` (bare `DECIMAL` in DuckDB defaults to `DECIMAL(18, 3)`). A value
+outside the exact .NET `decimal` range is refused by `parameterValue` by name without rounding or
+underflow. Because DuckDB caps `DECIMAL` at 38 digits, `DECIMAL(38, 10) * DECIMAL(38, 10)` is refused
+statically via `Construct.DecimalOperator` so the step runs locally in the reference evaluator rather than
+overflowing precision.
+
+A timestamp keeps the unit its precision states (`TIMESTAMP_S`, `TIMESTAMP_MS`, `TIMESTAMP`). Because
+DuckDB's standard `TIMESTAMP` keeps six fractional digits (1 microsecond) and .NET `DateTime` keeps 100 ns
+ticks, a nanosecond timestamp is refused by name (`typeRefusal`). The following read as no column type:
+- `BIGINT` / `HUGEINT`, which outgrow int32.
+- `TIMESTAMPTZ` / `TIMESTAMP WITH TIME ZONE`, which carries an offset.
+- `BLOB`, `UUID`, nested types and every other type.
+
+A date binds as a `DateOnly`, and a timestamp as a `DateTime` of unspecified kind.
+
+## Local CSV and Parquet files
+
+A host can mount local CSV or Parquet files as DuckDB views (`CREATE VIEW "t" AS SELECT * FROM read_parquet('...')`
+or `CREATE VIEW "t" AS SELECT * FROM read_csv('...', header=true, columns={...})` using `DuckDb.mapType` for
+explicit model-driven column types) and pass admitted statements directly through `DuckDb.dialect` with zero
+server infrastructure.
+
+## What it lowers
+
+- **Functions:** `Abs`, `Round` (`sign(x) * floor(abs(x) + 0.5)`), `Floor`, `Ceil`, `Trim` (over the pinned
+  ASCII whitespace set `chr(32) || chr(9) || chr(13) || chr(10)`), `Sqrt` (returning `NULL` for negative
+  arguments), and `Replace` (literal and case-sensitive).
+- **Operators:** `+`, `-`, `*` (with static 38-digit decimal product overflow refusal), the comparisons,
+  `AND`, `OR`, `Contains` (`contains`), `StartsWith` (`starts_with`), and `EndsWith` (`ends_with`).
+- **Aggregates:** `Count`, `CountDistinct`, `Sum` (over `INTEGER` as `CAST(sum(x) AS BIGINT)` so `decodeCell`
+  narrows and refuses int32 overflow with the reference's own `OverflowError`), `Mean` (`avg(CAST(x AS DOUBLE))`),
+  and `Min` / `Max` (`bool_and` / `bool_or` over `BOOLEAN`).
+- **Joins:** every join kind the provider lowers (`Inner`, `Left`, `Right`, `Outer`, `Semi`, `Anti`).
+- **Derived columns:** `Case`, `Coalesce`, `Not`, `IsNull`, `InList`, comparisons, and `Cast` over the
+  declared subset (`int` -> `float`, `int` -> `bool`, `bool` -> `int`).
+
+## Every refusal it declares
+
+Each refusal places the fold boundary at the step that uses the construct, and that step runs locally in the
+reference evaluator. The conformance kit has a fixture that reaches each one.
+
+| Construct | Why |
+|---|---|
+| `Lower`, `Upper` | DuckDB folds case by ASCII / Unicode rules that differ from the invariant culture |
+| `Length` | `length` counts code points, where the reference counts UTF-16 code units |
+| `Substr` | `substr` counts code points from 1, where the reference counts UTF-16 code units from 0 |
+| `IndexOf` | `instr` counts code points from 1, where the reference counts UTF-16 code units from 0 |
+| `DatePart` | date truncation: the reference reads a component from the first ten characters of its operand's text, a string among them, and `date_part` takes a date or timestamp |
+| `DateDiffDays` | date truncation: the reference reads each operand's day from the first ten characters of its text, and `datediff` requires typed date or timestamp operands |
+| `Concat` | `concat` reads a null as empty, and renders a non-string by its own output format |
+| `Least`, `Greatest` | `least` and `greatest` skip a null argument, where the reference propagates it |
+| `Pow`, `Exp`, `Ln`, `Log10` | not lowered: no pinned conformance fixture covers domain edges or last-place parity |
+| `Div` | returns `Infinity`/`NaN` on float zero division and scales decimal quotients by its own rule |
+| `Mod` | modulo semantics on zero divisor and non-integers differ from the reference |
+| `Median`, `StdDev` | not measured / engine summation order |
+| `First`, `Last` | an aggregate over a relation reads no row order |
+| `Cast` to `VARCHAR`, `DECIMAL`, `DATE`, `TIMESTAMP` | formats, scales, and parses by DuckDB's own rules (`Cast(DateType, Timestamp _)` is also refused by the reference evaluator; see `DECISIONS.md` D27.8, D31, D33) |
+| `DecimalOperator(Mul, ...)` when `lp + rp > 38` | DuckDB caps `DECIMAL` at 38 digits |
+| `Quotient`, `Rounded` | decimal scale on division |
+| an empty `IN` list | DuckDB cannot spell `IN ()` |
+
+## Every difference it pins
+
+| Difference | How it is pinned | Fixture | On the engine (DuckDB v1.5.6) |
+|---|---|---|---|
+| Collation and case | Spelled: strings are read under `POSIX`, overriding even `SET default_collation = 'nocase'`. | `difference-collation-case`, `difference-collation-order` | agreed |
+| Code point order | Declared (`CodePointOrder`): under `POSIX`, strings order by UTF-8 code point, where the reference orders by UTF-16 code unit. | `difference-code-point-order` | differing as pinned (`CodePointOrder`), the one fixture that does |
+| Null ordering in `ORDER BY` | Spelled: every page key is `NULLS LAST`. | `difference-null-ordering-asc`, `-desc` | agreed |
+| Integer division / decimal scale | Refused: `Div`, `Mod`, `Quotient`, `Rounded`, and overflowing decimal `Mul` run locally. | `difference-integer-division`, `difference-decimal-scale-on-division` | agreed, boundary at the refusal |
+| Float summation order | Declared (`FloatSummationOrder`). | `difference-float-summation-order` | agreed |
+| Date truncation | Refused: `DatePart` and `DateDiffDays` run locally. | `difference-date-truncation` | agreed, boundary at the refusal |
+| Integer width of a pushed `Sum` | Decoded: `CAST(sum(x) AS BIGINT)` reaches `decodeCell`, which refuses past int32 with `OverflowError`. | `sum-int-overflow` | agreed |
+
+## Certification
+
+`tests/Fuaran.DB.Tests/DuckDbTests.fs` executes the entire `Fuaran.DB.Conformance` kit in-process against
+DuckDB (`DuckDB.NET.Data.Full`, referenced solely by the test project) on every test run with zero external
+containers:
+
+- **In-memory DuckDB tables (v1.5.6, kit 0.8.0):** 117 fixtures — **116 agreed, 1 differing as pinned (`difference-code-point-order` / `CodePointOrder`), 0 differing unexpectedly**.
+- **Parquet file-backed views (`read_parquet`):** 117 fixtures — **116 agreed, 1 differing as pinned (`CodePointOrder`), 0 differing unexpectedly**.
+- **CSV file-backed views (`read_csv` with model-driven column types):** 117 fixtures — **116 agreed, 1 differing as pinned (`CodePointOrder`), 0 differing unexpectedly**.
+- **Staged shapes, second-schema tables, timestamp unit round-trip, and `NOCASE` collation falsifier:** all agreed.

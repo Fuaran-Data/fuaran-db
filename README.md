@@ -22,10 +22,10 @@ No package here opens a connection: the host supplies the executor.
 
 ## Status
 
-Pre-release, on the `0.x` line. 0.1.0, 0.2.0, 0.3.0, 0.4.0, 0.5.0, 0.6.0, 0.6.1 and 0.7.0 of the six packages (`Fuaran.DB`, `Fuaran.DB.Provider`,
+Pre-release, on the `0.x` line. 0.1.0, 0.2.0, 0.3.0, 0.4.0, 0.5.0, 0.6.0, 0.6.1 and 0.7.0 of the six core packages (`Fuaran.DB`, `Fuaran.DB.Provider`,
 `Fuaran.DB.Dialect.SqlServer`, `Fuaran.DB.Dialect.PostgreSql`, `Fuaran.DB.Conformance` and
 `Fuaran.DB.Session`) are tagged and on nuget.org, pushed from their `v*` tags by
-[`publish-packages.yml`](.github/workflows/publish-packages.yml); the standing version is the one
+[`publish-packages.yml`](.github/workflows/publish-packages.yml) (`Fuaran.DB.Dialect.DuckDb` joins as the seventh package in `0.8.0`); the standing version is the one
 [`STABILITY.md`](STABILITY.md) heads, marked DRAFT while it is an untagged draft slot. Every dependency restores from nuget.org, at `Fuaran.Core.*` 0.46.0 and
 `Fuaran.Compute.DataFrame` 0.50.1.
 
@@ -56,7 +56,10 @@ physical identifier on a dot.
 written to find what the first left in the provider; it reads every string under the `C` collation through
 the seam that moved for it, and [its README](src/Fuaran.DB.Dialect.PostgreSql/README.md) names its refusals and pins; its engine runs are recorded
 in [`DECISIONS.md`](DECISIONS.md), and the suite arms that leg when `FUARAN_DB_POSTGRESQL` holds a connection
-string. `Fuaran.DB.Conformance` is the kit a
+string. `Fuaran.DB.Dialect.DuckDb` is the third dialect, targeting in-process analytical DuckDB over local
+tables, CSV files, and Parquet files with zero server infrastructure and zero driver dependency in the
+library package ([its README](src/Fuaran.DB.Dialect.DuckDb/README.md)); the suite runs its full conformance
+leg in-process on every test run. `Fuaran.DB.Conformance` is the kit a
 dialect is certified with: a seed, stated fixtures with the reference's answers (emitted to [`conformance/`](conformance/)),
 and a runner over the host's executor.
 `Fuaran.DB.Session` is the connection record. It holds what passed over a connection as a hash-chained

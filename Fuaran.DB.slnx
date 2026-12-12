@@ -6,6 +6,7 @@
     <Project Path="src/Fuaran.DB.Conformance/Fuaran.DB.Conformance.fsproj" />
     <Project Path="src/Fuaran.DB.Session/Fuaran.DB.Session.fsproj" />
     <Project Path="src/Fuaran.DB.Dialect.PostgreSql/Fuaran.DB.Dialect.PostgreSql.fsproj" />
+    <Project Path="src/Fuaran.DB.Dialect.DuckDb/Fuaran.DB.Dialect.DuckDb.fsproj" />
   </Folder>
   <Folder Name="/tests/">
     <Project Path="tests/Fuaran.DB.Tests/Fuaran.DB.Tests.fsproj" />
