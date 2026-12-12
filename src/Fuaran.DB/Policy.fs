@@ -93,6 +93,19 @@ type CostLimits =
         TimeoutSeconds: int
     }
 
+/// How a pipeline is being admitted under the Two-Tier Disclosure Boundary (DECISIONS.md D29).
+[<RequireQualifiedAccess>]
+type AdmitMode =
+    /// Tier 1: a registered `PipelineQuery` template validated against the `DatasetModel` at
+    /// registration time and invoked only with typed parameter `Cell` values. Admits general
+    /// `Aggregate`/`Keyed` pipelines subject to column grants, row policies, cost limits, group
+    /// floor, and single-query differencing closure.
+    | RegisteredTemplate
+    /// Tier 2: an ad hoc pipeline supplied at runtime. Unrestricted for columns held at `RowLevel`;
+    /// when any `Aggregate` or `Keyed` column is read, confined to the closed `SafeAggregate`
+    /// normal form with zero pre-`GroupBy` `Derive` over classified columns.
+    | AdHoc
+
 /// Why a pipeline is not lowered for a subject — closed: each case is one rule.
 [<RequireQualifiedAccess>]
 type PolicyRefusal =
@@ -116,6 +129,12 @@ type PolicyRefusal =
     /// A step references a column whose lineage the policy walk could not resolve; refused
     /// fail-closed rather than treated as unrestricted (DECISIONS.md D26).
     | UnresolvedColumnLineage of site: PolicySite * column: string
+    /// An ad hoc pipeline reading `Aggregate` or `Keyed` columns is outside the closed
+    /// `SafeAggregate` normal form (DECISIONS.md D29).
+    | NonSafeAggregate of step: int * reason: string
+    /// A `GroupBy` aggregates two or more distinct classified inputs under `MinGroupSize > 1`,
+    /// exposing single-query two-aggregate differencing (DECISIONS.md D29).
+    | DifferencingRisk of step: int * columns: string list * reason: string
     /// An aggregate over an aggregate-only column, and no limit declares a group floor.
     | FloorUndeclared of step: int * column: ColumnRef
     /// A row policy names a subject attribute the subject does not carry. `held` names those it does.
@@ -205,6 +224,8 @@ module Policy =
         | PolicyRefusal.KeyInResult _ -> "DB-GRANT-KEY-IN-RESULT"
         | PolicyRefusal.KeyGrain _ -> "DB-GRANT-KEY-GRAIN"
         | PolicyRefusal.UnresolvedColumnLineage _ -> "DB-GRANT-LINEAGE-UNRESOLVED"
+        | PolicyRefusal.NonSafeAggregate _ -> "DB-POLICY-SAFE-AGGREGATE"
+        | PolicyRefusal.DifferencingRisk _ -> "DB-POLICY-DIFFERENCING"
         | PolicyRefusal.FloorUndeclared _ -> "DB-GROUP-FLOOR-UNDECLARED"
         | PolicyRefusal.AttributeMissing _ -> "DB-ROW-POLICY-ATTRIBUTE"
         | PolicyRefusal.PolicyUnwrappable _ -> "DB-ROW-POLICY-UNWRAPPABLE"
@@ -226,6 +247,8 @@ module Policy =
           "DB-GRANT-KEY-IN-RESULT"
           "DB-GRANT-KEY-GRAIN"
           "DB-GRANT-LINEAGE-UNRESOLVED"
+          "DB-POLICY-SAFE-AGGREGATE"
+          "DB-POLICY-DIFFERENCING"
           "DB-GROUP-FLOOR-UNDECLARED"
           "DB-ROW-POLICY-ATTRIBUTE"
           "DB-ROW-POLICY-UNWRAPPABLE"
@@ -290,6 +313,8 @@ module Policy =
         | PolicyRefusal.KeyOnly _
         | PolicyRefusal.KeyInResult _
         | PolicyRefusal.KeyGrain _
+        | PolicyRefusal.NonSafeAggregate _
+        | PolicyRefusal.DifferencingRisk _
         | PolicyRefusal.FloorUndeclared _ -> "the subject's grants"
         | PolicyRefusal.AttributeMissing(_, _, a, _) -> sprintf "the subject attribute '%s'" a
         | PolicyRefusal.Pipeline _
@@ -326,6 +351,10 @@ module Policy =
                 c.Classification
         | PolicyRefusal.UnresolvedColumnLineage(_, name) ->
             sprintf "a pipeline whose steps name only columns with resolved lineage (not '%s')" name
+        | PolicyRefusal.NonSafeAggregate _ ->
+            "a Tier 1 registered PipelineQuery template, or an ad hoc pipeline in SafeAggregate normal form (Filter -> Join -> GroupBy -> Filter -> Project -> Sort -> Limit) with zero pre-GroupBy Derive over Aggregate or Keyed columns"
+        | PolicyRefusal.DifferencingRisk _ ->
+            "aggregating a single common classified input column per GroupBy when MinGroupSize > 1, or a limit with MinGroupSize = 1"
         | PolicyRefusal.FloorUndeclared _ -> "a limit declaring minGroupSize, or a row-level grant"
         | PolicyRefusal.AttributeMissing(_, _, a, _) -> sprintf "a subject carrying the attribute '%s'" a
         | PolicyRefusal.PolicyUnwrappable _ ->
@@ -361,6 +390,9 @@ module Policy =
                 (col c)
         | PolicyRefusal.UnresolvedColumnLineage(s, name) ->
             sprintf "%s reads column '%s', whose lineage could not be resolved" (site s) name
+        | PolicyRefusal.NonSafeAggregate(s, why) -> sprintf "step %d violates SafeAggregate normal form: %s" s why
+        | PolicyRefusal.DifferencingRisk(s, cols, why) ->
+            sprintf "step %d risks single-query differencing over (%s): %s" s (listed cols) why
         | PolicyRefusal.FloorUndeclared(s, c) ->
             sprintf "step %d aggregates %s, readable only in aggregate, and no limit declares a group floor" s (col c)
         | PolicyRefusal.AttributeMissing(t, p, a, held) ->
@@ -1616,6 +1648,8 @@ module Policy =
             Admitted: (ColumnRef * GrantLevel) list
             /// Its grouping steps that need a floor, by its own step.
             Floors: Map<int, string list * Agg list * (string * ColumnRef list) list>
+            /// The flow reaching each step of the operand's pipeline.
+            PreFlows: Flow list
         }
 
     /// Every grouped operand `pipeline` joins, in join order, each walked against the grants over its
@@ -1656,7 +1690,7 @@ module Policy =
                     | Some(node, spec) ->
                         walkGrants mark model Map.empty subject (tableFlow mark node spec) o.Pipeline
                         |> Result.mapError (atJoin at)
-                        |> Result.map (fun (out, admitted, floors, _) ->
+                        |> Result.map (fun (out, admitted, floors, preFlows) ->
                             seen
                             @ [ { Operand = o
                                   At = at
@@ -1664,7 +1698,8 @@ module Policy =
                                   Spec = spec
                                   Out = out
                                   Admitted = admitted
-                                  Floors = floors } ])))
+                                  Floors = floors
+                                  PreFlows = preFlows } ])))
             (Ok [])
 
     /// The column authorisation, the first half of admission: grants held, the pipeline against the
@@ -1740,18 +1775,213 @@ module Policy =
         authorise (Some mark) model subject [] source pipeline
         |> Result.map (fun (_, admitted, _, _, _) -> admitted)
 
-    /// Decide what `subject` may read of `pipeline` over `source`, against `model`, its joins bringing in
-    /// `operands` by name (DECISIONS.md D16). `Ok` is the admitted pipeline with every rule applied;
-    /// `Error` the first refusal, in this order: grants held, the pipeline and its operands against the
-    /// model, the column grants step by step (an operand's at the join that brings it in) and then the
-    /// result, the group floor, the row policies, the cost limits.
-    ///
-    /// A grouped operand is rewritten as a pipeline is: its table's row policies become its first
-    /// steps, before its grouping, recorded as `RowPolicyApplied` at the admitted step of the join that
-    /// brings it in; a grouping in it over an aggregate-only column is floored, recorded as
-    /// `GroupFloorApplied` at the written step of that join. Its join counts once against the join
-    /// cap, and its groupings are held to the grouping-column cap at that join.
-    let admitWith
+    // ---- Two-Tier SafeAggregate normal form and single-query differencing closure (DECISIONS.md D29) ----
+
+    type private SafeStage =
+        | PreGroup
+        | PostGroup
+        | Projected
+        | Sorted
+        | Limited
+
+    let private isRestrictedLevel (lvl: GrantLevel) =
+        lvl = GrantLevel.Aggregate || lvl = GrantLevel.Keyed
+
+    let private linHasRestricted (subject: Subject) (l: Lin) : bool =
+        (l.Raw + l.Agg + l.Tested + l.Picked)
+        |> Set.exists (fun c ->
+            match level subject.Grants c.Classification with
+            | Some lvl -> isRestrictedLevel lvl
+            | None -> false)
+
+    let private checkSafePipeline
+        (subject: Subject)
+        (allAggregatedInOperands: bool)
+        (flows: Flow list)
+        (pipeline: Transform list)
+        : Result<unit, PolicyRefusal> =
+        let fail step reason =
+            Error(PolicyRefusal.NonSafeAggregate(step, reason))
+
+        List.zip flows (pipeline |> List.indexed |> List.map (fun (i, s) -> i + 1, s))
+        |> List.fold
+            (fun acc (flow, (stepNum, step)) ->
+                acc
+                |> Result.bind (fun stage ->
+                    match step with
+                    | Filter _ ->
+                        match stage with
+                        | PreGroup -> Ok PreGroup
+                        | PostGroup -> Ok PostGroup
+                        | Projected
+                        | Sorted
+                        | Limited ->
+                            fail stepNum "Filter may not follow Project, Sort, or Limit in SafeAggregate normal form"
+                    | Join _ ->
+                        match stage with
+                        | PreGroup -> Ok PreGroup
+                        | PostGroup
+                        | Projected
+                        | Sorted
+                        | Limited -> fail stepNum "Join may not follow GroupBy in SafeAggregate normal form"
+                    | Project _ ->
+                        match stage with
+                        | PreGroup -> Ok PreGroup
+                        | PostGroup
+                        | Projected -> Ok Projected
+                        | Sorted
+                        | Limited -> fail stepNum "Project may not follow Sort or Limit in SafeAggregate normal form"
+                    | Derive(_, e) ->
+                        match stage with
+                        | PreGroup ->
+                            exprLins (PolicySite.Step stepNum) flow false e
+                            |> Result.bind (fun ls ->
+                                if ls |> List.exists (linHasRestricted subject) then
+                                    fail
+                                        stepNum
+                                        "pre-GroupBy Derive over Aggregate or Keyed columns is forbidden in ad hoc SafeAggregate queries"
+                                else
+                                    Ok PreGroup)
+                        | PostGroup
+                        | Projected
+                        | Sorted
+                        | Limited ->
+                            fail stepNum "post-GroupBy Derive is outside the closed SafeAggregate normal form"
+                    | GroupBy _ ->
+                        match stage with
+                        | PreGroup -> Ok PostGroup
+                        | PostGroup
+                        | Projected
+                        | Sorted
+                        | Limited ->
+                            fail
+                                stepNum
+                                "multi-stage GroupBy over Aggregate or Keyed columns is forbidden in ad hoc SafeAggregate queries"
+                    | Sort _ ->
+                        match stage with
+                        | PreGroup when allAggregatedInOperands -> Ok Sorted
+                        | PostGroup
+                        | Projected -> Ok Sorted
+                        | PreGroup -> fail stepNum "Sort must follow GroupBy in SafeAggregate normal form"
+                        | Sorted
+                        | Limited -> fail stepNum "Sort may not follow Sort or Limit in SafeAggregate normal form"
+                    | Limit _ ->
+                        match stage with
+                        | PreGroup when allAggregatedInOperands -> Ok Limited
+                        | PostGroup
+                        | Projected
+                        | Sorted -> Ok Limited
+                        | PreGroup -> fail stepNum "Limit must follow GroupBy in SafeAggregate normal form"
+                        | Limited -> fail stepNum "a second Limit is outside the closed SafeAggregate normal form"
+                    | Window _
+                    | Pivot _
+                    | Unpivot _
+                    | Distinct
+                    | Union _
+                    | Intersect _
+                    | Except _
+                    | Define _
+                    | Fit _
+                    | Predict _
+                    | KMeans _
+                    | Bootstrap _ ->
+                        fail
+                            stepNum
+                            "step is outside the closed SafeAggregate normal form for ad hoc queries over Aggregate or Keyed columns"))
+            (Ok PreGroup)
+        |> Result.map ignore
+
+    let private checkSafeAggregate
+        (mode: AdmitMode)
+        (subject: Subject)
+        (admitted: (ColumnRef * GrantLevel) list)
+        (joined: Joined list)
+        (flows: Flow list)
+        (pipeline: Transform list)
+        : Result<unit, PolicyRefusal> =
+        match mode with
+        | AdmitMode.RegisteredTemplate -> Ok()
+        | AdmitMode.AdHoc ->
+            let hasRestricted = admitted |> List.exists (snd >> isRestrictedLevel)
+
+            if not hasRestricted then
+                Ok()
+            else
+                let checkOperands =
+                    joined
+                    |> List.fold
+                        (fun acc j ->
+                            acc
+                            |> Result.bind (fun () ->
+                                if j.Admitted |> List.exists (snd >> isRestrictedLevel) then
+                                    checkSafePipeline subject false j.PreFlows j.Operand.Pipeline
+                                    |> Result.mapError (function
+                                        | PolicyRefusal.NonSafeAggregate(_, why) ->
+                                            PolicyRefusal.NonSafeAggregate(j.At, why)
+                                        | other -> other)
+                                else
+                                    Ok()))
+                        (Ok())
+
+                let allAggregatedInOperands =
+                    not (List.isEmpty joined)
+                    && not (
+                        pipeline
+                        |> List.exists (function
+                            | GroupBy _ -> true
+                            | _ -> false)
+                    )
+
+                checkOperands
+                |> Result.bind (fun () -> checkSafePipeline subject allAggregatedInOperands flows pipeline)
+
+    let private checkDifferencing
+        (floor: int option)
+        (floors: Map<int, string list * Agg list * (string * ColumnRef list) list>)
+        (joined: Joined list)
+        : Result<unit, PolicyRefusal> =
+        match floor with
+        | Some f when f > 1 ->
+            let firstIn (at: int -> int) (fs: Map<int, string list * Agg list * (string * ColumnRef list) list>) =
+                fs
+                |> Map.toList
+                |> List.tryPick (fun (step, (_, _, needs)) ->
+                    if List.length needs > 1 then
+                        let cols = needs |> List.map fst
+
+                        Some(
+                            PolicyRefusal.DifferencingRisk(
+                                at step,
+                                cols,
+                                sprintf
+                                    "GroupBy aggregates %d distinct classified inputs (%s) under MinGroupSize = %d, allowing single-query two-aggregate differencing"
+                                    (List.length cols)
+                                    (listed cols)
+                                    f
+                            )
+                        )
+                    else
+                        None)
+
+            match
+                firstIn id floors
+                |> Option.orElse (joined |> List.tryPick (fun j -> firstIn (fun _ -> j.At) j.Floors))
+            with
+            | Some r -> Error r
+            | None -> Ok()
+        | Some _
+        | None -> Ok()
+
+    /// Decide what `subject` may read of `pipeline` over `source`, against `model`, under `mode`
+    /// (`AdmitMode.RegisteredTemplate` for Tier 1 registered templates; `AdmitMode.AdHoc` for Tier 2
+    /// ad hoc queries, DECISIONS.md D29), its joins bringing in `operands` by name (DECISIONS.md D16).
+    /// `Ok` is the admitted pipeline with every rule applied; `Error` the first refusal, in this order:
+    /// grants held, the pipeline and its operands against the model, the column grants step by step
+    /// (an operand's at the join that brings it in) and then the result, `SafeAggregate` normal form
+    /// (Tier 2 `AdHoc` over `Aggregate`/`Keyed` columns), the group floor, single-query differencing
+    /// closure (`MinGroupSize > 1`), the row policies, the cost limits.
+    let admitWithMode
+        (mode: AdmitMode)
         (model: ModelNode)
         (subject: Subject)
         (operands: Operand list)
@@ -1760,147 +1990,175 @@ module Policy =
         : Result<Admitted, PolicyRefusal> =
         authorise None model subject operands source pipeline
         |> Result.bind (fun ((sourceNode, sourceSpec), admitted, floors, joined, flows) ->
-            let brought =
-                pipeline
-                |> List.choose Reads.operandOf
-                |> List.choose (fun s ->
-                    match s with
-                    | Ref n -> Model.tryTable n model
-                    | Embedded _ -> None)
+            checkSafeAggregate mode subject admitted joined flows pipeline
+            |> Result.bind (fun () ->
+                let brought =
+                    pipeline
+                    |> List.choose Reads.operandOf
+                    |> List.choose (fun s ->
+                        match s with
+                        | Ref n -> Model.tryTable n model
+                        | Embedded _ -> None)
 
-            let tables =
-                ((sourceNode, sourceSpec) :: brought)
-                @ (joined |> List.map (fun j -> j.Node, j.Spec))
-                |> List.distinctBy (fun (n, _) -> n.Id)
+                let tables =
+                    ((sourceNode, sourceSpec) :: brought)
+                    @ (joined |> List.map (fun j -> j.Node, j.Spec))
+                    |> List.distinctBy (fun (n, _) -> n.Id)
 
-            let operandKeys =
-                joined
-                |> List.collect (fun j -> j.Operand.Pipeline |> List.map (fun s -> j.At, groupKeys s))
-
-            let costVerdict, floor = cost model tables pipeline operandKeys
-
-            let needing (at: int -> int) (fs: Map<int, string list * Agg list * (string * ColumnRef list) list>) =
-                fs
-                |> Map.toList
-                |> List.tryPick (fun (step, (_, _, needs)) ->
-                    needs |> List.collect snd |> List.tryHead |> Option.map (fun c -> at step, c))
-
-            let first =
-                needing id floors
-                |> Option.orElse (joined |> List.tryPick (fun j -> needing (fun _ -> j.At) j.Floors))
-
-            (match floor, first with
-             | None, Some(step, c) -> Error(PolicyRefusal.FloorUndeclared(step, c))
-             | None, None
-             | Some _, _ -> Ok(admitted, floors))
-            |> Result.bind (fun (admitted, floors) ->
-                bound subject sourceSpec sourceNode
-                |> Result.bind (fun heads ->
+                let operandKeys =
                     joined
-                    |> List.fold
-                        (fun acc j ->
-                            acc
-                            |> Result.bind (fun xs ->
-                                bound subject j.Spec j.Node |> Result.map (fun h -> xs @ [ j, h ])))
-                        (Ok [])
-                    |> Result.map (fun operandHeads -> heads, operandHeads))
-                |> Result.bind (fun (heads, operandHeads) ->
-                    List.zip flows (pipeline |> List.indexed |> List.map (fun (i, s) -> i + 1, s))
-                    |> List.fold
-                        (fun acc (flow, st) ->
-                            acc
-                            |> Result.bind (fun xs ->
-                                afterStep model subject flow st |> Result.map (fun a -> xs @ [ a ])))
-                        (Ok [])
-                    |> Result.map (fun after -> admitted, floors, heads, operandHeads, after)))
-            |> Result.bind (fun (admitted, floors, heads, operandHeads, after) ->
-                costVerdict
-                |> Result.map (fun (rows, joins, keys, limits) ->
-                    let headSteps = heads |> List.map (fun (_, p) -> Filter p)
+                    |> List.collect (fun j -> j.Operand.Pipeline |> List.map (fun s -> j.At, groupKeys s))
 
-                    let headRules =
-                        heads
-                        |> List.mapi (fun i (p, pred) ->
-                            PolicyRule.RowPolicyApplied(sourceSpec.Name, p, i + 1, pred))
+                let costVerdict, floor = cost model tables pipeline operandKeys
 
-                    let flooredBy (f: int) (fs: Map<int, string list * Agg list * (string * ColumnRef list) list>) =
-                        List.indexed
-                        >> List.collect (fun (i, step) ->
-                            match Map.tryFind (i + 1) fs with
-                            | Some(keys, aggs, needs) -> floored f keys aggs needs
-                            | None -> [ step ])
+                let needing (at: int -> int) (fs: Map<int, string list * Agg list * (string * ColumnRef list) list>) =
+                    fs
+                    |> Map.toList
+                    |> List.tryPick (fun (step, (_, _, needs)) ->
+                        needs |> List.collect snd |> List.tryHead |> Option.map (fun c -> at step, c))
 
-                    let floorRule (at: int) (f: int) (needs: (string * ColumnRef list) list) =
-                        PolicyRule.GroupFloorApplied(at, f, needs |> List.collect snd |> List.distinct)
+                let first =
+                    needing id floors
+                    |> Option.orElse (joined |> List.tryPick (fun j -> needing (fun _ -> j.At) j.Floors))
 
-                    // the admitted pipeline, its rules, and each written step's admitted position
-                    let steps, rules, positions =
-                        List.zip (pipeline |> List.indexed) after
+                (match floor, first with
+                 | None, Some(step, c) -> Error(PolicyRefusal.FloorUndeclared(step, c))
+                 | None, None
+                 | Some _, _ -> Ok(admitted, floors))
+                |> Result.bind (fun (admitted, floors) ->
+                    checkDifferencing floor floors joined |> Result.map (fun () -> admitted, floors))
+                |> Result.bind (fun (admitted, floors) ->
+                    bound subject sourceSpec sourceNode
+                    |> Result.bind (fun heads ->
+                        joined
                         |> List.fold
-                            (fun
-                                (steps: Transform list, rules: PolicyRule list, positions: Map<int, int>)
-                                ((i, step), policies) ->
-                                let positions = Map.add (i + 1) (List.length steps + 1) positions
+                            (fun acc j ->
+                                acc
+                                |> Result.bind (fun xs ->
+                                    bound subject j.Spec j.Node |> Result.map (fun h -> xs @ [ j, h ])))
+                            (Ok [])
+                        |> Result.map (fun operandHeads -> heads, operandHeads))
+                    |> Result.bind (fun (heads, operandHeads) ->
+                        List.zip flows (pipeline |> List.indexed |> List.map (fun (i, s) -> i + 1, s))
+                        |> List.fold
+                            (fun acc (flow, st) ->
+                                acc
+                                |> Result.bind (fun xs ->
+                                    afterStep model subject flow st |> Result.map (fun a -> xs @ [ a ])))
+                            (Ok [])
+                        |> Result.map (fun after -> admitted, floors, heads, operandHeads, after)))
+                |> Result.bind (fun (admitted, floors, heads, operandHeads, after) ->
+                    costVerdict
+                    |> Result.map (fun (rows, joins, keys, limits) ->
+                        let headSteps = heads |> List.map (fun (_, p) -> Filter p)
 
-                                let written, floorRules =
-                                    match Map.tryFind (i + 1) floors, limits.MinGroupSize with
-                                    | Some(keys, aggs, needs), Some f ->
-                                        floored f keys aggs needs, [ floorRule (i + 1) f needs ]
-                                    | Some _, None
-                                    | None, _ -> [ step ], []
+                        let headRules =
+                            heads
+                            |> List.mapi (fun i (p, pred) ->
+                                PolicyRule.RowPolicyApplied(sourceSpec.Name, p, i + 1, pred))
 
-                                let steps = steps @ written
+                        let flooredBy
+                            (f: int)
+                            (fs: Map<int, string list * Agg list * (string * ColumnRef list) list>)
+                            =
+                            List.indexed
+                            >> List.collect (fun (i, step) ->
+                                match Map.tryFind (i + 1) fs with
+                                | Some(keys, aggs, needs) -> floored f keys aggs needs
+                                | None -> [ step ])
 
-                                let policyRules =
-                                    policies
-                                    |> List.mapi (fun j (t, p, pred) ->
-                                        PolicyRule.RowPolicyApplied(t, p, List.length steps + j + 1, pred))
+                        let floorRule (at: int) (f: int) (needs: (string * ColumnRef list) list) =
+                            PolicyRule.GroupFloorApplied(at, f, needs |> List.collect snd |> List.distinct)
 
-                                steps @ (policies |> List.map (fun (_, _, pred) -> Filter pred)),
-                                rules @ floorRules @ policyRules,
-                                positions)
-                            (headSteps, [], Map.empty)
+                        // the admitted pipeline, its rules, and each written step's admitted position
+                        let steps, rules, positions =
+                            List.zip (pipeline |> List.indexed) after
+                            |> List.fold
+                                (fun
+                                    (steps: Transform list, rules: PolicyRule list, positions: Map<int, int>)
+                                    ((i, step), policies) ->
+                                    let positions = Map.add (i + 1) (List.length steps + 1) positions
 
-                    // each operand rewritten: its row policies first, then its pipeline, floored
-                    let admittedOperands, operandRules =
-                        operandHeads
-                        |> List.map (fun (j, h) ->
-                            let pipeline, flooredRules =
-                                match limits.MinGroupSize with
-                                | Some f ->
-                                    flooredBy f j.Floors j.Operand.Pipeline,
-                                    j.Floors
-                                    |> Map.toList
-                                    |> List.map (fun (_, (_, _, needs)) -> floorRule j.At f needs)
-                                | None -> j.Operand.Pipeline, []
+                                    let written, floorRules =
+                                        match Map.tryFind (i + 1) floors, limits.MinGroupSize with
+                                        | Some(keys, aggs, needs), Some f ->
+                                            floored f keys aggs needs, [ floorRule (i + 1) f needs ]
+                                        | Some _, None
+                                        | None, _ -> [ step ], []
 
-                            let at = Map.tryFind j.At positions |> Option.defaultValue j.At
+                                    let steps = steps @ written
 
-                            { j.Operand with
-                                Pipeline = (h |> List.map (fun (_, p) -> Filter p)) @ pipeline },
-                            (h
-                             |> List.map (fun (p, pred) -> PolicyRule.RowPolicyApplied(j.Spec.Name, p, at, pred)))
-                            @ flooredRules)
-                        |> List.unzip
+                                    let policyRules =
+                                        policies
+                                        |> List.mapi (fun j (t, p, pred) ->
+                                            PolicyRule.RowPolicyApplied(t, p, List.length steps + j + 1, pred))
 
-                    { model = model
-                      source = source
-                      written = pipeline
-                      pipeline = steps
-                      operands = admittedOperands
-                      applied =
-                        [ PolicyRule.ColumnsGranted admitted ]
-                        @ headRules
-                        @ rules
-                        @ List.concat operandRules
-                        @ [ PolicyRule.CostAdmitted(rows, joins, keys, limits) ]
-                      limits = limits
-                      principal = subject.Principal })))
+                                    steps @ (policies |> List.map (fun (_, _, pred) -> Filter pred)),
+                                    rules @ floorRules @ policyRules,
+                                    positions)
+                                (headSteps, [], Map.empty)
 
-    /// Decide what `subject` may read of `pipeline` over `source`, against `model`: `admitWith` with no
-    /// grouped operand. `Ok` is the admitted pipeline with every rule applied; `Error` the first refusal,
-    /// in this order: grants held, the pipeline against the model, the column grants step by step and
-    /// then the result, the group floor, the row policies, the cost limits.
+                        // each operand rewritten: its row policies first, then its pipeline, floored
+                        let admittedOperands, operandRules =
+                            operandHeads
+                            |> List.map (fun (j, h) ->
+                                let pipeline, flooredRules =
+                                    match limits.MinGroupSize with
+                                    | Some f ->
+                                        flooredBy f j.Floors j.Operand.Pipeline,
+                                        j.Floors
+                                        |> Map.toList
+                                        |> List.map (fun (_, (_, _, needs)) -> floorRule j.At f needs)
+                                    | None -> j.Operand.Pipeline, []
+
+                                let at = Map.tryFind j.At positions |> Option.defaultValue j.At
+
+                                { j.Operand with
+                                    Pipeline = (h |> List.map (fun (_, p) -> Filter p)) @ pipeline },
+                                (h
+                                 |> List.map (fun (p, pred) ->
+                                     PolicyRule.RowPolicyApplied(j.Spec.Name, p, at, pred)))
+                                @ flooredRules)
+                            |> List.unzip
+
+                        { model = model
+                          source = source
+                          written = pipeline
+                          pipeline = steps
+                          operands = admittedOperands
+                          applied =
+                            [ PolicyRule.ColumnsGranted admitted ]
+                            @ headRules
+                            @ rules
+                            @ List.concat operandRules
+                            @ [ PolicyRule.CostAdmitted(rows, joins, keys, limits) ]
+                          limits = limits
+                          principal = subject.Principal }))))
+
+    /// Decide what `subject` may read of `pipeline` over `source`, against `model`, under `mode`
+    /// (`admitWithMode` with no grouped operand).
+    let admitMode
+        (mode: AdmitMode)
+        (model: ModelNode)
+        (subject: Subject)
+        (source: DataSource)
+        (pipeline: Transform list)
+        : Result<Admitted, PolicyRefusal> =
+        admitWithMode mode model subject [] source pipeline
+
+    /// Decide what `subject` may read of an ad hoc `pipeline` over `source`, against `model`, its joins
+    /// bringing in `operands` by name (`admitWithMode AdmitMode.AdHoc`, fail-closed Tier 2 default).
+    let admitWith
+        (model: ModelNode)
+        (subject: Subject)
+        (operands: Operand list)
+        (source: DataSource)
+        (pipeline: Transform list)
+        : Result<Admitted, PolicyRefusal> =
+        admitWithMode AdmitMode.AdHoc model subject operands source pipeline
+
+    /// Decide what `subject` may read of an ad hoc `pipeline` over `source`, against `model`:
+    /// `admitWith` with no grouped operand (fail-closed Tier 2 default).
     let admit
         (model: ModelNode)
         (subject: Subject)
@@ -1908,3 +2166,163 @@ module Policy =
         (pipeline: Transform list)
         : Result<Admitted, PolicyRefusal> =
         admitWith model subject [] source pipeline
+
+/// Why a Tier 1 `PipelineQuery` template was refused at registration time (DECISIONS.md D29).
+[<RequireQualifiedAccess>]
+type TemplateRegistrationError =
+    /// `PipelineQuery.check` or `PipelineQueryRegistry.register` refused the query declaration,
+    /// result schema, or parameter declarations.
+    | PipelineQuery of PipelineQueryError
+    /// A source declared in `PipelineQuery.Sources` is unknown to the `DatasetModel` or its
+    /// schema disagrees with the model's declared table schema.
+    | SourceSchemaMismatch of table: string * reason: string
+    /// `PipelineCheck.checkWith` refused the template's pipeline against the `DatasetModel`.
+    | ModelCheck of PipelineRefusal
+
+/// Why dispatching a Tier 1 registered template failed at runtime (DECISIONS.md D29).
+[<RequireQualifiedAccess>]
+type TemplateDispatchError =
+    /// `PipelineQueryRegistry.dispatch` refused the template id or runtime parameter bindings.
+    | Query of QueryError
+    /// Policy admission (`AdmitMode.RegisteredTemplate`) refused the bound template for this subject.
+    | Policy of PolicyRefusal
+
+/// A registry of Tier 1 `PipelineQuery` templates bound to a `DatasetModel` (DECISIONS.md D29).
+/// Every template in a `TemplateRegistry` passed `PipelineQuery.check`, source-schema agreement
+/// with the model, and `PipelineCheck.checkWith` at registration time. Runtime callers identify a
+/// template by id and supply only typed parameter `Cell` values — never an arbitrary pipeline.
+type TemplateRegistry =
+    private
+        { model: ModelNode
+          registry: PipelineQueryRegistry
+          operands: Map<string, Operand list> }
+
+/// Tier 1 registered template registration and parameter-substituted dispatch (`Fuaran.Compute.PipelineQuery`).
+[<RequireQualifiedAccess>]
+module TemplateRegistry =
+
+    /// An empty Tier 1 template registry bound to `model`.
+    let empty (model: ModelNode) : TemplateRegistry =
+        { model = model
+          registry = PipelineQueryRegistry.empty
+          operands = Map.empty }
+
+    /// The `DatasetModel` this registry is bound to.
+    let model (r: TemplateRegistry) : ModelNode = r.model
+
+    /// The underlying `PipelineQueryRegistry` of validated templates.
+    let underlying (r: TemplateRegistry) : PipelineQueryRegistry = r.registry
+
+    /// Find a registered template by id.
+    let tryFind (id: string) (r: TemplateRegistry) : PipelineQuery option =
+        PipelineQueryRegistry.tryFind id r.registry
+
+    /// Enumerate every registered template in id order.
+    let enumerate (r: TemplateRegistry) : PipelineQuery list =
+        PipelineQueryRegistry.enumerate r.registry
+
+    /// Register a `PipelineQuery` template with optional grouped `operands`. Validates `pq` via
+    /// `PipelineQuery.check`, verifies every non-operand source schema in `pq.Sources` agrees with
+    /// `r.model`, validates the pipeline against `r.model` via `PipelineCheck.checkWith`, and adds
+    /// `pq` to the underlying `PipelineQueryRegistry`.
+    let registerWith
+        (operands: Operand list)
+        (pq: PipelineQuery)
+        (r: TemplateRegistry)
+        : Result<TemplateRegistry, TemplateRegistrationError> =
+        let modelSchemas = Model.schemas r.model
+        let operandNames = operands |> List.map _.Name |> Set.ofList
+
+        let checkSources =
+            pq.Sources
+            |> Map.toList
+            |> List.fold
+                (fun acc (name, declared) ->
+                    acc
+                    |> Result.bind (fun () ->
+                        if Set.contains name operandNames then
+                            Ok()
+                        else
+                            match Map.tryFind name modelSchemas with
+                            | None ->
+                                Error(
+                                    TemplateRegistrationError.SourceSchemaMismatch(
+                                        name,
+                                        "table is not declared in the DatasetModel"
+                                    )
+                                )
+                            | Some expected when expected <> declared ->
+                                Error(
+                                    TemplateRegistrationError.SourceSchemaMismatch(
+                                        name,
+                                        "declared PipelineQuery source schema disagrees with the DatasetModel table schema"
+                                    )
+                                )
+                            | Some _ -> Ok()))
+                (Ok())
+
+        PipelineQuery.check pq
+        |> Result.mapError TemplateRegistrationError.PipelineQuery
+        |> Result.bind (fun () -> checkSources)
+        |> Result.bind (fun () ->
+            PipelineCheck.checkWith r.model operands pq.Query.Source pq.Pipeline
+            |> Result.mapError TemplateRegistrationError.ModelCheck)
+        |> Result.bind (fun _ ->
+            PipelineQueryRegistry.register pq r.registry
+            |> Result.mapError TemplateRegistrationError.PipelineQuery
+            |> Result.map (fun reg ->
+                { r with
+                    registry = reg
+                    operands = Map.add pq.Query.Id operands r.operands }))
+
+    /// Register a `PipelineQuery` template with no grouped operands.
+    let register (pq: PipelineQuery) (r: TemplateRegistry) : Result<TemplateRegistry, TemplateRegistrationError> =
+        registerWith [] pq r
+
+    /// Validate runtime parameter `Cell` bindings through `PipelineQueryRegistry.dispatch`
+    /// (substituting them via `PipelineQuery.substitute`) and admit the bound pipeline under
+    /// `AdmitMode.RegisteredTemplate` for `subject`.
+    let admit
+        (r: TemplateRegistry)
+        (id: string)
+        (subject: Subject)
+        (args: (string * Cell) list)
+        : Result<Admitted, TemplateDispatchError> =
+        let mutable verdict: Result<Admitted, PolicyRefusal> option = None
+        let ops = Map.tryFind id r.operands |> Option.defaultValue []
+
+        match
+            PipelineQueryRegistry.dispatch r.registry id args (fun boundPq ->
+                verdict <-
+                    Some(
+                        Policy.admitWithMode
+                            AdmitMode.RegisteredTemplate
+                            r.model
+                            subject
+                            ops
+                            boundPq.Query.Source
+                            boundPq.Pipeline
+                    )
+
+                Deferred.Pending)
+        with
+        | Error qe -> Error(TemplateDispatchError.Query qe)
+        | Ok _ ->
+            match verdict with
+            | Some(Ok admitted) -> Ok admitted
+            | Some(Error refusal) -> Error(TemplateDispatchError.Policy refusal)
+            | None ->
+                Error(
+                    TemplateDispatchError.Query(QueryError.ExecutionFailed(id, [ "template dispatch did not resolve" ]))
+                )
+
+    /// Admit a Tier 1 registered template with runtime `args` via `PipelineQueryRegistry.dispatch`
+    /// and execute the admitted pipeline through `execute`.
+    let dispatch
+        (r: TemplateRegistry)
+        (id: string)
+        (subject: Subject)
+        (args: (string * Cell) list)
+        (execute: Admitted -> Deferred<QueryResult>)
+        : Result<Deferred<QueryResult>, TemplateDispatchError> =
+        admit r id subject args |> Result.map execute

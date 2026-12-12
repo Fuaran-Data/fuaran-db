@@ -22,6 +22,50 @@ type RunFailure =
     /// A table carried a value with no canonical text (a non-finite float).
     | Unencodable of message: string
 
+/// The composite key identifying a subject's ad hoc aggregate query budget scope against a
+/// specific dataset model and source snapshot (DECISIONS.md D29).
+type QueryBudgetKey =
+    {
+        /// The subject principal being accounted for.
+        Subject: string
+        /// The canonical hash of the `DatasetModel` (`SessionHash.model`).
+        DatasetModelHash: string
+        /// Canonical digest of the latest source fingerprint recorded in the session for the
+        /// queried table's source, or `""` when no fingerprint has been recorded yet.
+        SourceFingerprint: string
+    }
+
+/// A typed refusal returned by an `IQueryBudgetLedger` when a subject's ad hoc aggregate query
+/// budget is exhausted or denied by host policy (DECISIONS.md D29).
+type QueryBudgetRefusal =
+    {
+        /// Stable refusal code (e.g., `"DB-BUDGET-EXHAUSTED"`).
+        Code: string
+        /// Human-readable reason for the refusal.
+        Reason: string
+    }
+
+/// Optional host-side query budget accounting seam (DECISIONS.md D29): keyed by
+/// `(subject, datasetModelHash, sourceFingerprint)` so custodian and federated hosts can account
+/// for repeated ad hoc aggregate queries without making false differential-privacy claims.
+///
+/// This seam is an operational query-accounting hook (count/rate/cost caps decided by the host);
+/// it does not claim formal epsilon-delta differential privacy or inject noise.
+type IQueryBudgetLedger =
+    /// Attempt to debit one ad hoc aggregate query for `key` (for request `requestId` reading
+    /// `table`). Returns `Ok ()` to admit the query or `Error refusal` to refuse it before execution.
+    abstract member TryConsume:
+        key: QueryBudgetKey * requestId: string * table: string -> Result<unit, QueryBudgetRefusal>
+
+/// Why a budgeted session request was refused: either by `Policy` or by the host's
+/// `IQueryBudgetLedger` (DECISIONS.md D29).
+[<RequireQualifiedAccess>]
+type RequestRefusal =
+    /// Refused by `Policy.admitWithMode`.
+    | Policy of PolicyRefusal
+    /// Refused by the attached `IQueryBudgetLedger` for an ad hoc aggregate/keyed query.
+    | Budget of QueryBudgetRefusal
+
 /// A recording session: the record, its folded state, and what the host holds beside it and never
 /// publishes — the model, the dialect, the secret results are committed under, the true fingerprint
 /// readings, and each request's admitted pipeline and lowering. Built only through `Session`.
@@ -35,7 +79,8 @@ type Session =
           secret: string
           truth: Map<string, FingerprintReading>
           admitted: Map<string, Admitted>
-          lowered: Map<string, Lowered> }
+          lowered: Map<string, Lowered>
+          budgetLedger: IQueryBudgetLedger option }
 
     /// The record, oldest first.
     member s.Records = s.records
@@ -170,7 +215,8 @@ module Session =
               secret = secret
               truth = Map.empty
               admitted = Map.empty
-              lowered = Map.empty }
+              lowered = Map.empty
+              budgetLedger = None }
             [ opened ]
 
     /// Record a source's reported schema and its drift verdict against the model.
@@ -192,15 +238,74 @@ module Session =
               Pipeline = pipeline
               Redacted = redacted })
 
-    /// Receive a pipeline over `table` for `subject`, its joins bringing in `operands` by name
-    /// (DECISIONS.md D16, D17), and decide it: `Policy.admitWith` runs, and the record gains the
-    /// pipeline, the operands its joins name and the verdict. An admitted request's record holds each
-    /// operand as written and as rewritten, and its reads and rules cover what its operands read.
-    /// The pipelines and the rules are recorded with their literals withheld unless every
-    /// classification the request reads is recordable; a refused request's reads are unknown, so its
-    /// pipeline and its operands are always recorded withheld. An operand no join names is not part
-    /// of the request, and is not recorded.
-    let requestWith
+    /// Attach an optional host-side `IQueryBudgetLedger` to `s` (DECISIONS.md D29). Used by
+    /// `Session.requestWithLedger` to account for admitted ad hoc queries over `Aggregate`/`Keyed`
+    /// columns.
+    let withBudgetLedger (ledger: IQueryBudgetLedger) (s: Session) : Session = { s with budgetLedger = Some ledger }
+
+    let private sourceIdForTable (table: string) (model: ModelNode) : string option =
+        ModelNode.preorder model
+        |> List.tryPick (fun n ->
+            match n.Kind with
+            | NodeKind.Source _ ->
+                if
+                    n.Children
+                    |> List.exists (fun c ->
+                        match c.Kind with
+                        | NodeKind.Table t -> t.Name = table
+                        | _ -> false)
+                then
+                    Some n.Id
+                else
+                    None
+            | _ -> None)
+
+    let private readingFingerprint (reading: FingerprintReading) : string =
+        match reading with
+        | FingerprintReading.Counter pos -> SessionHash.digest (Hash.canonicalFields [ "fp/counter/1"; pos ])
+        | FingerprintReading.Tables ts ->
+            let fields =
+                ts
+                |> List.sortBy _.Table
+                |> List.collect (fun t -> [ t.Table; string t.Rows; sprintf "%A" t.MaxChange ])
+
+            SessionHash.digest (Hash.canonicalFields ("fp/tables/1" :: fields))
+        | FingerprintReading.File f ->
+            SessionHash.digest (
+                Hash.canonicalFields
+                    [ "fp/file/1"
+                      string f.Size
+                      string f.ModifiedUtcTicks
+                      f.ContentHash |> Option.defaultValue "" ]
+            )
+
+    /// Compute the composite `QueryBudgetKey` `(subject, datasetModelHash, sourceFingerprint)` for
+    /// `subject` reading `table` in session `s` (DECISIONS.md D29).
+    let budgetKey (subject: Subject) (table: string) (s: Session) : QueryBudgetKey =
+        let fp =
+            sourceIdForTable table s.model
+            |> Option.bind (fun srcId -> Map.tryFind srcId s.truth)
+            |> Option.map readingFingerprint
+            |> Option.defaultValue ""
+
+        { Subject = subject.Principal
+          DatasetModelHash = (header s).ModelHash
+          SourceFingerprint = fp }
+
+    let private readsRestricted (admitted: Admitted) : bool =
+        admitted.Applied
+        |> List.exists (function
+            | PolicyRule.ColumnsGranted cols ->
+                cols
+                |> List.exists (fun (_, lvl) -> lvl = GrantLevel.Aggregate || lvl = GrantLevel.Keyed)
+            | _ -> false)
+
+    /// Receive a pipeline over `table` for `subject` under `mode` (`AdmitMode.RegisteredTemplate` or
+    /// `AdmitMode.AdHoc`), its joins bringing in `operands` by name, and enforce any attached
+    /// `IQueryBudgetLedger` for admitted `AdHoc` queries reading `Aggregate` or `Keyed` columns
+    /// (DECISIONS.md D29). Registered templates and `RowLevel`-only queries do not debit the ledger.
+    let requestWithLedger
+        (mode: AdmitMode)
         (id: string)
         (subject: Subject)
         (table: string)
@@ -208,9 +313,11 @@ module Session =
         (pipeline: Transform list)
         (at: string)
         (s: Session)
-        : Result<Session * Result<Admitted, PolicyRefusal>, SessionRejection> =
+        : Result<Session * Result<Admitted, RequestRefusal>, SessionRejection> =
         let recordable = (header s).Recordable
-        let verdict = Policy.admitWith s.model subject operands (Ref table) pipeline
+
+        let verdict =
+            Policy.admitWithMode mode s.model subject operands (Ref table) pipeline
 
         let named =
             SessionOps.joined (operands |> List.map _.Name) pipeline
@@ -220,35 +327,6 @@ module Session =
             List.isEmpty (SessionOps.unrecordableReads recordable reads)
 
         match verdict with
-        | Ok admitted ->
-            let reads = Recording.reads s.model admitted.Applied
-            let withhold = not (keep reads)
-
-            let written, writtenRedacted, rules, rewritten, redacted =
-                if withhold then
-                    let w, wn = Recording.redact pipeline
-                    let rw, rn = Recording.redact admitted.Pipeline
-                    let rules, n = Recording.redactRules rn admitted.Applied
-                    w, wn, rules, rw, n
-                else
-                    pipeline, 0, admitted.Applied, admitted.Pipeline, 0
-
-            append
-                s
-                [ SessionOp.Received(id, table, written, writtenRedacted, operandRecords withhold named, at)
-                  SessionOp.Admitted(
-                      id,
-                      subject.Principal,
-                      reads,
-                      rules,
-                      rewritten,
-                      redacted,
-                      operandRecords withhold admitted.Operands
-                  ) ]
-            |> Result.map (fun s' ->
-                { s' with
-                    admitted = Map.add id admitted s'.admitted },
-                verdict)
         | Error refusal ->
             let w, wn = Recording.redact pipeline
 
@@ -256,7 +334,92 @@ module Session =
                 s
                 [ SessionOp.Received(id, table, w, wn, operandRecords true named, at)
                   SessionOp.Refused(id, subject.Principal, Policy.code refusal) ]
-            |> Result.map (fun s' -> s', verdict)
+            |> Result.map (fun s' -> s', Error(RequestRefusal.Policy refusal))
+        | Ok admitted ->
+            let budgetCheck =
+                match mode, s.budgetLedger with
+                | AdmitMode.AdHoc, Some ledger when readsRestricted admitted ->
+                    ledger.TryConsume(budgetKey subject table s, id, table)
+                | _ -> Ok()
+
+            match budgetCheck with
+            | Error budgetRefusal ->
+                let w, wn = Recording.redact pipeline
+
+                append
+                    s
+                    [ SessionOp.Received(id, table, w, wn, operandRecords true named, at)
+                      SessionOp.Refused(id, subject.Principal, budgetRefusal.Code) ]
+                |> Result.map (fun s' -> s', Error(RequestRefusal.Budget budgetRefusal))
+            | Ok() ->
+                let reads = Recording.reads s.model admitted.Applied
+                let withhold = not (keep reads)
+
+                let written, writtenRedacted, rules, rewritten, redacted =
+                    if withhold then
+                        let w, wn = Recording.redact pipeline
+                        let rw, rn = Recording.redact admitted.Pipeline
+                        let rules, n = Recording.redactRules rn admitted.Applied
+                        w, wn, rules, rw, n
+                    else
+                        pipeline, 0, admitted.Applied, admitted.Pipeline, 0
+
+                append
+                    s
+                    [ SessionOp.Received(id, table, written, writtenRedacted, operandRecords withhold named, at)
+                      SessionOp.Admitted(
+                          id,
+                          subject.Principal,
+                          reads,
+                          rules,
+                          rewritten,
+                          redacted,
+                          operandRecords withhold admitted.Operands
+                      ) ]
+                |> Result.map (fun s' ->
+                    { s' with
+                        admitted = Map.add id admitted s'.admitted },
+                    Ok admitted)
+
+    /// Receive a pipeline over `table` for `subject` under `mode`, its joins bringing in `operands`
+    /// by name (DECISIONS.md D16, D17, D29). Does not invoke `IQueryBudgetLedger`; use
+    /// `requestWithLedger` when budget accounting is armed.
+    let requestWithMode
+        (mode: AdmitMode)
+        (id: string)
+        (subject: Subject)
+        (table: string)
+        (operands: Operand list)
+        (pipeline: Transform list)
+        (at: string)
+        (s: Session)
+        : Result<Session * Result<Admitted, PolicyRefusal>, SessionRejection> =
+        let sNoLedger = { s with budgetLedger = None }
+
+        requestWithLedger mode id subject table operands pipeline at sNoLedger
+        |> Result.map (fun (s', r) ->
+            let r' =
+                match r with
+                | Ok a -> Ok a
+                | Error(RequestRefusal.Policy p) -> Error p
+                | Error(RequestRefusal.Budget _) -> invalidOp "unreachable: budget ledger disabled"
+
+            { s' with
+                budgetLedger = s.budgetLedger },
+            r')
+
+    /// Receive a pipeline over `table` for `subject`, its joins bringing in `operands` by name
+    /// (DECISIONS.md D16, D17), and decide it under `AdmitMode.AdHoc`.
+    let requestWith
+        (id: string)
+        (subject: Subject)
+        (table: string)
+        (operands: Operand list)
+        (pipeline: Transform list)
+        (at: string)
+        (s: Session)
+        : Result<Session * Result<Admitted, PolicyRefusal>, SessionRejection> =
+        requestWithMode AdmitMode.AdHoc id subject table operands pipeline at s
 
     /// `requestWith` with no grouped operand: the request 0.2.0 recorded, op for op.
     let request

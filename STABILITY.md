@@ -82,6 +82,18 @@ public feed, names one contract and is never repacked: a change after that point
 
 ## Versions
 
+### 0.8.0
+
+Draft slot opened ahead of tagged `v0.7.0` for the Two-Tier Disclosure Boundary (`SafeAggregate` normal form), Tier 1 `PipelineQuery` template registry, single-query two-aggregate differencing closure, and optional `IQueryBudgetLedger` session seam (Phase 73, DECISIONS.md D29).
+
+- **Breaking — `PolicyRefusal` gains `NonSafeAggregate of step: int * reason: string` and `DifferencingRisk of step: int * columns: string list * reason: string`, and `Policy.codes` gains `"DB-POLICY-SAFE-AGGREGATE"` and `"DB-POLICY-DIFFERENCING"` (Phase 73, DECISIONS.md D29).** Adding cases to the closed union `PolicyRefusal` breaks exhaustive matches written by consumers.
+- **Breaking — Two-Tier admission posture and single-query differencing closure in `Policy.admit` / `Policy.admitWith` (Phase 73, DECISIONS.md D29):**
+  - `Policy.admit` and `Policy.admitWith` now default fail-closed to `AdmitMode.AdHoc` (Tier 2). Ad hoc pipelines reading `Aggregate` or `Keyed` columns are confined to the closed `SafeAggregate` normal form (`Filter -> Join -> GroupBy -> Filter -> Project -> Sort -> Limit`, zero pre-`GroupBy` `Derive` over classified columns, no multi-stage `GroupBy`), refusing non-conforming pipelines with `NonSafeAggregate` (`"DB-POLICY-SAFE-AGGREGATE"`). `RowLevel`-only ad hoc pipelines remain unrestricted.
+  - Whenever `MinGroupSize > 1`, any `GroupBy` aggregating two or more distinct classified input columns is refused fail-closed with `DifferencingRisk` (`"DB-POLICY-DIFFERENCING"`) in both `AdHoc` and `RegisteredTemplate` modes, closing single-query two-aggregate differencing (D21.4). Multiple aggregates over the same classified input column remain admitted.
+- **Additive — `Fuaran.DB` gains `AdmitMode` (`RegisteredTemplate | AdHoc`), `Policy.admitMode`, `Policy.admitWithMode`, `TemplateRegistrationError`, `TemplateDispatchError`, and `TemplateRegistry` (Phase 73, DECISIONS.md D29).** `Fuaran.DB` now references `Fuaran.Compute.PipelineQuery` (`$(FuaranComputeVersion)`), binding Tier 1 registered templates directly to `PipelineQuery` / `PipelineQueryRegistry` with registration-time `PipelineQuery.check` + source-schema + `PipelineCheck.checkWith` validation and runtime `Cell` parameter substitution via `PipelineQueryRegistry.dispatch`.
+- **Additive — `Fuaran.DB.Session` gains `QueryBudgetKey`, `QueryBudgetRefusal`, `IQueryBudgetLedger`, `RequestRefusal`, `Session.withBudgetLedger`, `Session.budgetKey`, `Session.requestWithMode`, and `Session.requestWithLedger` (Phase 73, DECISIONS.md D29).** Optional host-side query budget accounting seam keyed by `(subject, datasetModelHash, sourceFingerprint)` for ad hoc aggregate/keyed queries, with zero external dependencies.
+- **Corpus.** Conformance fixtures under `conformance/` are re-emitted at kit `0.8.0`.
+
 ### 0.7.0
 
 Draft slot opened ahead of `v0.6.1` for breaking policy tightening (Phase 56) and subsequent additive hardening and SQL Server lowering improvements (Phases 57, 94). Tagged `v0.7.0` and published on nuget.org.
