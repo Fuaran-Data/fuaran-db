@@ -12,3 +12,8 @@ obj/
 # OS
 Thumbs.db
 .DS_Store
+
+# Proof kit caches and prover installation (generated, not source)
+proofs/.fstar/
+proofs/.kit/
+proofs/obj/

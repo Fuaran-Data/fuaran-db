@@ -1,0 +1,36 @@
+{
+  "kind": "proofModules",
+  "subject": "Fuaran.DB",
+  "$comment": "The proof leg's roster, in check order. Each entry's `kind` is `extracted` (checked, extracted to proofs/oracle/, diffed) or `proofOnly` (checked only), and `opens` lists the registered modules its code references. Every green CHECK line prints the module's measured seconds beside `budgetSeconds`, and an overshoot is a recorded cost finding, never a red leg.",
+  "seeding": {
+    "rule": "budgetSeconds = max(2 x the slowest observed cold-cache run, minimumBudgetSeconds), rounded up to the next 10s.",
+    "toleranceFactor": 2,
+    "minimumBudgetSeconds": 20
+  },
+  "cachedRead": {
+    "rule": "thresholdSeconds = about twice the slowest cached read measured on the pinned prover; appliesFromFastestSeconds = three times the threshold.",
+    "thresholdSeconds": 1.0,
+    "appliesFromFastestSeconds": 3
+  },
+  "contentionSeeding": {
+    "rule": "threshold = a number above the median ratio of a measured quiet pass on the slowest machine that runs this leg, and at or below the median ratio of contention worth naming.",
+    "threshold": 0.8,
+    "minimumSamples": 3,
+    "minimumSeconds": 5,
+    "quietFactor": "not yet measured: one module cannot contribute the three samples a label needs",
+    "quietPhase": "data#74"
+  },
+  "modules": [
+    {
+      "module": "PolicyNoninterference",
+      "kind": "extracted",
+      "opens": [],
+      "budgetSeconds": 20,
+      "measuredSeconds": 8,
+      "fastestSeconds": 8,
+      "fastestPhase": "data#74",
+      "phase": "data#74",
+      "note": "Concrete Policy Kernel model: GrantLevel diamond lattice and Policy.level precedence, group-size floor noninterference and Keyed-bijection invariance (T1), monotone CostLimits composition (T2), and schema-lineage totality, SafeAggregate normal form, single-query differencing closure, and join column renaming (T3)."
+    }
+  ]
+}

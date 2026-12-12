@@ -54,6 +54,7 @@
     <ProjectReference Include="..\..\src\Fuaran.DB.Dialect.PostgreSql\Fuaran.DB.Dialect.PostgreSql.fsproj" />
     <!-- An executor compiled against the released 0.6.0 provider, handed the source's values (DECISIONS.md D25). -->
     <ProjectReference Include="..\Fuaran.DB.Tests.Released\Fuaran.DB.Tests.Released.fsproj" />
+    <ProjectReference Include="..\..\proofs\oracle\Custard.fsproj" />
   </ItemGroup>
 
 </Project>

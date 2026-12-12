@@ -1,0 +1,298 @@
+{
+  "kind": "proofs",
+  "subject": "Fuaran.DB",
+  "$comment": "The repository's claims ladder as data: what is PROVED in proofs/PolicyNoninterference.fst, what is TESTED by Proofs.Oracle and Proofs.Ladder in tests/Fuaran.DB.Tests/PolicyTests.fs, what is ASSUMED at the model-to-host boundary, and what is POLICY in DECISIONS.md. Held to the tree by Proofs.Ladder alongside a go-red mutation fixture per clause.",
+  "claims": [
+    {
+      "id": "grant-level-diamond-lattice-and-precedence",
+      "level": "proved",
+      "statement": "Policy.level resolves a subject's grant classification by exact precedence RowLevel > Keyed > Aggregate > None, independent of grant declaration order. Under grant_covers, None is bottom and RowLevel is top, while Aggregate and Keyed are mutually incomparable: Aggregate admits Min/Max/Median returned results and refuses Use.Key, whereas Keyed admits Use.Key and refuses returning Min/Max/Median. use_admitted_col is monotone across all covering pairs.",
+      "boundary": "About the model's Grant list resolution and column-use admissibility predicate. Mapping AST transforms and expressions to column-use flags and Refusal messages is tested against Policy.admit and ModelProjection rather than proved over F# syntax trees (model-bridge-host-types).",
+      "phase": "data#74",
+      "evidence": {
+        "theorem": "grant_covers_partial_order",
+        "supporting": [
+          "resolve_level_sound_complete",
+          "resolve_level_precedence_member",
+          "resolve_level_precedence",
+          "grant_covers_diamond_incomparable",
+          "use_monotone_in_covers",
+          "keyed_vs_aggregate_separation"
+        ],
+        "model": "proofs/PolicyNoninterference.fst",
+        "prover": "proofs/proofs-kit.json"
+      }
+    },
+    {
+      "id": "cost-limits-monotone-and-order-invariant",
+      "level": "proved",
+      "statement": "Combining LimitSpec declarations takes the minimum positive upper bound for MaxRows, TimeoutSeconds, MaxJoins, and MaxGroupKeys and the maximum lower bound for MinGroupSize. combine_limits is invariant to declaration permutations, and prepending any further LimitSpec monotonically tightens CostLimits and shrinks or preserves cost_admitted whenever existing declarations already declare MaxJoins/MaxGroupKeys or the new declaration leaves them absent.",
+      "boundary": "Prepending MaxJoins = Some c or MaxGroupKeys = Some c onto declarations whose cap was None intentionally widens that cap from 0-only to <= c, matching Policy.within (cost-optional-cap-boundary). Arithmetic uses mathematical F* int rather than 32-bit .NET Int32 (host-int32-cost-bounds).",
+      "phase": "data#74",
+      "evidence": {
+        "theorem": "cost_admitted_monotone",
+        "supporting": [
+          "min_pos_le_cur",
+          "min_pos_mem",
+          "min_pos_le_all",
+          "tightest_upper_is_min",
+          "max_pos_ge_cur",
+          "max_pos_mem",
+          "max_pos_ge_all",
+          "tightest_lower_is_max",
+          "min_pos_prepend_comm",
+          "max_pos_prepend_comm",
+          "tightest_upper_cons",
+          "tightest_lower_cons",
+          "combine_limits_monotone",
+          "tightest_upper_swap",
+          "tightest_lower_swap",
+          "choose_opt_swap",
+          "combine_limits_order_invariant"
+        ],
+        "model": "proofs/PolicyNoninterference.fst",
+        "prover": "proofs/proofs-kit.json"
+      }
+    },
+    {
+      "id": "floor-noninterference-and-differencing-closure",
+      "level": "proved",
+      "statement": "Under the D21 group floor rule (all_zero_or_at_floor), any group whose counted classified columns have positive contributor count strictly below floor is suppressed regardless of classified cell values, and inserting one non-null record into a group staying below floor alters no admitted group aggregate output. Single-query differencing closure (check_differencing) refuses multiple distinct classified inputs in a single GroupBy whenever floor > 1, closing two-aggregate differencing attacks exemplified by diff_attack_group.",
+      "boundary": "Single-query noninterference at the aggregate output algebra level; host expression evaluation (evalPipeline / Case / Mean / SQL dialect lowering) and multi-query statefulness are outside the F* table kernel (model-bridge-host-types).",
+      "phase": "data#74",
+      "evidence": {
+        "theorem": "single_record_noninterference_below_floor",
+        "supporting": [
+          "single_record_insertion_below_floor",
+          "differencing_closure_closes_two_agg_attack"
+        ],
+        "model": "proofs/PolicyNoninterference.fst",
+        "prover": "proofs/proofs-kit.json"
+      }
+    },
+    {
+      "id": "keyed-bijection-invariance-and-rollup",
+      "level": "proved",
+      "statement": "For any presence-preserving bijection (VNull fixed) on a Keyed column, filter_presence, equi_join_pairs, count_distinct_vals, group_by_pub_and_keyed, and final two-stage public rollup rollup_by_public_after_keyed produce indistinguishable public counts, with swap_dept as a nonvacuous witness. Conversely, swap_int_10_99 proves that numeric sum_col on a Keyed column is NOT bijection-invariant.",
+      "boundary": "Formalizes relational presence, equality-join cardinality, distinct counts, and public grain rollup over value lists; numeric sums/means over Keyed columns fall back to group-floor enforcement rather than bijection invariance (sum-on-keyed-governed-by-floor).",
+      "phase": "data#74",
+      "evidence": {
+        "theorem": "keyed_rollup_bijection_invariant",
+        "supporting": [
+          "lookup_map_row_cols",
+          "bijection_preserves_presence",
+          "filter_presence_bijection_commutes",
+          "join_row_matches_comm",
+          "map_append",
+          "equi_join_bijection_commutes",
+          "count_distinct_bijection_invariant",
+          "insert_keyed_group_comm",
+          "group_by_pub_and_keyed_comm",
+          "insert_pub_rollup_map_keyed_group",
+          "rollup_groups_map_invariant",
+          "bijection_witness_nonvacuous",
+          "sum_on_keyed_not_bijection_invariant"
+        ],
+        "model": "proofs/PolicyNoninterference.fst",
+        "prover": "proofs/proofs-kit.json"
+      }
+    },
+    {
+      "id": "join-right-names-disjoint-and-injective",
+      "level": "proved",
+      "statement": "join_right_names preserves uncollided right column names verbatim, avoids every left column name, preserves right schema length, and guarantees a duplicate-free joined column list whenever left_names and right_names contain no duplicates, proved via injective base-10 nat_to_str encoding, suffix_for_inj, and pigeonhole collision counting (count_hits_bound).",
+      "boundary": "Matches Fuaran.Compute.DataFrame.joinRightNames string suffixing (_right, _right_2, ...) over column name lists; case sensitivity and SQL identifier length truncation in dialect providers are host concerns (model-bridge-host-types).",
+      "phase": "data#74",
+      "evidence": {
+        "theorem": "join_right_names_properties",
+        "supporting": [
+          "mem_append",
+          "length_append",
+          "length_map",
+          "mem_map",
+          "mem_map_elim",
+          "no_repeats_append",
+          "digit_str_len",
+          "digit_str_inj",
+          "nat_to_str_len_ge_1",
+          "nat_to_str_inj",
+          "suffix_for_inj",
+          "count_hits_le_one",
+          "count_hits_cons_le",
+          "count_hits_bound",
+          "join_right_names_aux_inv"
+        ],
+        "model": "proofs/PolicyNoninterference.fst",
+        "prover": "proofs/proofs-kit.json"
+      }
+    },
+    {
+      "id": "lineage-fail-closed-and-safe-aggregate",
+      "level": "proved",
+      "statement": "lin_of fails closed with ONone whenever a column is absent from f_cols and f_rest is ONone. check_safe_step monotonically advances SafeStage, forbids any second GroupBy, pre-GroupBy Derive over restricted columns, post-GroupBy Derive, and analytical/set operators. Every admitted run_lineage_pipeline step preserves schema lineage totality across Filter, Project, Derive, GroupBy, Join, Sort, Limit, and Union.",
+      "boundary": "Models flow tracking and stage state transitions across pstep sequences; operand parameter binding and embedded table policy wrapping are verified by PolicyTests against Policy.admitMode (model-bridge-host-types).",
+      "phase": "data#74",
+      "evidence": {
+        "theorem": "pipeline_lineage_total",
+        "supporting": [
+          "assoc_find_upsert_same",
+          "assoc_find_upsert_replace_other",
+          "assoc_find_upsert_other",
+          "assoc_find_append_left",
+          "assoc_find_append_right",
+          "assoc_find_some_iff_mem_keys",
+          "lin_of_fails_closed",
+          "safe_aggregate_stage_monotone",
+          "safe_steps_never_admit_second_groupby",
+          "safe_steps_no_post_groupby_derive",
+          "collect_lin_pairs_keys",
+          "collect_key_cols_keys",
+          "collect_aggs_keys",
+          "collect_union_cols_keys",
+          "map_fst_append",
+          "map_fst_zip_first",
+          "assoc_find_upsert_mem",
+          "upsert_col_name_mem",
+          "forall_list_equiv",
+          "flow_cols_cover_iff_keys",
+          "join_renaming_preserves_lineage",
+          "advance_preserves_lineage_totality",
+          "flow_cols_exact_in_cols",
+          "map_fst_upsert",
+          "pipeline_lineage_total_aux"
+        ],
+        "model": "proofs/PolicyNoninterference.fst",
+        "prover": "proofs/proofs-kit.json"
+      }
+    },
+    {
+      "id": "model-is-the-shipped-code",
+      "level": "tested",
+      "statement": "Adversarial property tests and concrete witnesses compare the extracted F# oracle PolicyNoninterference against shipped Fuaran.DB.Policy, Fuaran.DB.ModelProjection rules, Fuaran.Compute.DataFrame.joinRightNames, and DataFrame pipeline evaluation across generated grants, cost limit combinations and shuffles, D21 group floors, D29 differencing closure, Keyed value bijections, colliding join schemas, SafeAggregate normal form, fail-closed lineage, and a fixed corpus SHA-256 fingerprint.",
+      "boundary": "Sampled differential over PRNG inputs and representative pipeline witnesses rather than exhaustive quantification over all F# ASTs.",
+      "phase": "data#74",
+      "evidence": {
+        "family": "Proofs.Oracle",
+        "cases": [
+          "policy level: Policy.level and GrantLevel diamond lattice agree with PolicyNoninterference over generated grants",
+          "keyed vs aggregate: Policy.admit separates Aggregate and Keyed at Use.Key and Min/Max/Median results",
+          "cost limits: Admitted.Limits matches PolicyNoninterference.combine_limits over generated limits, shuffles, and tightening",
+          "floor & differencing: D21 group floor noninterference and D29 differencing closure match Policy.admitMode and eval",
+          "keyed invariance: rollup_by_public_after_keyed, count_distinct, filter_presence, and equi_join are invariant under presence-preserving Keyed bijections",
+          "join renaming: DataFrame.joinRightNames matches PolicyNoninterference.join_right_names on generated and colliding schemas",
+          "safe aggregate & lineage: AdmitMode.AdHoc, fail-closed lin_of, and pipeline lineage totality match Policy.admitMode",
+          "fingerprint: PolicyNoninterference answers its fixed corpus identically"
+        ],
+        "host": "tests/Fuaran.DB.Tests/PolicyTests.fs",
+        "model": "proofs/PolicyNoninterference.fst",
+        "artifact": "proofs/oracle/PolicyNoninterference.fs"
+      }
+    },
+    {
+      "id": "differential-can-fail",
+      "level": "tested",
+      "statement": "Each theorem family is paired with a mutated policy/function variant in Proofs.Oracle (linear GrantLevel ranking, first-match grant resolution, max-instead-of-min MaxRows combiner, non-null ignoring floor counter, unguarded differencing, non-bijective collapse, naive suffix join naming, and permissive second-GroupBy AdHoc checker) that fails differential agreement and invariant laws.",
+      "boundary": "Eight named mutation fixtures; mutations of other code paths rely on generated inputs and unit tests.",
+      "phase": "data#74",
+      "evidence": {
+        "family": "Proofs.Oracle",
+        "cases": [
+          "go-red, grant_covers_diamond_incomparable: a linear None < Keyed < Aggregate rank mutant is refused by grant_covers and Policy.admit",
+          "go-red, resolve_level_precedence: a first-match-wins grant lookup mutant is refused by Policy.level and resolve_level",
+          "go-red, cost_admitted_monotone: a max-instead-of-min MaxRows combiner mutant breaks limits_tighter and Admitted.Limits",
+          "go-red, single_record_noninterference_below_floor: a row-count-instead-of-nonnull floor mutant breaks D21 below-floor invariance",
+          "go-red, differencing_closure_closes_two_agg_attack: an unguarded two-input differencing mutant is refused by check_differencing and DifferencingRisk",
+          "go-red, keyed_rollup_bijection_invariant: a non-bijective collapsing map breaks rollup_by_public_after_keyed invariance",
+          "go-red, join_right_names_properties: a naive suffixer without taken tracking creates duplicate column names",
+          "go-red, safe_steps_never_admit_second_groupby: a permissive AdHoc mutant admitting a second GroupBy disagrees with check_safe_steps and Policy.admitMode"
+        ],
+        "host": "tests/Fuaran.DB.Tests/PolicyTests.fs",
+        "model": "proofs/PolicyNoninterference.fst",
+        "artifact": "proofs/oracle/PolicyNoninterference.fs"
+      }
+    },
+    {
+      "id": "oracle-independent-and-ladder-valid",
+      "level": "tested",
+      "statement": "Proofs.Ladder verifies proofs.json schema and coverage against proofs/modules.json, proofs/PolicyNoninterference.fst declarations and every Lemma, host test case rosters, and DECISIONS.md, verifies Custard.fsproj references FSharp.Core alone without production or failwith/admit pollution, and pairs each rule with a go-red mutation test.",
+      "boundary": "Structural check of declarations, lemmas, case rosters, and oracle project references; claim prose itself remains human-reviewed.",
+      "phase": "data#74",
+      "evidence": {
+        "family": "Proofs.Ladder",
+        "cases": [
+          "Proofs.Ladder: proofs.json agrees with this tree",
+          "Proofs.Ladder go-red: a theorem that is not declared is refused",
+          "Proofs.Ladder go-red: a lemma no row names is refused",
+          "Proofs.Ladder go-red: a level outside the closed set is refused",
+          "Proofs.Ladder go-red: a case the family does not hold is refused",
+          "Proofs.Ladder go-red: a family this tree does not hold is refused",
+          "Proofs.Ladder go-red: a model off the roster is refused",
+          "Proofs.Ladder go-red: an assumption with no class is refused",
+          "Proofs.Ladder go-red: a document that does not exist is refused",
+          "Proofs.Ladder go-red: an empty boundary is refused",
+          "Proofs.Ladder: oracle Custard.fsproj is independent and PolicyNoninterference.fs contains no admits or failwith",
+          "Proofs.Ladder go-red: a ProjectReference or PackageReference other than FSharp.Core in Custard.fsproj is refused"
+        ],
+        "host": "tests/Fuaran.DB.Tests/PolicyTests.fs",
+        "model": "proofs/PolicyNoninterference.fst",
+        "artifact": "proofs/oracle/PolicyNoninterference.fs"
+      }
+    },
+    {
+      "id": "model-bridge-host-types",
+      "level": "assumed",
+      "statement": "The F* model abstracts AST expressions, SQL dialect executors, parameter bindings, and row-policy wrapping into resolved step classifications and abstract row tables. That Policy.fs translates transforms and expressions into those classification/lineage/cost structures accurately is established by PolicyTests differential and conformance tests.",
+      "boundary": "Not formally verified against F# AST evaluators or dialect SQL generators.",
+      "phase": "data#74",
+      "class": "model-bridge",
+      "closes": "unscheduled",
+      "evidence": {
+        "assumption": "Policy.authorise and Fuaran.Compute.DataFrame lower transforms, column lineage, and join schemas consistently with PolicyNoninterference step and table models"
+      }
+    },
+    {
+      "id": "host-int32-cost-bounds",
+      "level": "assumed",
+      "statement": "LimitSpec and CostLimits store counts in signed 32-bit .NET int fields, whereas PolicyNoninterference models them with mathematical F* int (bigint in Custard extraction).",
+      "boundary": "Limit validators enforce positive domain bounds; overflow above Int32.MaxValue is outside normal cost limits.",
+      "phase": "data#74",
+      "class": "host-premise",
+      "closes": "permanent",
+      "evidence": {
+        "assumption": "Configured LimitSpec integer bounds and runtime pipeline row/join/key counts stay within positive signed 32-bit int"
+      }
+    },
+    {
+      "id": "extractor-and-compiler-trusted",
+      "level": "assumed",
+      "statement": "The differential oracle is the unmodified F* Custard F# extraction held byte-for-byte to proofs/check.ps1; soundness relies on F*, Z3, Custard F# extraction, and the .NET F# compiler.",
+      "boundary": "Nothing in this repository proves correctness of F*, Z3, Custard extraction, or F# compilation.",
+      "phase": "data#74",
+      "class": "premise",
+      "closes": "permanent",
+      "evidence": {
+        "assumption": "F* v2026.10.11, Z3 4.13.3, Custard F# extraction, and the .NET 10 F# compiler preserve semantics"
+      }
+    },
+    {
+      "id": "cost-optional-cap-boundary",
+      "level": "policy",
+      "statement": "Policy.within rejects non-zero joins or group keys when MaxJoins or MaxGroupKeys is None, so adding a LimitSpec declaring Some c over None loosens rather than tightens that optional cap; adding any LimitSpec when existing caps are already declared tightens monotonically.",
+      "boundary": "Design behavior of Policy.within and LimitSpec composition documented in DECISIONS.md.",
+      "phase": "data#74",
+      "evidence": {
+        "document": "DECISIONS.md"
+      }
+    },
+    {
+      "id": "sum-on-keyed-governed-by-floor",
+      "level": "policy",
+      "statement": "Sum and Mean over numeric Keyed columns are not invariant under arbitrary key value bijections (witnessed by sum_on_keyed_not_bijection_invariant) and rely instead on D21 group-size floor suppression and D29 single-query differencing closure recorded in DECISIONS.md D30.",
+      "boundary": "Policy choice enforced by Policy.fs; proved non-invariance of Sum motivates retaining floor checks on numeric aggregates over Keyed columns.",
+      "phase": "data#74",
+      "evidence": {
+        "document": "DECISIONS.md"
+      }
+    }
+  ]
+}
