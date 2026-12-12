@@ -30,8 +30,11 @@ public feed, names one contract and is never repacked: a change after that point
 - **The public F# surface of `Fuaran.DB.Session`**: `ResultDigest`, `SessionHeader`, `StatementRecord`,
   `WithheldPart`, `OperandRecord`, `SessionOp`, `SchemaEntry`, `Guard`, `Verdict`, `Split`, `Recorded`, `Outcome`,
   `RequestRecord`, `SessionState`, `SessionRejection`, `StatementIdentity`, `SessionReadFault`, `Execute`,
-  `RunFailure`, `Session`, `Account`, `ReplayVerdict`, `Signer`, `SignedSession`, and the functions of
-  `SessionOps`, `SessionHash`, `Recording`, `SessionWire`, `Session`, `Export` and `StreamLaws`.
+  `RunFailure`, `QueryBudgetKey`, `QueryBudgetRefusal`, `IQueryBudgetLedger`, `RequestRefusal`, `Session`, `Account`,
+  `ReplayVerdict`, `Signer`, `SignedSession`, `BundleReplayVerdict`, `BundleSourceFingerprint`,
+  `BundleSplitExplanation`, `BundleSignature`, `SignatureVerifier`, `VerificationBundle`, `SnapshotExecute`,
+  `ReplayInputs`, `BundleVerificationReport`, and the functions of `SessionOps`, `SessionHash`, `Recording`,
+  `SessionWire`, `Session`, `Export`, `StreamLaws` and `ReplayVerifier`.
 - **The public F# surface of `Fuaran.DB.Dialect.SqlServer`** (the `SqlServer` module), **of
   `Fuaran.DB.Dialect.PostgreSql`** (the `PostgreSql` module) **and of
   `Fuaran.DB.Conformance`** (`Pin`, `Fixture`, `HostFailure`, `Host`, `Verdict`, `FixtureReport`,
@@ -41,7 +44,7 @@ public feed, names one contract and is never repacked: a change after that point
   `ModelRejection`, `PipelineRefusal`, `WireError`, `TableDrift`, `GrantLevel`, `PolicySite`,
   `PolicyRefusal`, `PolicyRule`, `ProjectionRefusal`, `ProjectionChange`, `FingerprintMethod`, `FingerprintKind`, `FingerprintReading`,
   `FingerprintVerdict`, `ResultDigest`, `WithheldPart`, `SessionOp`, `Verdict`, `Recorded`, `Outcome`,
-  `SessionRejection`, `SessionReadFault`, `RunFailure`, `ReplayVerdict`, `Construct`, `Scalar`, `Relation`, `Pick`, `Refusal`, `Probe` or `ProbeRefusal` breaks every exhaustive match a consumer has written, so it is a breaking change,
+  `SessionRejection`, `SessionReadFault`, `RunFailure`, `ReplayVerdict`, `BundleReplayVerdict`, `Construct`, `Scalar`, `Relation`, `Pick`, `Refusal`, `Probe` or `ProbeRefusal` breaks every exhaustive match a consumer has written, so it is a breaking change,
   never an additive one, whatever it looks like. A function added to the `Dialect` record breaks every
   dialect, for the same reason.
 - **A field added to a record** breaks every full-literal construction of it, and is breaking too.
@@ -92,6 +95,10 @@ Draft slot opened ahead of tagged `v0.7.0` for the Two-Tier Disclosure Boundary 
   - Whenever `MinGroupSize > 1`, any `GroupBy` aggregating two or more distinct classified input columns is refused fail-closed with `DifferencingRisk` (`"DB-POLICY-DIFFERENCING"`) in both `AdHoc` and `RegisteredTemplate` modes, closing single-query two-aggregate differencing (D21.4). Multiple aggregates over the same classified input column remain admitted.
 - **Additive — `Fuaran.DB` gains `AdmitMode` (`RegisteredTemplate | AdHoc`), `Policy.admitMode`, `Policy.admitWithMode`, `TemplateRegistrationError`, `TemplateDispatchError`, and `TemplateRegistry` (Phase 73, DECISIONS.md D29).** `Fuaran.DB` now references `Fuaran.Compute.PipelineQuery` (`$(FuaranComputeVersion)`), binding Tier 1 registered templates directly to `PipelineQuery` / `PipelineQueryRegistry` with registration-time `PipelineQuery.check` + source-schema + `PipelineCheck.checkWith` validation and runtime `Cell` parameter substitution via `PipelineQueryRegistry.dispatch`.
 - **Additive — `Fuaran.DB.Session` gains `QueryBudgetKey`, `QueryBudgetRefusal`, `IQueryBudgetLedger`, `RequestRefusal`, `Session.withBudgetLedger`, `Session.budgetKey`, `Session.requestWithMode`, and `Session.requestWithLedger` (Phase 73, DECISIONS.md D29).** Optional host-side query budget accounting seam keyed by `(subject, datasetModelHash, sourceFingerprint)` for ad hoc aggregate/keyed queries, with zero external dependencies.
+- **Breaking — `SessionRejection` gains `WeakSecretKey of actualBytes: int * minimumBytes: int`, `SessionOps.code` gains `"DB-SESSION-WEAK-SECRET"`, and `Session.start` / `SessionHash.result` enforce a 16-byte (128-bit) minimum secret floor (Phase 76, DECISIONS.md D32).** Adding a case to the closed union `SessionRejection` breaks exhaustive matches, and blank or `< 16`-byte UTF-8 secrets are now refused fail-closed.
+- **Breaking — `Export.PredicateType` moves off `fuaran-ui.io` to `"https://fuaran-data.io/attestation/db-session/v0.1"` (Phase 76, DECISIONS.md D32).** External verifiers keying off the in-toto predicate URI must match the data-domain URI.
+- **Behavioural — `Recording.redact` / `Recording.redactExpr` redact `InterpolateBound` runtime values, and `Session.evalErrorCode` replaces reflection with an `FS0025`-checked exhaustive match (Phase 76, DECISIONS.md D32).**
+- **Additive — `Fuaran.DB.Session` gains `SessionHash` secret/commitment helpers (`minSecretBytes`, `validateSecret`, `tryResult`, `fingerprintReading`, `bindingsText`, `tryCommitBindings`), `Recording.redactExpr`, `Session.evalErrorCode`, and `ReplayVerifier` (`BundleReplayVerdict`, `BundleSourceFingerprint`, `BundleSplitExplanation`, `BundleSignature`, `SignatureVerifier`, `VerificationBundle`, `SnapshotExecute`, `ReplayInputs`, `BundleVerificationReport`, `fuaran-db-session` predicate/statement codecs, and deterministic `ReplayVerifier.verify` / `verifyDetailed`) with zero external signing or driver dependencies (Phase 76, DECISIONS.md D32).**
 - **Corpus.** Conformance fixtures under `conformance/` are re-emitted at kit `0.8.0`.
 
 ### 0.7.0

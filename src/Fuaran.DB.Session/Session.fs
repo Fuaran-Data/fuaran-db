@@ -66,6 +66,17 @@ type RequestRefusal =
     /// Refused by the attached `IQueryBudgetLedger` for an ad hoc aggregate/keyed query.
     | Budget of QueryBudgetRefusal
 
+/// Internal request execution context retained on `Session` so `ReplayVerifier.ofSession`
+/// can construct a `VerificationBundle` without leaking secrets or re-querying inputs.
+type internal RequestContext =
+    { Mode: AdmitMode
+      Subject: Subject
+      Table: string
+      Operands: Operand list
+      Pipeline: Transform list
+      Bindings: Bindings option
+      GuardReading: (string * FingerprintReading) option }
+
 /// A recording session: the record, its folded state, and what the host holds beside it and never
 /// publishes — the model, the dialect, the secret results are committed under, the true fingerprint
 /// readings, and each request's admitted pipeline and lowering. Built only through `Session`.
@@ -80,6 +91,7 @@ type Session =
           truth: Map<string, FingerprintReading>
           admitted: Map<string, Admitted>
           lowered: Map<string, Lowered>
+          contexts: Map<string, RequestContext>
           budgetLedger: IQueryBudgetLedger option }
 
     /// The record, oldest first.
@@ -88,6 +100,13 @@ type Session =
     member s.State = s.state
     /// The record's head: the last record's hash, `""` before the first.
     member s.Head = OpStream.head StreamConfig.canonical s.records
+    member internal s.ModelNode = s.model
+    member internal s.DialectSpec = s.dialect
+    member internal s.CommitSecret = s.secret
+    member internal s.TruthReadings = s.truth
+    member internal s.AdmittedMap = s.admitted
+    member internal s.LoweredMap = s.lowered
+    member internal s.ContextMap = s.contexts
 
 /// The account a record gives of one request — answered from the stream alone, with no database.
 type Account =
@@ -164,11 +183,28 @@ module Session =
         | None -> SessionRejection.UnknownRequest(id, s.state.Order)
         | Some r -> SessionRejection.OutOfOrder(id, op, SessionOps.next r)
 
-    let private evalCode (e: EvalError) : string =
-        let case, _ =
-            Microsoft.FSharp.Reflection.FSharpValue.GetUnionFields(e, typeof<EvalError>)
-
-        "DB-SESSION-EVAL-" + case.Name.ToUpperInvariant()
+    /// Stable `"DB-SESSION-EVAL-..."` wire code for an `EvalError` (`FS0025`-enforced exhaustive
+    /// match with zero reflection).
+    let evalErrorCode (e: EvalError) : string =
+        match e with
+        | EvalError.UnknownColumn _ -> "DB-SESSION-EVAL-UNKNOWNCOLUMN"
+        | EvalError.TypeError _ -> "DB-SESSION-EVAL-TYPEERROR"
+        | EvalError.AggError _ -> "DB-SESSION-EVAL-AGGERROR"
+        | EvalError.JoinError _ -> "DB-SESSION-EVAL-JOINERROR"
+        | EvalError.ArityError _ -> "DB-SESSION-EVAL-ARITYERROR"
+        | EvalError.UnresolvedSource _ -> "DB-SESSION-EVAL-UNRESOLVEDSOURCE"
+        | EvalError.OverflowError _ -> "DB-SESSION-EVAL-OVERFLOWERROR"
+        | EvalError.UnboundParam _ -> "DB-SESSION-EVAL-UNBOUNDPARAM"
+        | EvalError.UnpinnedClock _ -> "DB-SESSION-EVAL-UNPINNEDCLOCK"
+        | EvalError.UnitMismatch _ -> "DB-SESSION-EVAL-UNITMISMATCH"
+        | EvalError.FunctionError _ -> "DB-SESSION-EVAL-FUNCTIONERROR"
+        | EvalError.RecursiveFunction _ -> "DB-SESSION-EVAL-RECURSIVEFUNCTION"
+        | EvalError.ExpansionTooLarge _ -> "DB-SESSION-EVAL-EXPANSIONTOOLARGE"
+        | EvalError.InvalidKnots _ -> "DB-SESSION-EVAL-INVALIDKNOTS"
+        | EvalError.UnsupportedFit _ -> "DB-SESSION-EVAL-UNSUPPORTEDFIT"
+        | EvalError.FitError _ -> "DB-SESSION-EVAL-FITERROR"
+        | EvalError.KMeansError _ -> "DB-SESSION-EVAL-KMEANSERROR"
+        | EvalError.BootstrapError _ -> "DB-SESSION-EVAL-BOOTSTRAPERROR"
 
     let private unrecordableOf (s: Session) (request: string) : string list =
         match Map.tryFind request s.state.Requests with
@@ -176,9 +212,9 @@ module Session =
         | None -> []
 
     /// Open a session over `model`, speaking `dialect` at `dialectVersion`. `secret` is the value the
-    /// host keeps and never publishes, under which a withheld result's digest is committed; it should
-    /// be random and at least 128 bits, because the commitment is only as hard to test a guess against
-    /// as the secret is to guess.
+    /// host keeps and never publishes, under which a withheld result's digest is committed; it is
+    /// enforced non-blank and at least 16 UTF-8 bytes (128 bits), failing closed with
+    /// `SessionRejection.WeakSecretKey` otherwise.
     let start
         (actor: Actor)
         (model: ModelNode)
@@ -188,36 +224,40 @@ module Session =
         (secret: string)
         (at: string)
         : Result<Session, SessionRejection> =
-        let recordable =
-            Model.spec model
-            |> Option.map _.Recordable
-            |> Option.defaultValue []
-            |> List.distinct
-            |> List.sort
+        match SessionHash.validateSecret secret with
+        | Error actualBytes -> Error(SessionRejection.WeakSecretKey(actualBytes, SessionHash.minSecretBytes))
+        | Ok() ->
+            let recordable =
+                Model.spec model
+                |> Option.map _.Recordable
+                |> Option.defaultValue []
+                |> List.distinct
+                |> List.sort
 
-        let opened =
-            SessionOp.Opened
-                { Session = sessionId
-                  Model = model.Id
-                  ModelHash = SessionHash.model model
-                  Recordable = recordable
-                  Dialect = dialect.Name
-                  DialectVersion = dialectVersion
-                  ProviderVersion = SessionHash.providerVersion
-                  At = at }
+            let opened =
+                SessionOp.Opened
+                    { Session = sessionId
+                      Model = model.Id
+                      ModelHash = SessionHash.model model
+                      Recordable = recordable
+                      Dialect = dialect.Name
+                      DialectVersion = dialectVersion
+                      ProviderVersion = SessionHash.providerVersion
+                      At = at }
 
-        append
-            { records = OpStream.empty
-              state = SessionOps.empty
-              actor = actor
-              model = model
-              dialect = dialect
-              secret = secret
-              truth = Map.empty
-              admitted = Map.empty
-              lowered = Map.empty
-              budgetLedger = None }
-            [ opened ]
+            append
+                { records = OpStream.empty
+                  state = SessionOps.empty
+                  actor = actor
+                  model = model
+                  dialect = dialect
+                  secret = secret
+                  truth = Map.empty
+                  admitted = Map.empty
+                  lowered = Map.empty
+                  contexts = Map.empty
+                  budgetLedger = None }
+                [ opened ]
 
     /// Record a source's reported schema and its drift verdict against the model.
     let reportSchema (source: string) (reported: ReportedSchema) (at: string) (s: Session) =
@@ -260,32 +300,13 @@ module Session =
                     None
             | _ -> None)
 
-    let private readingFingerprint (reading: FingerprintReading) : string =
-        match reading with
-        | FingerprintReading.Counter pos -> SessionHash.digest (Hash.canonicalFields [ "fp/counter/1"; pos ])
-        | FingerprintReading.Tables ts ->
-            let fields =
-                ts
-                |> List.sortBy _.Table
-                |> List.collect (fun t -> [ t.Table; string t.Rows; sprintf "%A" t.MaxChange ])
-
-            SessionHash.digest (Hash.canonicalFields ("fp/tables/1" :: fields))
-        | FingerprintReading.File f ->
-            SessionHash.digest (
-                Hash.canonicalFields
-                    [ "fp/file/1"
-                      string f.Size
-                      string f.ModifiedUtcTicks
-                      f.ContentHash |> Option.defaultValue "" ]
-            )
-
     /// Compute the composite `QueryBudgetKey` `(subject, datasetModelHash, sourceFingerprint)` for
     /// `subject` reading `table` in session `s` (DECISIONS.md D29).
     let budgetKey (subject: Subject) (table: string) (s: Session) : QueryBudgetKey =
         let fp =
             sourceIdForTable table s.model
             |> Option.bind (fun srcId -> Map.tryFind srcId s.truth)
-            |> Option.map readingFingerprint
+            |> Option.map SessionHash.fingerprintReading
             |> Option.defaultValue ""
 
         { Subject = subject.Principal
@@ -377,8 +398,18 @@ module Session =
                           operandRecords withhold admitted.Operands
                       ) ]
                 |> Result.map (fun s' ->
+                    let ctx =
+                        { Mode = mode
+                          Subject = subject
+                          Table = table
+                          Operands = operands
+                          Pipeline = pipeline
+                          Bindings = None
+                          GuardReading = None }
+
                     { s' with
-                        admitted = Map.add id admitted s'.admitted },
+                        admitted = Map.add id admitted s'.admitted
+                        contexts = Map.add id ctx s'.contexts },
                     Ok admitted)
 
     /// Receive a pipeline over `table` for `subject` under `mode`, its joins bringing in `operands`
@@ -458,8 +489,14 @@ module Session =
 
                 append s [ SessionOp.Lowered(id, lowered.Split.Lowered, suffix, redacted, boundary) ]
                 |> Result.map (fun s' ->
+                    let contexts' =
+                        match Map.tryFind id s'.contexts with
+                        | Some ctx -> Map.add id { ctx with Bindings = Some bindings } s'.contexts
+                        | None -> s'.contexts
+
                     { s' with
-                        lowered = Map.add id lowered s'.lowered },
+                        lowered = Map.add id lowered s'.lowered
+                        contexts = contexts' },
                     Ok lowered)
 
     /// Record a fingerprint of `source` read before request `id`'s statement and guarding it (the
@@ -488,8 +525,19 @@ module Session =
 
             append s [ SessionOp.Fingerprinted(id, source, m, Fingerprint.kind m, recorded, withheld, verdict, at) ]
             |> Result.map (fun s' ->
+                let contexts' =
+                    match Map.tryFind id s'.contexts with
+                    | Some ctx ->
+                        Map.add
+                            id
+                            { ctx with
+                                GuardReading = Some(source, reading) }
+                            s'.contexts
+                    | None -> s'.contexts
+
                 { s' with
-                    truth = Map.add source reading s'.truth })
+                    truth = Map.add source reading s'.truth
+                    contexts = contexts' })
             |> Result.mapError Some
 
     /// Run a lowered request: the statement through `execute`, then the local suffix in the reference
@@ -561,7 +609,7 @@ module Session =
                                  :: rowOps)
                             |> Result.bind (fun s2 ->
                                 match FoldSplit.finish lowered resolve bindings table with
-                                | Error e -> fail s2 (evalCode e) (RunFailure.Evaluate e)
+                                | Error e -> fail s2 (evalErrorCode e) (RunFailure.Evaluate e)
                                 | Ok final ->
                                     match SessionHash.tableText final with
                                     | Error e -> fail s2 "DB-SESSION-RESULT-UNENCODABLE" (RunFailure.Unencodable e)
@@ -679,7 +727,7 @@ module Session =
                 | Error e -> ReplayVerdict.Unevaluable(ColumnCodec.errorString e)
                 | Ok table ->
                     match DataFrame.evalPipelineWithInEnv refuse Map.empty split.Suffix table with
-                    | Error e -> ReplayVerdict.Unevaluable(evalCode e)
+                    | Error e -> ReplayVerdict.Unevaluable(evalErrorCode e)
                     | Ok final ->
                         match SessionHash.tableText final with
                         | Error e -> ReplayVerdict.Unevaluable e

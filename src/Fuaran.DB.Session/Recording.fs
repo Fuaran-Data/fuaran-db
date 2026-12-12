@@ -85,8 +85,8 @@ module Recording =
     /// The name a redacted literal takes: a parameter slot no pipeline writes, numbered in order.
     let withheldSlot (n: int) : string = sprintf "withheld:%d" n
 
-    let rec private redactExpr (count: int ref) (e: ColExpr) : ColExpr =
-        let go = redactExpr count
+    let rec private redactExprLoop (count: int ref) (e: ColExpr) : ColExpr =
+        let go = redactExprLoop count
 
         match e with
         | Lit _ ->
@@ -107,14 +107,26 @@ module Recording =
         | Case(cases, els) -> Case(cases |> List.map (fun (w, t) -> go w, go t), go els)
         | InList(x, items) -> InList(go x, List.map go items)
         | Quotient(a, b, r) -> Quotient(go a, go b, r)
-        // A curve's knots stay: they are the curve's constants, never a value bound for a source (an
-        // interpolation is evaluated locally, never lowered), as a `Limit`'s count stays. So do a knot
-        // parameter's name and the cells a binding left unformed as knots, which are the same constants.
+        // A curve's literal knots (`Interpolate`) stay: they are the curve's constants, never a
+        // runtime binding. `InterpolateParam` carries a parameter name with no bound values.
+        // `InterpolateBound` carries runtime-bound `Cell list` values (written by
+        // `Transform.substituteListParams`), so it is redacted to `InterpolateParam` with a
+        // withheld slot, stripping every bound cell value.
         | Interpolate(x, knots, kind, outside) -> Interpolate(go x, knots, kind, outside)
         | InterpolateParam(x, n, kind, outside) -> InterpolateParam(go x, n, kind, outside)
-        | InterpolateBound(x, n, value, kind, outside) -> InterpolateBound(go x, n, value, kind, outside)
+        | InterpolateBound(x, _, _, kind, outside) ->
+            let x' = go x
+            count.Value <- count.Value + 1
+            InterpolateParam(x', withheldSlot count.Value, kind, outside)
         | Call(name, args) -> Call(name, List.map go args)
         | Arg _ -> e
+
+    /// Redact literal values and runtime-bound interpolation cells inside one `ColExpr`, returning
+    /// the redacted expression and how many values were replaced by `withheld:N` slots.
+    let redactExpr (expr: ColExpr) : ColExpr * int =
+        let count = ref 0
+        let redacted = redactExprLoop count expr
+        redacted, count.Value
 
     let private redactSource (count: int ref) (s: DataSource) : DataSource =
         match s with
@@ -125,8 +137,8 @@ module Recording =
 
     let private redactStep (count: int ref) (t: Transform) : Transform =
         match t with
-        | Filter p -> Filter(redactExpr count p)
-        | Derive(n, e) -> Derive(n, redactExpr count e)
+        | Filter p -> Filter(redactExprLoop count p)
+        | Derive(n, e) -> Derive(n, redactExprLoop count e)
         | Join(s, on, kind) -> Join(redactSource count s, on, kind)
         | Union s -> Union(redactSource count s)
         | Intersect s -> Intersect(redactSource count s)
@@ -147,12 +159,12 @@ module Recording =
                                     Default = Some(Slot.Param(withheldSlot count.Value)) }
                             | Some(Slot.Param _)
                             | None -> p)
-                    Body = redactExpr count fd.Body }
+                    Body = redactExprLoop count fd.Body }
         // A fit's and a prediction's terms and offset are redacted like a derive's expression; their
         // control slots stay, as a `Limit`'s do. A prediction's embedded model source is withheld.
-        | Fit spec -> Fit(FitSpec.mapExprs (redactExpr count) spec)
+        | Fit spec -> Fit(FitSpec.mapExprs (redactExprLoop count) spec)
         | Predict spec ->
-            let spec = PredictSpec.mapExprs (redactExpr count) spec
+            let spec = PredictSpec.mapExprs (redactExprLoop count) spec
 
             Predict
                 { spec with
@@ -162,7 +174,7 @@ module Recording =
                         | PredictModel.Coefficients s -> PredictModel.Coefficients(redactSource count s) }
         // A clustering's features are redacted like a fit's terms; its count and seed stay, as a fit's
         // control slots do. A resampling carries no expression: its aggregates name columns only.
-        | KMeans spec -> KMeans(KMeansSpec.mapExprs (redactExpr count) spec)
+        | KMeans spec -> KMeans(KMeansSpec.mapExprs (redactExprLoop count) spec)
         | Bootstrap _
         | Project _
         | GroupBy _
@@ -190,7 +202,7 @@ module Recording =
             |> List.map (fun rule ->
                 match rule with
                 | PolicyRule.RowPolicyApplied(table, policy, at, predicate) ->
-                    PolicyRule.RowPolicyApplied(table, policy, at, redactExpr count predicate)
+                    PolicyRule.RowPolicyApplied(table, policy, at, redactExprLoop count predicate)
                 | PolicyRule.ColumnsGranted _
                 | PolicyRule.GroupFloorApplied _
                 | PolicyRule.CostAdmitted _ -> rule)

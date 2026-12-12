@@ -23,6 +23,7 @@
     <Compile Include="Session.fs" />
     <Compile Include="Export.fs" />
     <Compile Include="StreamLaws.fs" />
+    <Compile Include="ReplayVerifier.fs" />
   </ItemGroup>
 
   <ItemGroup>
