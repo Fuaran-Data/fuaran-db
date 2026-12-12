@@ -1,6 +1,6 @@
 name: publish-packages
 
-# Pushes the six Fuaran.DB packages to nuget.org. Triggered by a tag matching `v*`, the release
+# Pushes the seven Fuaran.DB packages to nuget.org. Triggered by a tag matching `v*`, the release
 # gesture, or by workflow_dispatch against an existing tag. The version packed is the <Version> in
 # Directory.Build.props at the tagged commit, and the tag must name it: a tag that disagrees is
 # refused rather than publishing a number nobody chose.
@@ -70,6 +70,7 @@ jobs:
             'src/Fuaran.DB.Provider/Fuaran.DB.Provider.fsproj'
             'src/Fuaran.DB.Dialect.SqlServer/Fuaran.DB.Dialect.SqlServer.fsproj'
             'src/Fuaran.DB.Dialect.PostgreSql/Fuaran.DB.Dialect.PostgreSql.fsproj'
+            'src/Fuaran.DB.Dialect.DuckDb/Fuaran.DB.Dialect.DuckDb.fsproj'
             'src/Fuaran.DB.Conformance/Fuaran.DB.Conformance.fsproj'
             'src/Fuaran.DB.Session/Fuaran.DB.Session.fsproj'
           )

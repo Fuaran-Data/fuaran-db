@@ -1,5 +1,32 @@
 # Fuaran.DB — decisions (newest first)
 
+## 2026-12-12 — D33: `Fuaran.DB.Dialect.DuckDb` local-file analytical dialect and in-process certification (Phase 77)
+
+Adds `Fuaran.DB.Dialect.DuckDb` (`impl=Fuaran.DB.Provider.Dialect:Fuaran.DB.Dialect.DuckDb`), the third dialect of `Fuaran.DB.Provider`, targeting in-process analytical DuckDB over local tables, CSV files, and Parquet files with zero server infrastructure and zero database driver dependency in the library package. Additive in the `0.8.0` draft slot.
+
+1. **Zero-driver library boundary.**
+   - `Fuaran.DB.Dialect.DuckDb` mirrors `Fuaran.DB.Dialect.PostgreSql`: `net10.0`, `TreatWarningsAsErrors`, `FS0025` (exhaustive pattern matching over every `Construct`, `ColumnType`, `ScalarFn`, `BinOp`, `AggFn`, and `JoinKind`), `WarnOn 3390`, `GenerateDocumentationFile`, and a single `ProjectReference` to `Fuaran.DB.Provider`. It opens no connection and references no database driver.
+   - `DuckDB.NET.Data.Full` (`1.5.6.1`) lives solely in `tests/Fuaran.DB.Tests/Fuaran.DB.Tests.fsproj` to run the certification suite in-process on every test pass with zero external containers. `DuckDbTests.fs` asserts no project under `src/` references `DuckDB.NET`.
+
+2. **Spelling, collation, exact decimals, and SQLNULL typing.**
+   - **Identifiers and parameters:** double-quoted `"name"` (with internal quotes doubled) and positional `$1`, `$2`, … markers.
+   - **Collation and `SQLNULL` guard:** `DuckDb.readValue` spells every scanned string column and string parameter as `(CAST(x AS VARCHAR) COLLATE "POSIX")`. The `POSIX` collation forces UTF-8 byte / code-point order even when a database declares `SET default_collation = 'nocase'` (verified with a bare-string falsifier); the explicit `CAST(... AS VARCHAR)` ensures a bound `DBNull.Value` parameter (`SQLNULL` in DuckDB, hit on `derive-case-no-else`, `derive-null-literal`, and staged shapes) is typed as `VARCHAR` before applying `COLLATE`, preventing `Binder Error: collations are only supported for type varchar`.
+   - **Exact decimals:** `DuckDb.mapType DecimalType` is `DECIMAL(38, 10)` (bare `DECIMAL` in DuckDB defaults to `DECIMAL(18, 3)`). `DuckDb.refuses` statically refuses `Construct.DecimalOperator(Mul, (lp, ls), (rp, rs))` when `lp + rp > 38 && ls + rs > 0` so products exceeding DuckDB's 38-digit cap split cleanly to the local reference evaluator.
+   - **Aggregates and integer overflow:** `Sum` over `IntType` renders `CAST(sum(x) AS BIGINT)` (DuckDB's `sum(INTEGER)` otherwise returns `HUGEINT` / `BigInteger`), and `decodeCell` narrows both `int64` and `BigInteger` into `int32` or returns the reference's `OverflowError`.
+   - **String operators and paging:** lowers `Replace`, `Contains` (`contains`), `StartsWith` (`starts_with`), `EndsWith` (`ends_with`), `Round` (`sign(x) * floor(abs(x) + 0.5)`), `Trim` (pinned ASCII set), `Sqrt` (null on negative), and `ORDER BY ... NULLS LAST LIMIT $n OFFSET $m`.
+
+3. **`DateOfTimestamp` premise confirmation (D27.8, D31).**
+   - Re-verified against pinned `Fuaran.Compute.DataFrame` `0.50.1`: neither `DateOfTimestamp` nor `TruncDate` exists in the algebra, and `Cast(DateType, Timestamp _)` refuses with `TypeError "cannot cast to date"`. `DuckDb` implements full mappings for the supported temporal/cast algebra (`DateType`, `TimestampType` for `Seconds`/`Milliseconds`/`Microseconds`, and admitted `Cast` targets `IntType`/`FloatType`/`BoolType`) and refuses `TimestampType TimeUnit.Nanoseconds`, `DatePart`, `DateDiffDays`, and `Cast` to `DateType`/`TimestampType`/`StringType`/`DecimalType` by name under `FS0025`.
+
+4. **In-process certification results (DuckDB `v1.5.6`, conformance kit `0.8.0`).**
+   - **In-memory DuckDB tables:** 117 fixtures — **116 agreed, 1 differing as pinned (`difference-code-point-order` / `CodePointOrder`), 0 differing unexpectedly**.
+   - **Parquet file-backed views (`read_parquet`):** 117 fixtures — **116 agreed, 1 differing as pinned (`CodePointOrder`), 0 differing unexpectedly**.
+   - **CSV file-backed views (`read_csv` with model-driven `DuckDb.mapType` column schemas):** 117 fixtures — **116 agreed, 1 differing as pinned (`CodePointOrder`), 0 differing unexpectedly**.
+   - **Staged shapes, second-schema tables (`SchemaTables.state`), timestamp unit round-trip (`TIMESTAMP_S`, `TIMESTAMP_MS`, `TIMESTAMP`), and `NOCASE` collation falsifier:** all passed.
+
+5. **Packaging.**
+   - Added `Fuaran.DB.Dialect.DuckDb` to `Fuaran.DB.slnx`, `pack.ps1`, and `.github/workflows/publish-packages.yml` (7 packages in `0.8.0`).
+
 ## 2026-12-12 — D32: Session attestation hardening, `VerificationBundle` (`fuaran-db-session`), and deterministic `ReplayVerifier` (Phase 76)
 
 Hardens `Fuaran.DB.Session` against weak commitments, unredacted interpolation bindings, UI-domain predicate URI drift, and reflection-based error codes; and adds a canonical, cross-pillar `VerificationBundle` (`fuaran-db-session` predicate) and standalone deterministic `ReplayVerifier` with zero external signing, fact-store, or database driver dependencies.

@@ -36,7 +36,8 @@ public feed, names one contract and is never repacked: a change after that point
   `ReplayInputs`, `BundleVerificationReport`, and the functions of `SessionOps`, `SessionHash`, `Recording`,
   `SessionWire`, `Session`, `Export`, `StreamLaws` and `ReplayVerifier`.
 - **The public F# surface of `Fuaran.DB.Dialect.SqlServer`** (the `SqlServer` module), **of
-  `Fuaran.DB.Dialect.PostgreSql`** (the `PostgreSql` module) **and of
+  `Fuaran.DB.Dialect.PostgreSql`** (the `PostgreSql` module), **of
+  `Fuaran.DB.Dialect.DuckDb`** (the `DuckDb` module) **and of
   `Fuaran.DB.Conformance`** (`Pin`, `Fixture`, `HostFailure`, `Host`, `Verdict`, `FixtureReport`,
   `Report`, `ReferenceDialect.Wrong`, and the functions of `Fixtures`, `Kit` and `ReferenceDialect`). `Pin` and `Verdict` are closed unions, closed on
   purpose, as above.
@@ -99,6 +100,7 @@ Draft slot opened ahead of tagged `v0.7.0` for the Two-Tier Disclosure Boundary 
 - **Breaking — `Export.PredicateType` moves off `fuaran-ui.io` to `"https://fuaran-data.io/attestation/db-session/v0.1"` (Phase 76, DECISIONS.md D32).** External verifiers keying off the in-toto predicate URI must match the data-domain URI.
 - **Behavioural — `Recording.redact` / `Recording.redactExpr` redact `InterpolateBound` runtime values, and `Session.evalErrorCode` replaces reflection with an `FS0025`-checked exhaustive match (Phase 76, DECISIONS.md D32).**
 - **Additive — `Fuaran.DB.Session` gains `SessionHash` secret/commitment helpers (`minSecretBytes`, `validateSecret`, `tryResult`, `fingerprintReading`, `bindingsText`, `tryCommitBindings`), `Recording.redactExpr`, `Session.evalErrorCode`, and `ReplayVerifier` (`BundleReplayVerdict`, `BundleSourceFingerprint`, `BundleSplitExplanation`, `BundleSignature`, `SignatureVerifier`, `VerificationBundle`, `SnapshotExecute`, `ReplayInputs`, `BundleVerificationReport`, `fuaran-db-session` predicate/statement codecs, and deterministic `ReplayVerifier.verify` / `verifyDetailed`) with zero external signing or driver dependencies (Phase 76, DECISIONS.md D32).**
+- **Additive — `Fuaran.DB.Dialect.DuckDb` (`DuckDb` module, Phase 77, DECISIONS.md D33).** Pure, zero-driver-dependency DuckDB dialect package (`DuckDb.dialect`, `quote`, `marker`, `collation`, `typeRefusal`, `mapType`, `columnType`, `readValue`, `refuses`, `parameterValue`, `decodeCell`, `createTable`, `dropTable`, `insertRow`) certified in-process against DuckDB `v1.5.6` over tables, Parquet views, and CSV views (116/117 agreed, 1 pinned `CodePointOrder`, 0 unexpected).
 - **Corpus.** Conformance fixtures under `conformance/` are re-emitted at kit `0.8.0`.
 
 ### 0.7.0
