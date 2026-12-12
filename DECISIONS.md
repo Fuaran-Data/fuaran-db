@@ -1,5 +1,32 @@
 # Fuaran.DB — decisions (newest first)
 
+## 2026-12-12 — D32: Session attestation hardening, `VerificationBundle` (`fuaran-db-session`), and deterministic `ReplayVerifier` (Phase 76)
+
+Hardens `Fuaran.DB.Session` against weak commitments, unredacted interpolation bindings, UI-domain predicate URI drift, and reflection-based error codes; and adds a canonical, cross-pillar `VerificationBundle` (`fuaran-db-session` predicate) and standalone deterministic `ReplayVerifier` with zero external signing, fact-store, or database driver dependencies.
+
+Five rulings; D9.4 and D9.8 are amended in place. Breaking and additive changes ride the `0.8.0` draft slot ahead of `v0.7.0`.
+
+1. **Enforced 16-byte (128-bit) minimum secret key floor (`Session.start` & `SessionHash`).**
+   - `SessionHash.minSecretBytes = 16` and `SessionHash.validateSecret` enforce that commitment secrets used for `ResultDigest.Committed` and `BoundParamCommitment` are non-null, non-whitespace, and at least 16 UTF-8 bytes (128 bits).
+   - `Session.start` fails closed with `SessionRejection.WeakSecretKey(actualBytes, 16)` (`"DB-SESSION-WEAK-SECRET"`) rather than admitting weak or blank keys.
+   - `SessionHash.tryResult` and `SessionHash.tryCommitBindings` return typed `Error` on weak secrets; `SessionHash.result` retains its signature and raises `ArgumentException` fail-closed if called directly with a weak secret.
+
+2. **`InterpolateBound` runtime value redaction (`Recording.redactExpr`).**
+   - `Recording.redact` / `Recording.redactExpr` redact `ColExpr.InterpolateBound(x, _, _, kind, outside)` (written by `Transform.substituteListParams` when list parameters are bound at lowering) into `InterpolateParam(x', withheldSlot count, kind, outside)` and increment the redacted count, ensuring non-recordable sessions never leak bound runtime `Cell list` values into `SessionOp.Lowered` or `VerificationBundle.SplitExplanation.Suffix`.
+   - `Interpolate` (constant curve knots) and unbound `InterpolateParam` remain unchanged.
+
+3. **Exhaustive non-reflection `EvalError` wire codes (`Session.evalErrorCode`).**
+   - Replaces `FSharpValue.GetUnionFields` in `Session.fs` with an exhaustive 18-arm pattern match (`Session.evalErrorCode`) over `Fuaran.Compute.EvalError`, enforced at compile time by `<WarningsAsErrors>FS0025</WarningsAsErrors>`, preserving identical `"DB-SESSION-EVAL-..."` wire codes with zero reflection.
+
+4. **Data-domain in-toto predicate URIs (`Export.PredicateType` & `ReplayVerifier.PredicateType`).**
+   - Moves `Export.PredicateType` off `fuaran-ui.io` to `"https://fuaran-data.io/attestation/db-session/v0.1"`.
+   - Defines `ReplayVerifier.PredicateName = "fuaran-db-session"` and `ReplayVerifier.PredicateType = "https://fuaran-data.io/attestation/fuaran-db-session/v0.1"` for the canonical `VerificationBundle` in-toto Statement v1 projection (`subject[0].digest.sha256` over canonical predicate bytes).
+
+5. **Canonical `VerificationBundle` codec and deterministic `ReplayVerifier` (`ReplayVerifier.fs`).**
+   - `VerificationBundle` joins `DatasetModelHash`, `Dialect` / `DialectVersion` / `ProviderVersion`, `SourceFingerprint` (`BundleSourceFingerprint`, omitting unrecordable `MaxChange` readings while preserving the `sha256:` reading digest), `AdmittedPipelineHash` (`Fuaran.Compute.Pipeline.hash`, `compute-pipeline-sha256-v1`), `StatementHash`, `BoundParamCommitment` (`Plain` when recordable, `Committed` under the host's >=16-byte secret otherwise), `SplitExplanation` (`BundleSplitExplanation` with `FoldSplit.describe` summary and redacted suffix), `ResultDigest`, `RowCount`, canonical sorted/distinct `FactRefs` citations, and an optional opaque host-attached `BundleSignature` at the DSSE signing seam (`Export.pae`).
+   - `ReplayVerifier` keeps `Fuaran.DB.Session` decoupled from external signing packages, provenance fact stores, and database drivers: signatures verify via caller-supplied `SignatureVerifier`, and snapshot statements execute via `SnapshotExecute` (with `ReplayVerifier.ofDialectExecutor` adapting `ReferenceDialect.execute` or any host executor).
+   - `ReplayVerifier.verify` / `verifyDetailed` distinguishes `BundleReplayVerdict.Verified | PolicyRefused | SourceDrifted | ResultMismatch | SignatureInvalid` (named distinctly from `Session.fs`'s `ReplayVerdict`).
+
 ## 2026-12-12 — D30: F\* Policy Noninterference Proof Kernel, `GrantLevel` Diamond Lattice, and Claims Ladder (`Proofs.Oracle` / `Proofs.Ladder`) (Phase 74)
 
 Adds a formal F\* proof kernel (`proofs/PolicyNoninterference.fst`) over `Fuaran.DB.Policy`, `Fuaran.DB.ModelProjection` admissibility order, and `Fuaran.Compute.DataFrame.joinRightNames`, extracted to a standalone oracle (`proofs/oracle/`) and held to the shipped F# code via a machine-checked claims ladder (`proofs.json`).

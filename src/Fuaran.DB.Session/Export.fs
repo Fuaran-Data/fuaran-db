@@ -39,7 +39,7 @@ module Export =
 
     /// The predicate type of a connection record.
     [<Literal>]
-    let PredicateType = "https://fuaran-ui.io/attestation/db-session/v0.1"
+    let PredicateType = "https://fuaran-data.io/attestation/db-session/v0.1"
 
     /// The DSSE payload type.
     [<Literal>]

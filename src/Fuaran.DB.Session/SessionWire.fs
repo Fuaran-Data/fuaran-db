@@ -112,15 +112,15 @@ module SessionWire =
                   "groupKeys", JInt keys
                   "limits", limitsJson limits ]
 
-    let private pipelineJson (p: Transform list) =
+    let internal pipelineJson (p: Transform list) =
         JArr(p |> List.map DataFrameCodec.encodeTransform)
 
-    let private kindTag (k: FingerprintKind) =
+    let internal kindTag (k: FingerprintKind) =
         match k with
         | FingerprintKind.Exact -> "exact"
         | FingerprintKind.Heuristic -> "heuristic"
 
-    let private readingJson (r: FingerprintReading) : JVal =
+    let internal readingJson (r: FingerprintReading) : JVal =
         match r with
         | FingerprintReading.Counter position -> Canonical.typed "counter" [ "position", JStr position ]
         | FingerprintReading.Tables rows ->
@@ -162,7 +162,7 @@ module SessionWire =
         | TableDrift.MissingAtSource t -> Canonical.typed "missingAtSource" [ "table", JStr t ]
         | TableDrift.Unmodelled t -> Canonical.typed "unmodelled" [ "table", JStr t ]
 
-    let private digestJson (d: ResultDigest) : JVal =
+    let internal digestJson (d: ResultDigest) : JVal =
         match d with
         | ResultDigest.Plain h -> Canonical.typed "plain" [ "digest", JStr h ]
         | ResultDigest.Committed h -> Canonical.typed "committed" [ "digest", JStr h ]
@@ -305,17 +305,17 @@ module SessionWire =
     let private parse (text: string) : Result<JVal, WireError> =
         Json.parse text |> Result.mapError WireError.NotJson
 
-    let private typedOf (path: string) (v: JVal) =
+    let internal typedOf (path: string) (v: JVal) =
         result {
             let! fs = fieldsOf path v
             let! tag = str path "$type" fs
             return tag, fs
         }
 
-    let private unknown (path: string) (got: string) (expected: string list) : Result<'a, WireError> =
+    let internal unknown (path: string) (got: string) (expected: string list) : Result<'a, WireError> =
         Error(WireError.UnknownKind(path + ".$type", got, expected))
 
-    let private optField (name: string) (fs: (string * JVal) list) =
+    let internal optField (name: string) (fs: (string * JVal) list) =
         fs |> List.tryFind (fun (k, _) -> k = name) |> Option.map snd
 
     let private boolField (path: string) (name: string) fs =
@@ -521,7 +521,7 @@ module SessionWire =
                 return! unknown path other [ "columnsGranted"; "rowPolicyApplied"; "groupFloorApplied"; "costAdmitted" ]
         }
 
-    let private pipelineOf (path: string) (name: string) fs : Result<Transform list, WireError> =
+    let internal pipelineOf (path: string) (name: string) fs : Result<Transform list, WireError> =
         arr path name fs
         |> Result.bind (
             traverse (fun i v ->
@@ -530,13 +530,13 @@ module SessionWire =
                     WireError.BadExpression(sprintf "%s.%s[%d]" path name i, ColumnCodec.errorString e)))
         )
 
-    let private kindOf (path: string) (tag: string) : Result<FingerprintKind, WireError> =
+    let internal kindOf (path: string) (tag: string) : Result<FingerprintKind, WireError> =
         match tag with
         | "exact" -> Ok FingerprintKind.Exact
         | "heuristic" -> Ok FingerprintKind.Heuristic
         | other -> Error(WireError.UnknownKind(path, other, [ "exact"; "heuristic" ]))
 
-    let private readingOf (path: string) (v: JVal) : Result<FingerprintReading, WireError> =
+    let internal readingOf (path: string) (v: JVal) : Result<FingerprintReading, WireError> =
         result {
             let! tag, fs = typedOf path v
 
@@ -659,7 +659,7 @@ module SessionWire =
             | other -> return! unknown path other [ "inStep"; "drifted"; "missingAtSource"; "unmodelled" ]
         }
 
-    let private digestOf (path: string) (v: JVal) : Result<ResultDigest, WireError> =
+    let internal digestOf (path: string) (v: JVal) : Result<ResultDigest, WireError> =
         result {
             let! tag, fs = typedOf path v
 
@@ -677,7 +677,7 @@ module SessionWire =
             | other -> return! unknown path other [ "plain"; "committed" ]
         }
 
-    let private optStr (path: string) (name: string) fs : Result<string option, WireError> =
+    let internal optStr (path: string) (name: string) fs : Result<string option, WireError> =
         match optField name fs with
         | None -> Ok None
         | Some(JStr s) -> Ok(Some s)

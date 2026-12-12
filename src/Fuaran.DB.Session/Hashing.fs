@@ -1,6 +1,9 @@
 namespace Fuaran.DB.Session
 
+open System
+open System.Text
 open Fuaran.Core
+open Fuaran.Compute
 open Fuaran.DB
 open Fuaran.DB.Provider
 
@@ -93,8 +96,122 @@ module SessionHash =
     let tableText (t: Table) : Result<string, string> =
         ColumnCodec.tryEncode (Embedded t) |> Result.mapError ColumnCodec.errorString
 
-    /// A result's digest: plain over its text when `secret` is `None`, committed under it otherwise.
-    let result (secret: string option) (text: string) : ResultDigest =
+    /// Minimum UTF-8 byte length (128 bits = 16 bytes) enforced on host commitment secrets for
+    /// `ResultDigest.Committed` (`DECISIONS.md` D32).
+    [<Literal>]
+    let minSecretBytes = 16
+
+    /// Validate a commitment secret: must be non-null, non-whitespace, and at least `minSecretBytes`
+    /// UTF-8 bytes (128 bits). Returns `Ok ()` or `Error actualUtf8Bytes`.
+    let validateSecret (secret: string) : Result<unit, int> =
+        if isNull secret || String.IsNullOrWhiteSpace secret then
+            let n =
+                if isNull secret then
+                    0
+                else
+                    Encoding.UTF8.GetByteCount secret
+
+            Error n
+        else
+            let n = Encoding.UTF8.GetByteCount secret
+            if n < minSecretBytes then Error n else Ok()
+
+    let private checkSecret (secret: string) : Result<unit, string> =
+        match validateSecret secret with
+        | Ok() -> Ok()
+        | Error actual ->
+            Error(
+                sprintf
+                    "commitment secret must be non-blank and at least %d UTF-8 bytes (128 bits), got %d byte(s)"
+                    minSecretBytes
+                    actual
+            )
+
+    /// A result's digest: plain over its text when `secret` is `None`, committed under `Some s`
+    /// after enforcing the 16-byte (128-bit) key floor. Returns `Error` when `Some s` is blank or
+    /// shorter than `minSecretBytes`.
+    let tryResult (secret: string option) (text: string) : Result<ResultDigest, string> =
         match secret with
-        | None -> ResultDigest.Plain(digest text)
-        | Some s -> ResultDigest.Committed(digest (Hash.canonicalFields [ "fuaran-db/commit/1"; s; text ]))
+        | None -> Ok(ResultDigest.Plain(digest text))
+        | Some s ->
+            checkSecret s
+            |> Result.map (fun () ->
+                ResultDigest.Committed(digest (Hash.canonicalFields [ "fuaran-db/commit/1"; s; text ])))
+
+    /// A result's digest: plain over its text when `secret` is `None`, committed under it otherwise.
+    /// Raises `ArgumentException` when `Some s` is blank or shorter than 16 UTF-8 bytes.
+    let result (secret: string option) (text: string) : ResultDigest =
+        match tryResult secret text with
+        | Ok d -> d
+        | Error msg -> invalidArg "secret" msg
+
+    /// Canonical `sha256:` digest of a `FingerprintReading`, shared by `Session.budgetKey` and
+    /// `VerificationBundle.SourceFingerprint`.
+    let fingerprintReading (reading: FingerprintReading) : string =
+        match reading with
+        | FingerprintReading.Counter pos -> digest (Hash.canonicalFields [ "fp/counter/1"; pos ])
+        | FingerprintReading.Tables ts ->
+            let fields =
+                ts
+                |> List.sortBy _.Table
+                |> List.collect (fun t -> [ t.Table; string t.Rows; sprintf "%A" t.MaxChange ])
+
+            digest (Hash.canonicalFields ("fp/tables/1" :: fields))
+        | FingerprintReading.File f ->
+            digest (
+                Hash.canonicalFields
+                    [ "fp/file/1"
+                      string f.Size
+                      string f.ModifiedUtcTicks
+                      f.ContentHash |> Option.defaultValue "" ]
+            )
+
+    let private clockFields (clock: ClockWitness option) : string list =
+        match clock with
+        | None -> [ "0" ]
+        | Some fn ->
+            let dtTag, dtVal = cellFields (fn NowGrain.Date)
+            let tsTag, tsVal = cellFields (fn NowGrain.Timestamp)
+            [ "1"; dtTag; dtVal; tsTag; tsVal ]
+
+    /// Canonical pre-image of `Bindings`: sorted scalar parameters, sorted list parameters, and
+    /// optional pinned clock witness evaluated at both `NowGrain.Date` and `NowGrain.Timestamp`.
+    let bindingsText (bindings: Bindings) : string =
+        let scalar =
+            bindings.Params
+            |> Map.toList
+            |> List.sortBy fst
+            |> List.collect (fun (name, c) ->
+                let tag, payload = cellFields c
+                [ name; tag; payload ])
+
+        let lists =
+            bindings.Lists
+            |> Map.toList
+            |> List.sortBy fst
+            |> List.collect (fun (name, cs) ->
+                [ name; string (List.length cs) ]
+                @ (cs
+                   |> List.collect (fun c ->
+                       let tag, payload = cellFields c
+                       [ tag; payload ])))
+
+        Hash.canonicalFields (
+            [ "fuaran-db/bindings/1"; string bindings.Params.Count ]
+            @ scalar
+            @ [ string bindings.Lists.Count ]
+            @ lists
+            @ clockFields bindings.Clock
+        )
+
+    /// Cryptographic commitment to `Bindings`: `Plain` when `secret` is `None` (recordable), or
+    /// `Committed` under `Some s` (validated >= 16 bytes) when non-recordable.
+    let tryCommitBindings (secret: string option) (bindings: Bindings) : Result<ResultDigest, string> =
+        let text = bindingsText bindings
+
+        match secret with
+        | None -> Ok(ResultDigest.Plain(digest text))
+        | Some s ->
+            checkSecret s
+            |> Result.map (fun () ->
+                ResultDigest.Committed(digest (Hash.canonicalFields [ "fuaran-db/param-commit/1"; s; text ])))

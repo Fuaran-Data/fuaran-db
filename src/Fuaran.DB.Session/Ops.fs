@@ -309,6 +309,8 @@ type SessionRejection =
     | RowsMismatch of request: string * detail: string
     /// Recorded operands that are not exactly those the pipeline's joins name.
     | OperandMismatch of request: string * detail: string
+    /// A session commitment secret is blank or below the 16-byte (128-bit) minimum floor.
+    | WeakSecretKey of actualBytes: int * minimumBytes: int
 
 /// The reducer and the stages it admits.
 [<RequireQualifiedAccess>]
@@ -709,6 +711,7 @@ module SessionOps =
         | SessionRejection.VerdictMismatch _ -> "DB-SESSION-VERDICT-MISMATCH"
         | SessionRejection.RowsMismatch _ -> "DB-SESSION-ROWS-MISMATCH"
         | SessionRejection.OperandMismatch _ -> "DB-SESSION-OPERAND-MISMATCH"
+        | SessionRejection.WeakSecretKey _ -> "DB-SESSION-WEAK-SECRET"
 
     /// The rejection as one sentence, naming what is admitted instead.
     let describe (r: SessionRejection) : string =
@@ -737,3 +740,8 @@ module SessionOps =
         | SessionRejection.RowsMismatch(q, detail) -> sprintf "request '%s': %s" q detail
         | SessionRejection.OperandMismatch(q, detail) ->
             sprintf "request '%s': %s; record exactly the operands its joins name, in join order" q detail
+        | SessionRejection.WeakSecretKey(actual, minimum) ->
+            sprintf
+                "the commitment secret is %d UTF-8 byte(s) (or blank); provide a non-blank secret of at least %d bytes (128 bits)"
+                actual
+                minimum

@@ -606,7 +606,14 @@ let tests =
               let now = clock ()
 
               let other =
-                  Session.start actor model ReferenceDialect.dialect "1.0" "session-2" "k" (now ())
+                  Session.start
+                      actor
+                      model
+                      ReferenceDialect.dialect
+                      "1.0"
+                      "session-2"
+                      "a-secret-the-host-keeps"
+                      (now ())
                   |> ok "start"
                   |> Session.request "q1" analyst "orders" (publicPipeline 30) (now ())
                   |> ok "request"
@@ -1907,7 +1914,652 @@ let tests =
                       (now ())
                   |> ok "q6"
 
-              Expect.isOk v6 "ad hoc query under new source fingerprint gets fresh budget bucket" ]
+              Expect.isOk v6 "ad hoc query under new source fingerprint gets fresh budget bucket"
+
+          testCase "Phase 76: Session.start and SessionHash enforce 16-byte (128-bit) minimum secret key"
+          <| fun _ ->
+              let now = clock ()
+
+              // Weak, blank, null, and multi-byte <16 UTF-8 byte secrets must be refused with WeakSecretKey
+              let weakInputs =
+                  [ null, 0
+                    "", 0
+                    "                ", 16
+                    "k", 1
+                    "0123456789abcde", 15
+                    (String.replicate 5 "\u00e9"), 10 ]
+
+              for weak, expectedBytes in weakInputs do
+                  match Session.start actor model ReferenceDialect.dialect "1.0" "s-weak" weak (now ()) with
+                  | Error(SessionRejection.WeakSecretKey(actual, minimum) as rej) ->
+                      Expect.equal actual expectedBytes (sprintf "byte length reported for %A" weak)
+                      Expect.equal minimum 16 "minimum secret length is 16 bytes"
+                      Expect.equal (SessionOps.code rej) "DB-SESSION-WEAK-SECRET" "stable refusal code"
+                      Expect.stringContains (SessionOps.describe rej) "at least 16" "describes minimum"
+                  | other -> failtestf "expected WeakSecretKey for %A, got %A" weak other
+
+                  Expect.isError (SessionHash.tryResult (Some weak) "payload") "tryResult refuses weak secret"
+
+                  Expect.isError
+                      (SessionHash.tryCommitBindings (Some weak) Bindings.none)
+                      "tryCommitBindings refuses weak secret"
+
+                  Expect.throwsT<ArgumentException>
+                      (fun () -> SessionHash.result (Some weak) "payload" |> ignore)
+                      "SessionHash.result refuses weak secret"
+
+              // Exact 16-byte ASCII and 16-byte UTF-8 (8 x U+00E9) boundaries must be admitted
+              for valid in [ "0123456789abcdef"; String.replicate 8 "\u00e9" ] do
+                  Expect.isOk
+                      (Session.start actor model ReferenceDialect.dialect "1.0" "s-ok" valid (now ()))
+                      (sprintf "16-byte UTF-8 secret %A must be accepted" valid)
+
+                  Expect.isOk (SessionHash.tryResult (Some valid) "payload") "tryResult accepts 16-byte secret"
+
+                  Expect.isOk
+                      (SessionHash.tryCommitBindings (Some valid) Bindings.none)
+                      "tryCommitBindings accepts 16-byte secret"
+
+          testCase "Phase 76: Recording.redactExpr and Session.lower redact InterpolateBound runtime values"
+          <| fun _ ->
+              // Constant knots (Interpolate) and unbound parameter names (InterpolateParam) stay unredacted
+              let literalCurve =
+                  Interpolate(Col "amount", [ 0.0, 0.0; 10.0, 1.0 ], InterpKind.Linear, InterpOutside.Clamp)
+
+              let keptLit, keptLitCount = Recording.redactExpr literalCurve
+              Expect.equal keptLitCount 0 "constant curve knots are not redacted"
+              Expect.equal keptLit literalCurve "constant curve stays intact"
+
+              let paramCurve =
+                  InterpolateParam(Col "amount", "k", InterpKind.Step, InterpOutside.Clamp)
+
+              let keptParam, keptParamCount = Recording.redactExpr paramCurve
+              Expect.equal keptParamCount 0 "unbound InterpolateParam carries no value"
+              Expect.equal keptParam paramCurve "unbound InterpolateParam stays intact"
+
+              // Bound interpolation values (InterpolateBound) and nested literals must be stripped
+              let boundExpr =
+                  InterpolateBound(
+                      Binary(Add, Col "customer_id", Lit(Int 99)),
+                      "knots_param",
+                      [ Str secretEmail; Int 42 ],
+                      InterpKind.Linear,
+                      InterpOutside.Clamp
+                  )
+
+              let redactedExpr, exprCount = Recording.redactExpr boundExpr
+              Expect.equal exprCount 2 "nested literal + bound interpolation cell list counted"
+
+              Expect.equal
+                  redactedExpr
+                  (InterpolateParam(
+                      Binary(Add, Col "customer_id", Param "withheld:1"),
+                      "withheld:2",
+                      InterpKind.Linear,
+                      InterpOutside.Clamp
+                  ))
+                  "InterpolateBound becomes InterpolateParam with withheld slot"
+
+              // End-to-end Session.lower over non-recordable personal table with list-bound InterpolateParam
+              let now = clock ()
+              let interpTag = "secret-knot-token-999"
+
+              let s0 =
+                  Session.start actor model ReferenceDialect.dialect "1.0" "s-interp" "a-secret-the-host-keeps" (now ())
+                  |> ok "start"
+
+              let interpPipeline =
+                  [ Project [ "customer_id", "customer_id"; "email", "email" ]
+                    Derive("interp", InterpolateParam(Col "customer_id", "k", InterpKind.Linear, InterpOutside.Clamp))
+                    Limit(Slot.Lit 5, Slot.Lit 0) ]
+
+              let s1, verdict =
+                  s0
+                  |> Session.requestWithMode
+                      AdmitMode.RegisteredTemplate
+                      "q1"
+                      analyst
+                      "customers"
+                      []
+                      interpPipeline
+                      (now ())
+                  |> ok "request"
+
+              Expect.isOk verdict "RegisteredTemplate admits Derive over personal table for analyst"
+
+              let bindings =
+                  { Bindings.none with
+                      Lists = Map.ofList [ "k", [ Str secretEmail; Str interpTag ] ] }
+
+              let s2, _ = s1 |> Session.lower "q1" bindings (now ()) |> ok "lower"
+              let wire = Export.wire s2.Records
+              Expect.isFalse (wire.Contains secretEmail) "wire must not contain secretEmail from InterpolateBound"
+              Expect.isFalse (wire.Contains interpTag) "wire must not contain runtime bound tag from InterpolateBound"
+
+              let _, foldedState = SessionWire.read (Some s2.Head) wire |> ok "round-trip wire"
+              let split = foldedState.Requests["q1"].Split |> Option.get
+              Expect.equal split.Redacted 1 "Lowered suffix records redacted InterpolateBound value"
+
+          testCase "Phase 76: Session.evalErrorCode matches all 18 EvalError cases exhaustively without reflection"
+          <| fun _ ->
+              let cases: EvalError list =
+                  [ EvalError.UnknownColumn("x", [ "a" ])
+                    EvalError.TypeError "bad type"
+                    EvalError.AggError "bad agg"
+                    EvalError.JoinError "bad join"
+                    EvalError.ArityError("f", 2, 1)
+                    EvalError.UnresolvedSource "t"
+                    EvalError.OverflowError "overflow"
+                    EvalError.UnboundParam("p", [ "q" ])
+                    EvalError.UnpinnedClock NowGrain.Date
+                    EvalError.UnitMismatch("step", Col "x", "kg", "m")
+                    EvalError.FunctionError("fn", "bad")
+                    EvalError.RecursiveFunction [ "a"; "a" ]
+                    EvalError.ExpansionTooLarge("fn", 100)
+                    EvalError.InvalidKnots "too few"
+                    EvalError.UnsupportedFit("gamma", "identity")
+                    EvalError.FitError "no convergence"
+                    EvalError.KMeansError "bad k"
+                    EvalError.BootstrapError "bad spec" ]
+
+              for err in cases do
+                  let expected = "DB-SESSION-EVAL-" + (EvalError.kind err).ToUpperInvariant()
+                  Expect.equal (Session.evalErrorCode err) expected (sprintf "wire code for %s" (EvalError.kind err))
+
+              // End-to-end Session.run failure records the exhaustive wire code without reflection
+              let now = clock ()
+
+              let s0 =
+                  Session.start
+                      actor
+                      model
+                      ReferenceDialect.dialect
+                      "1.0"
+                      "s-eval-err"
+                      "a-secret-the-host-keeps"
+                      (now ())
+                  |> ok "start"
+
+              let overflowSuffix =
+                  [ Filter(Binary(StartsWith, Col "channel", Lit(Str "w")))
+                    Derive("boom", Binary(Add, Col "amount", Lit(Int System.Int32.MaxValue)))
+                    Limit(Slot.Lit 5, Slot.Lit 0) ]
+
+              let s1, admitRes =
+                  s0
+                  |> Session.requestWithMode
+                      AdmitMode.RegisteredTemplate
+                      "q1"
+                      analyst
+                      "orders"
+                      []
+                      overflowSuffix
+                      (now ())
+                  |> ok "request"
+
+              Expect.isOk admitRes "overflowSuffix admitted cleanly"
+
+              let s2, _ = s1 |> Session.lower "q1" Bindings.none (now ()) |> ok "lower"
+
+              let s3, runRes =
+                  s2
+                  |> Session.run
+                      "q1"
+                      (engine model (ref 0))
+                      now
+                      (fun n -> Error(EvalError.UnresolvedSource n))
+                      Bindings.none
+                  |> ok "run"
+
+              Expect.isError runRes "int32 overflow in local suffix fails evaluation"
+
+              match (Session.account s3.State "q1" |> Option.get).Outcome with
+              | Some(Outcome.Failed(code, _)) ->
+                  Expect.equal code "DB-SESSION-EVAL-OVERFLOWERROR" "recorded EvalError wire code"
+              | other -> failtestf "expected Outcome.Failed, got %A" other
+
+          testCase "Phase 76: Export.PredicateType names data domain and moves off fuaran-ui.io"
+          <| fun _ ->
+              Expect.isFalse (Export.PredicateType.Contains "fuaran-ui.io") "PredicateType must move off fuaran-ui.io"
+              Expect.stringContains Export.PredicateType "fuaran-data" "PredicateType names data domain"
+              Expect.equal ReplayVerifier.PredicateName "fuaran-db-session" "registered predicate short name"
+              Expect.stringContains ReplayVerifier.PredicateType "fuaran-data" "bundle predicate URI names data domain"
+
+              Expect.stringContains
+                  ReplayVerifier.PredicateType
+                  "fuaran-db-session"
+                  "bundle predicate URI names fuaran-db-session"
+
+          testCase
+              "Phase 76: VerificationBundle export, codec round-trip, and ReplayVerifier distinguish all 5 verdicts"
+          <| fun _ ->
+              let hmacVerify (secretKey: string) : SignatureVerifier =
+                  fun sigEnv pae ->
+                      let expected = (hmac secretKey).Sign pae
+
+                      try
+                          let actual = Convert.FromBase64String sigEnv.Signature
+                          CryptographicOperations.FixedTimeEquals(ReadOnlySpan actual, ReadOnlySpan expected)
+                      with _ ->
+                          false
+
+              let hostKey = "witness-signing-key-at-least-16-bytes"
+              let verifier = hmacVerify hostKey
+
+              // 1. Recordable public session with guard + Fact ID citations -> Verified
+              let s = drive model (engine model (ref 0))
+
+              let factRefs =
+                  [ "modelled-fact:sha256:bbbb"; "fact:sha256:aaaa"; "fact:sha256:aaaa" ]
+
+              let bundle =
+                  ReplayVerifier.ofSession "q1" factRefs (Some(hmac hostKey)) s
+                  |> ok "ofSession q1"
+
+              Expect.equal
+                  bundle.FactRefs
+                  [ "fact:sha256:aaaa"; "modelled-fact:sha256:bbbb" ]
+                  "FactRefs sorted and distinct"
+
+              Expect.equal bundle.PipelineHashAlgorithm Pipeline.hashAlgorithm "compute-pipeline-sha256-v1"
+              Expect.equal bundle.SplitExplanation.Lowered 3 "3 steps lowered"
+              Expect.equal bundle.SplitExplanation.Planned 4 "4 planned steps"
+              Expect.equal bundle.SplitExplanation.Boundary (Some "afterOrder") "boundary afterOrder"
+              Expect.equal bundle.SplitExplanation.SuffixRedacted 0 "recordable suffix unredacted"
+              Expect.isNonEmpty bundle.SplitExplanation.Summary "split summary populated"
+
+              Expect.isNone
+                  bundle.SourceFingerprint.Reading
+                  "withheld customers table omits reading while preserving digest"
+
+              Expect.isNonEmpty bundle.SourceFingerprint.Digest "fingerprint digest populated"
+
+              // Wire JSON codec and in-toto Statement round-trip
+              let encoded = ReplayVerifier.encode bundle
+              let decoded = ReplayVerifier.decode encoded |> ok "decode bundle"
+              Expect.equal decoded bundle "bundle wire codec round-trips identically"
+              Expect.equal (ReplayVerifier.encode decoded) encoded "re-encodes byte-for-byte"
+
+              let stmtBytes = ReplayVerifier.statementBytes bundle
+              let stmtText = Encoding.UTF8.GetString stmtBytes
+              Expect.stringContains stmtText ReplayVerifier.PredicateType "statement carries fuaran-db-session URI"
+              Expect.stringContains stmtText Export.StatementType "statement carries in-toto v1 type"
+
+              let decodedFromStmt =
+                  ReplayVerifier.decodeStatement stmtBytes bundle.Signature
+                  |> ok "decodeStatement"
+
+              Expect.equal decodedFromStmt bundle "statement round-trips to same bundle"
+
+              let fpReading = readingOf model held.["orders"] held.["customers"]
+
+              let baseInputs: ReplayInputs =
+                  { Model = model
+                    Subject = analyst
+                    AdmitMode = AdmitMode.AdHoc
+                    Table = "orders"
+                    Operands = []
+                    Pipeline = publicPipeline 10
+                    Bindings = Bindings.none
+                    Dialect = ReferenceDialect.dialect
+                    DialectVersion = Some "1.0"
+                    Snapshot = held
+                    Execute = ReplayVerifier.ofDialectExecutor ReferenceDialect.execute
+                    CurrentFingerprint = Some fpReading
+                    ReportedSchema = None
+                    Secret = None
+                    VerifySignature = Some verifier }
+
+              Expect.equal
+                  (ReplayVerifier.verify baseInputs decoded)
+                  BundleReplayVerdict.Verified
+                  "valid signed bundle verifies cleanly"
+
+              // 2. SignatureInvalid: wrong verifier key, tampered signature, unsigned when required, or tampered field
+              Expect.equal
+                  (ReplayVerifier.verify
+                      { baseInputs with
+                          VerifySignature = Some(hmacVerify "wrong-signing-key-16b") }
+                      decoded)
+                  BundleReplayVerdict.SignatureInvalid
+                  "wrong signing key -> SignatureInvalid"
+
+              let badSigBundle =
+                  { decoded with
+                      Signature =
+                          decoded.Signature
+                          |> Option.map (fun sg ->
+                              { sg with
+                                  Signature = Convert.ToBase64String [| 1uy; 2uy; 3uy |] }) }
+
+              Expect.equal
+                  (ReplayVerifier.verify baseInputs badSigBundle)
+                  BundleReplayVerdict.SignatureInvalid
+                  "tampered signature bytes -> SignatureInvalid"
+
+              let badBase64Bundle =
+                  { decoded with
+                      Signature =
+                          decoded.Signature
+                          |> Option.map (fun sg ->
+                              { sg with
+                                  Signature = "not!valid!base64" }) }
+
+              Expect.equal
+                  (ReplayVerifier.verify
+                      { baseInputs with
+                          VerifySignature = None }
+                      badBase64Bundle)
+                  BundleReplayVerdict.SignatureInvalid
+                  "malformed base64 signature -> SignatureInvalid even when callback absent"
+
+              Expect.equal
+                  (ReplayVerifier.verify baseInputs { decoded with Signature = None })
+                  BundleReplayVerdict.SignatureInvalid
+                  "unsigned bundle when verifier supplied -> SignatureInvalid"
+
+              Expect.equal
+                  (ReplayVerifier.verify
+                      baseInputs
+                      { decoded with
+                          RowCount = decoded.RowCount + 1 })
+                  BundleReplayVerdict.SignatureInvalid
+                  "tampered field on signed bundle -> SignatureInvalid"
+
+              // 3. PolicyRefused: revoked grant, modified model, tampered pipeline hash, or tampered split
+              let unsignedInputs =
+                  { baseInputs with
+                      VerifySignature = None }
+
+              let unsignedBundle = { decoded with Signature = None }
+
+              let nobody =
+                  { analyst with
+                      Principal = "nobody"
+                      Grants = [] }
+
+              Expect.equal
+                  (ReplayVerifier.verify
+                      { unsignedInputs with Subject = nobody }
+                      { unsignedBundle with
+                          Principal = "nobody" })
+                  BundleReplayVerdict.PolicyRefused
+                  "unauthorised subject -> PolicyRefused"
+
+              let stricterModel =
+                  model
+                  |> Sample.replace "c:orders.amount" (fun n ->
+                      match n.Kind with
+                      | NodeKind.Column c ->
+                          { n with
+                              Kind = NodeKind.Column { c with Classification = "personal" } }
+                      | _ -> n)
+
+              Expect.equal
+                  (ReplayVerifier.verify
+                      { unsignedInputs with
+                          Model = stricterModel }
+                      unsignedBundle)
+                  BundleReplayVerdict.PolicyRefused
+                  "model hash mismatch -> PolicyRefused"
+
+              Expect.equal
+                  (ReplayVerifier.verify
+                      unsignedInputs
+                      { unsignedBundle with
+                          AdmittedPipelineHash = "sha256:" + String.replicate 64 "0" })
+                  BundleReplayVerdict.PolicyRefused
+                  "admitted pipeline hash mismatch -> PolicyRefused"
+
+              Expect.equal
+                  (ReplayVerifier.verify
+                      unsignedInputs
+                      { unsignedBundle with
+                          SplitExplanation =
+                              { unsignedBundle.SplitExplanation with
+                                  Lowered = 2 } })
+                  BundleReplayVerdict.PolicyRefused
+                  "split explanation mismatch -> PolicyRefused"
+
+              // 4. SourceDrifted: changed row count / max change, missing fingerprint, or drifted schema
+              let movedOrders =
+                  tableOf
+                      [ "order_id", IntType
+                        "customer_id", IntType
+                        "amount", IntType
+                        "channel", StringType
+                        "updated_at", (TimestampType TimeUnit.Seconds) ]
+                      [ [ Int 1; Int 7; Int 40; Str "web"; Timestamp "2026-10-01T08:00:00Z" ]
+                        [ Int 2; Int 7; Int 5; Str "shop"; Timestamp "2026-10-02T08:00:00Z" ]
+                        [ Int 3; Int 8; Int 25; Str "web"; Timestamp "2026-10-03T08:00:00Z" ]
+                        [ Int 4; Int 9; Int 60; Str "retail"; Timestamp "2026-10-04T08:00:00Z" ]
+                        [ Int 5; Int 9; Int 99; Str "web"; Timestamp "2026-10-06T08:00:00Z" ] ]
+
+              let driftedFp = readingOf model movedOrders held.["customers"]
+
+              Expect.equal
+                  (ReplayVerifier.verify
+                      { baseInputs with
+                          CurrentFingerprint = Some driftedFp }
+                      decoded)
+                  BundleReplayVerdict.SourceDrifted
+                  "moved source fingerprint -> SourceDrifted"
+
+              Expect.equal
+                  (ReplayVerifier.verify
+                      { baseInputs with
+                          CurrentFingerprint = None }
+                      decoded)
+                  BundleReplayVerdict.SourceDrifted
+                  "missing current fingerprint -> SourceDrifted"
+
+              let driftedSchema: ReportedSchema =
+                  { Tables =
+                      [ { Name = "dbo.orders"
+                          Columns = Sample.fields [ "ORDER_ID", StringType ] } ] }
+
+              Expect.equal
+                  (ReplayVerifier.verify
+                      { baseInputs with
+                          ReportedSchema = Some driftedSchema }
+                      decoded)
+                  BundleReplayVerdict.SourceDrifted
+                  "drifted reported schema -> SourceDrifted"
+
+              // 5. ResultMismatch: silent snapshot cell tamper (same fingerprint!), tampered digest, wrong rowCount
+              let tamperedOrders =
+                  tableOf
+                      [ "order_id", IntType
+                        "customer_id", IntType
+                        "amount", IntType
+                        "channel", StringType
+                        "updated_at", (TimestampType TimeUnit.Seconds) ]
+                      [ [ Int 1; Int 7; Int 41; Str "web"; Timestamp "2026-10-01T08:00:00Z" ]
+                        [ Int 2; Int 7; Int 5; Str "shop"; Timestamp "2026-10-02T08:00:00Z" ]
+                        [ Int 3; Int 8; Int 25; Str "web"; Timestamp "2026-10-03T08:00:00Z" ]
+                        [ Int 4; Int 9; Int 60; Str "retail"; Timestamp "2026-10-04T08:00:00Z" ] ]
+
+              Expect.equal
+                  (ReplayVerifier.verify
+                      { baseInputs with
+                          Snapshot = Map.add "orders" tamperedOrders held }
+                      decoded)
+                  BundleReplayVerdict.ResultMismatch
+                  "in-place data mutation with unchanged heuristic fingerprint -> ResultMismatch"
+
+              Expect.equal
+                  (ReplayVerifier.verify
+                      unsignedInputs
+                      { unsignedBundle with
+                          ResultDigest = ResultDigest.Plain("sha256:" + String.replicate 64 "f") })
+                  BundleReplayVerdict.ResultMismatch
+                  "tampered ResultDigest -> ResultMismatch"
+
+              Expect.equal
+                  (ReplayVerifier.verify unsignedInputs { unsignedBundle with RowCount = 99 })
+                  BundleReplayVerdict.ResultMismatch
+                  "tampered RowCount -> ResultMismatch"
+
+              // 6. Unrecordable session (personal): Committed digest & BoundParamCommitment + zero secret leaks
+              let personalBundle =
+                  ReplayVerifier.ofSession "q2" [ "fact:sha256:cccc" ] (Some(hmac hostKey)) s
+                  |> ok "ofSession q2"
+
+              let personalWire = ReplayVerifier.encode personalBundle
+              Expect.isFalse (personalWire.Contains secretEmail) "unrecordable bundle wire must not leak secretEmail"
+              Expect.isFalse (personalWire.Contains needle) "unrecordable bundle wire must not leak needle"
+              Expect.isFalse (personalWire.Contains secretChange) "unrecordable bundle wire must not leak secretChange"
+              Expect.isNone personalBundle.SourceFingerprint.Reading "unrecordable bundle omits fingerprint reading"
+
+              match personalBundle.ResultDigest, personalBundle.BoundParamCommitment with
+              | ResultDigest.Committed _, ResultDigest.Committed _ -> ()
+              | other -> failtestf "expected both ResultDigest and BoundParamCommitment Committed, got %A" other
+
+              let personalInputs: ReplayInputs =
+                  { Model = model
+                    Subject = analyst
+                    AdmitMode = AdmitMode.AdHoc
+                    Table = "customers"
+                    Operands = []
+                    Pipeline = personalPipeline
+                    Bindings = Bindings.none
+                    Dialect = ReferenceDialect.dialect
+                    DialectVersion = Some "1.0"
+                    Snapshot = held
+                    Execute = ReplayVerifier.ofDialectExecutor ReferenceDialect.execute
+                    CurrentFingerprint = Some fpReading
+                    ReportedSchema = None
+                    Secret = Some "a-secret-the-host-keeps"
+                    VerifySignature = Some verifier }
+
+              Expect.equal
+                  (ReplayVerifier.verify personalInputs personalBundle)
+                  BundleReplayVerdict.Verified
+                  "unrecordable committed bundle verifies with host secret"
+
+              Expect.equal
+                  (ReplayVerifier.verify { personalInputs with Secret = None } personalBundle)
+                  BundleReplayVerdict.ResultMismatch
+                  "unrecordable committed bundle without secret -> ResultMismatch"
+
+              Expect.equal
+                  (ReplayVerifier.verify
+                      { personalInputs with
+                          Secret = Some "wrong-host-secret-16bytes" }
+                      personalBundle)
+                  BundleReplayVerdict.ResultMismatch
+                  "unrecordable committed bundle with wrong secret -> ResultMismatch"
+
+              // Downgrading Committed -> Plain on unrecordable request violates D9 -> PolicyRefused
+              Expect.equal
+                  (ReplayVerifier.verify
+                      { personalInputs with
+                          VerifySignature = None }
+                      { personalBundle with
+                          Signature = None
+                          ResultDigest = ResultDigest.Plain("sha256:" + String.replicate 64 "0") })
+                  BundleReplayVerdict.PolicyRefused
+                  "downgrading Committed to Plain on unrecordable query -> PolicyRefused"
+
+              // 7. Grouped operand + parameterized Bindings + allRecordable reading retention
+              let now = clock ()
+              let opModel = operandModelWith [ "public"; "personal" ]
+
+              let paramPipeline =
+                  [ Project [ "customer_id", "customer_id" ]
+                    Join(Ref "spend", [ "customer_id", "customer_id" ], Left)
+                    Filter(Binary(Gt, Col "top", Param "minTop"))
+                    Sort [ Slot.Lit "customer_id", Asc ]
+                    Limit(Slot.Lit 100, Slot.Lit 0) ]
+
+              let paramBindings =
+                  { Bindings.none with
+                      Params = Map.ofList [ "minTop", Int 10 ] }
+
+              let ps0 =
+                  Session.start
+                      actor
+                      opModel
+                      ReferenceDialect.dialect
+                      "1.0"
+                      "s-param"
+                      "a-secret-the-host-keeps"
+                      (now ())
+                  |> ok "start"
+
+              let ps1, _ =
+                  ps0
+                  |> Session.requestWithMode
+                      AdmitMode.RegisteredTemplate
+                      "q1"
+                      analyst
+                      "customers"
+                      [ spend ]
+                      paramPipeline
+                      (now ())
+                  |> ok "request"
+
+              let ps2, _ = ps1 |> Session.lower "q1" paramBindings (now ()) |> ok "lower"
+              let opReading = readingOf opModel held.["orders"] held.["customers"]
+              let ps3 = ps2 |> Session.guard "q1" "s:shop" opReading (now ()) |> ok "guard"
+
+              let ps4, _ =
+                  ps3
+                  |> Session.run "q1" (engine opModel (ref 0)) now resolveHeld paramBindings
+                  |> ok "run"
+
+              let opBundle = ReplayVerifier.ofSession "q1" [] None ps4 |> ok "ofSession operand"
+              Expect.isSome opBundle.SourceFingerprint.Reading "fully recordable bundle retains Reading"
+
+              let opInputs: ReplayInputs =
+                  { Model = opModel
+                    Subject = analyst
+                    AdmitMode = AdmitMode.RegisteredTemplate
+                    Table = "customers"
+                    Operands = [ spend ]
+                    Pipeline = paramPipeline
+                    Bindings = paramBindings
+                    Dialect = ReferenceDialect.dialect
+                    DialectVersion = Some "1.0"
+                    Snapshot = held
+                    Execute = ReplayVerifier.ofDialectExecutor ReferenceDialect.execute
+                    CurrentFingerprint = Some opReading
+                    ReportedSchema = None
+                    Secret = None
+                    VerifySignature = None }
+
+              Expect.equal
+                  (ReplayVerifier.verify opInputs opBundle)
+                  BundleReplayVerdict.Verified
+                  "parameterized grouped-operand RegisteredTemplate bundle verifies"
+
+              Expect.equal
+                  (ReplayVerifier.verify
+                      { opInputs with
+                          Bindings =
+                              { Bindings.none with
+                                  Params = Map.ofList [ "minTop", Int 20 ] } }
+                      opBundle)
+                  BundleReplayVerdict.ResultMismatch
+                  "mutated parameter binding fails BoundParamCommitment -> ResultMismatch"
+
+              // 8. Strict wire decode rejects for VerificationBundle
+              match ReplayVerifier.decode (encoded.Replace("\"rowCount\":", "\"extraField\":1,\"rowCount\":")) with
+              | Error(WireError.UnknownField(_, "extraField")) -> ()
+              | other -> failtestf "expected UnknownField, got %A" other
+
+              match ReplayVerifier.decode (encoded.Replace("\"version\":1", "\"version\":2")) with
+              | Error(WireError.UnsupportedVersion(2, [ 1 ])) -> ()
+              | other -> failtestf "expected UnsupportedVersion, got %A" other
+
+              let tamperedStmt =
+                  Encoding.UTF8.GetBytes(
+                      (Encoding.UTF8.GetString stmtBytes).Replace("\"sha256\":\"", "\"sha256\":\"0000")
+                  )
+
+              match ReplayVerifier.decodeStatement tamperedStmt None with
+              | Error(WireError.WrongShape _) -> ()
+              | other -> failtestf "expected WrongShape on tampered statement subject digest, got %A" other ]
 
 // ---- the corpus vectors (`--write-fixtures`) ----
 

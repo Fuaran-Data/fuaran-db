@@ -157,6 +157,7 @@ module StreamLaws =
         | SessionRejection.VerdictMismatch _
         | SessionRejection.RowsMismatch _ -> text <> ""
         | SessionRejection.OperandMismatch _ -> text.Contains "record exactly the operands"
+        | SessionRejection.WeakSecretKey _ -> text.Contains "at least"
 
     let private rowsText (rows: Cell list list) : string =
         Canonical.write Rendering.CrossHost (JArr(rows |> List.map (fun r -> JArr(r |> List.map SessionWire.cellJson))))
