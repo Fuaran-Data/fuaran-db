@@ -60,12 +60,14 @@ jobs:
         run: ./gates/check-publication-boundary.ps1 -History
 
       # Format, build, the Expecto suite. Every package restores from nuget.org. Both engine-backed
-      # dialect legs are ARMED here, against the service containers above: each creates a database of
-      # its own on its engine, runs the kit and the schema leg in it, and drops it. A run whose output
-      # says either leg is PENDING did not reach its engine.
+      # dialect legs and the live-container differential fuzzer are ARMED here, against the service
+      # containers above: each creates a database of its own on its engine, runs the kit, the schema
+      # leg, and the seeded differential fuzz suite in it, and drops it. A run whose output says
+      # any live-DB leg is PENDING did not reach its engine.
       - name: Verify
         shell: pwsh
         env:
           FUARAN_DB_SQLSERVER: "Server=localhost,1433;User ID=sa;Password=Fuaran-DB-ci-1;TrustServerCertificate=True"
           FUARAN_DB_POSTGRESQL: "Host=localhost;Port=5432;Username=postgres;Password=Fuaran-DB-ci-1;Database=postgres"
+          FUARAN_DB_FUZZ_SEEDS: "128"
         run: ./verify.ps1

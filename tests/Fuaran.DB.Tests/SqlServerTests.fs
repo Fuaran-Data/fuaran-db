@@ -119,7 +119,7 @@ let private addParameter (cmd: SqlCommand) (name: string) (ty: ColumnType) (valu
 
     cmd.Parameters.Add p |> ignore
 
-let private nonQuery (conn: SqlConnection) (text: string) =
+let nonQuery (conn: SqlConnection) (text: string) =
     use cmd = new SqlCommand(text, conn)
     cmd.ExecuteNonQuery() |> ignore
 
@@ -194,7 +194,7 @@ let sqlHost (conn: SqlConnection) : Host =
                 Error(HostFailure.Failed e.Message) }
 
 /// The engine's version and the database's collation.
-let private describeEngine (conn: SqlConnection) : string * string =
+let describeEngine (conn: SqlConnection) : string * string =
     use cmd =
         new SqlCommand(
             "SELECT CAST(SERVERPROPERTY('ProductVersion') AS nvarchar(128)) + ' ' + CAST(SERVERPROPERTY('Edition') AS nvarchar(128)), CAST(DATABASEPROPERTYEX(DB_NAME(), 'Collation') AS nvarchar(128))",
@@ -208,7 +208,7 @@ let private describeEngine (conn: SqlConnection) : string * string =
 /// The kit against the configured engine, in a database created for the run and dropped after it.
 /// `f` over a connection to a fresh database on the configured server, named from `prefix` and dropped
 /// afterwards.
-let private withDatabase (prefix: string) (connectionString: string) (f: SqlConnection -> 'a) : 'a =
+let withDatabase (prefix: string) (connectionString: string) (f: SqlConnection -> 'a) : 'a =
     let database = prefix + Guid.NewGuid().ToString("N").Substring(0, 12)
 
     use master = new SqlConnection(connectionString)
