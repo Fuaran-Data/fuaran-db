@@ -107,7 +107,7 @@ let private addParameter (cmd: NpgsqlCommand) (ty: ColumnType) (value: Cell) =
 
     cmd.Parameters.Add p |> ignore
 
-let private nonQuery (conn: NpgsqlConnection) (text: string) =
+let nonQuery (conn: NpgsqlConnection) (text: string) =
     use cmd = new NpgsqlCommand(text, conn)
     cmd.ExecuteNonQuery() |> ignore
 
@@ -179,7 +179,7 @@ let pgHost (conn: NpgsqlConnection) : Host =
                 Error(HostFailure.Failed e.Message) }
 
 /// The engine's version and the database's collation and its provider.
-let private describeEngine (conn: NpgsqlConnection) : string * string =
+let describeEngine (conn: NpgsqlConnection) : string * string =
     use cmd =
         new NpgsqlCommand(
             // `datlocprovider` is a `"char"`, which `||` cannot join to text without a cast; under the ICU
@@ -197,12 +197,7 @@ let private describeEngine (conn: NpgsqlConnection) : string * string =
 /// dialect that does not re-declare the collation it reads strings under is caught.
 /// `f` over a connection to a fresh UTF-8 database on the configured engine, named from `prefix` and
 /// dropped afterwards. `linguistic` creates it under the ICU root locale.
-let private withDatabase
-    (prefix: string)
-    (linguistic: bool)
-    (connectionString: string)
-    (f: NpgsqlConnection -> 'a)
-    : 'a =
+let withDatabase (prefix: string) (linguistic: bool) (connectionString: string) (f: NpgsqlConnection -> 'a) : 'a =
     let database = prefix + Guid.NewGuid().ToString("N").Substring(0, 12)
 
     use admin = new NpgsqlConnection(connectionString)

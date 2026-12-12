@@ -26,6 +26,7 @@
     <Compile Include="SubstraitSurveyTests.fs" />
     <Compile Include="SqlServerTests.fs" />
     <Compile Include="PostgreSqlTests.fs" />
+    <Compile Include="DifferentialFuzzTests.fs" />
     <Compile Include="SessionTests.fs" />
     <Compile Include="FieldTests.fs" />
     <Compile Include="GateReadsCensusTests.fs" />
