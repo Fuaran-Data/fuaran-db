@@ -1924,6 +1924,10 @@ dialect does is still done per consuming engine. Five rulings, each with what wo
    | `StdDev` | `std_dev`, `distribution: POPULATION` | outside | D4.4; this is the one option the consumer reads |
    | `First` | (none; `any_value` is arbitrary) | outside | D4.4 |
    | `Last` | (none) | outside | D4.4 |
+   | `WeightedSum` | (none) | outside | D4.4; weighted aggregate evaluated in memory |
+   | `WeightedMean` | (none) | outside | D4.4; weighted aggregate evaluated in memory |
+   | `WeightedVariance` | (none) | outside | D4.4; weighted aggregate evaluated in memory |
+   | `EffectiveN` | (none) | outside | D4.4; weighted aggregate evaluated in memory |
    | `Inner` | `JOIN_TYPE_INNER` | mapped | |
    | `Left` | `JOIN_TYPE_LEFT` | mapped | |
    | `Semi` | `JOIN_TYPE_LEFT_SEMI` | mapped | |

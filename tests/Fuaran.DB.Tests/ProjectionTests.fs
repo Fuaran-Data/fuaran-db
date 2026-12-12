@@ -6,6 +6,7 @@ open Expecto
 open Fuaran.Core
 open Fuaran.Compute
 open Fuaran.DB
+open Fuaran.DB.Conformance
 
 let private grant (cls: string) (level: GrantLevel) : Grant = { Classification = cls; Level = level }
 
@@ -341,9 +342,16 @@ let tests =
                         [ "email" ],
                         [ { Name = "n"
                             Fn = Count
-                            Of = "customer_id" } ]
+                            Of = "customer_id"
+                            Weight = None } ]
                     )
-                    GroupBy([], [ { Name = "keys"; Fn = Count; Of = "n" } ]) ]
+                    GroupBy(
+                        [],
+                        [ { Name = "keys"
+                            Fn = Count
+                            Of = "n"
+                            Weight = None } ]
+                    ) ]
 
               match ModelProjection.admits p (Ref "customers") regrouped with
               | Ok cols -> Expect.contains cols (customerCol "email" "personal", GrantLevel.Keyed) "admitted as a key"
@@ -543,7 +551,7 @@ let tests =
 
           testCase "the projection laws hold over the sample, with every verdict and shape reached"
           <| fun _ ->
-              let results = ModelProjection.Laws.laws 1907 2000
+              let results = ModelProjectionLaws.laws 1907 2000
               census "ModelProjectionLaws" results
               Expect.isEmpty (failed results) "every projection law holds"
 
@@ -551,7 +559,7 @@ let tests =
           <| fun _ ->
               // A requester-side check that forgot the withheld columns: the same column authorisation
               // over the projection, every table taken as whole. The agreement law must catch it.
-              let leaky (c: ModelProjection.Laws.Case) =
+              let leaky (c: ModelProjectionLaws.Case) =
                   let p = ModelProjection.project c.Model c.Grants
 
                   let subject =
@@ -563,7 +571,7 @@ let tests =
                   Policy.columns c.Model { subject with Grants = c.Grants } c.Source c.Pipeline
 
               let disagreements =
-                  ModelProjection.Laws.sample 1907 600
+                  ModelProjectionLaws.sample 1907 600
                   |> List.filter (fun c ->
                       match leaky c with
                       | Ok _, Error _ -> true

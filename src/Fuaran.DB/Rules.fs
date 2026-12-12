@@ -112,7 +112,11 @@ module ModelRules =
         | Sum
         | Mean
         | Median
-        | StdDev -> true
+        | StdDev
+        | WeightedSum
+        | WeightedMean
+        | WeightedVariance
+        | EffectiveN -> true
         | Min
         | Max
         | Count

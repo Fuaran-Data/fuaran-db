@@ -2,6 +2,7 @@ namespace Fuaran.DB.Provider
 
 open Fuaran.Core
 open Fuaran.Compute
+open Fuaran.DB
 
 /// Why the provider lowers no further — one case per reason (DECISIONS.md D4). Step indices count
 /// the PLANNED pipeline's steps from 1; step 0 is the pipeline's source.
@@ -235,3 +236,89 @@ module Refusal =
         | Refusal.MayRefuse(s, detail) ->
             sprintf "step %d can refuse at evaluation (%s); it runs locally, where the reference reports it" s detail
         | Refusal.Untyped(s, detail) -> sprintf "step %d needs a type the expression does not decide (%s)" s detail
+
+    /// Structured, machine-actionable remedy payload for a lowering refusal.
+    let remedy (r: Refusal) : RefusalRemedy =
+        let c = tag r
+
+        match r with
+        | Refusal.EmbeddedSource ->
+            { Code = c
+              Action = RemedyAction.RewritePipeline "use a modelled table Ref source rather than an Embedded table"
+              Summary = "replace the embedded source with a modelled table reference" }
+        | Refusal.UnknownSource(t, tables) ->
+            { Code = c
+              Action = RemedyAction.ChooseFrom("table", tables)
+              Summary = sprintf "replace unknown source table '%s' with one of the model's declared tables" t }
+        | Refusal.EmptyRow _ ->
+            { Code = c
+              Action = RemedyAction.RewritePipeline "project or aggregate at least one output column"
+              Summary = "ensure the step emits at least one column" }
+        | Refusal.VerbNotLowered(_, verb) ->
+            { Code = c
+              Action = RemedyAction.EvaluateInMemory verb
+              Summary = sprintf "let verb '%s' run on the in-memory side of the fold boundary" verb }
+        | Refusal.PivotNeverLowers _ ->
+            { Code = c
+              Action = RemedyAction.EvaluateInMemory "pivot"
+              Summary = "let Pivot run on the in-memory side of the fold boundary" }
+        | Refusal.UnpairedSort _ ->
+            { Code = c
+              Action = RemedyAction.RewritePipeline "pair Sort immediately with a Limit step to form an ordered page"
+              Summary = "follow Sort directly with Limit" }
+        | Refusal.UnorderedLimit _ ->
+            { Code = c
+              Action = RemedyAction.RewritePipeline "place an explicit Sort before Limit"
+              Summary = "add a deterministic Sort before Limit" }
+        | Refusal.AfterOrder _ ->
+            { Code = c
+              Action = RemedyAction.EvaluateInMemory "post-order step"
+              Summary = "move steps after Sort+Limit to the in-memory side of the fold boundary" }
+        | Refusal.JoinKindNotLowered(_, kind) ->
+            { Code = c
+              Action = RemedyAction.EvaluateInMemory(sprintf "%A join" kind)
+              Summary = sprintf "use Inner/Left/Semi/Anti join for SQL lowering or evaluate %A join in memory" kind }
+        | Refusal.OperandNotModelled(_, op) ->
+            { Code = c
+              Action = RemedyAction.RewritePipeline(sprintf "join a modelled table or valid operand instead of '%s'" op)
+              Summary = sprintf "replace unmodelled join operand '%s' with a modelled table or grouped operand" op }
+        | Refusal.UndeclaredJoin(_, op, _) ->
+            { Code = c
+              Action = RemedyAction.RewritePipeline(sprintf "join '%s' on a relation declared by the model" op)
+              Summary = sprintf "align join keys for '%s' with a declared model relation" op }
+        | Refusal.OperandNotLowered(_, op, reason) ->
+            { Code = c
+              Action = RemedyAction.EvaluateInMemory(sprintf "operand %s" op)
+              Summary = sprintf "simplify grouped operand '%s' (%s) or evaluate it in memory" op reason }
+        | Refusal.UnknownColumn(_, col, members) ->
+            { Code = c
+              Action = RemedyAction.ChooseFrom("column", members)
+              Summary = sprintf "replace unknown column '%s' with one of the available columns" col }
+        | Refusal.RepeatedName(_, name) ->
+            { Code = c
+              Action = RemedyAction.RenameColumn name
+              Summary = sprintf "rename duplicate output column '%s'" name }
+        | Refusal.UnboundParam(_, name) ->
+            { Code = c
+              Action = RemedyAction.BindParameter name
+              Summary = sprintf "bind parameter '%s' in execution bindings" name }
+        | Refusal.UnpinnedClock(_, grain) ->
+            { Code = c
+              Action = RemedyAction.PinClock(NowGrain.tag grain)
+              Summary = sprintf "pin the clock for grain '%s' in execution bindings" (NowGrain.tag grain) }
+        | Refusal.ConstructExcluded(_, construct) ->
+            { Code = c
+              Action = RemedyAction.EvaluateInMemory(describeConstruct construct)
+              Summary = sprintf "evaluate %s on the in-memory side of the fold boundary" (describeConstruct construct) }
+        | Refusal.DialectRefuses(_, construct, reason) ->
+            { Code = c
+              Action = RemedyAction.EvaluateInMemory(describeConstruct construct)
+              Summary = sprintf "evaluate %s in memory (%s)" (describeConstruct construct) reason }
+        | Refusal.MayRefuse(_, detail) ->
+            { Code = c
+              Action = RemedyAction.EvaluateInMemory detail
+              Summary = sprintf "evaluate locally where the reference evaluator reports refusals (%s)" detail }
+        | Refusal.Untyped(_, detail) ->
+            { Code = c
+              Action = RemedyAction.RewritePipeline(sprintf "add an explicit Cast or typed literal (%s)" detail)
+              Summary = sprintf "fix expression typing (%s)" detail }

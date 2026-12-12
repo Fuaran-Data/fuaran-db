@@ -174,6 +174,61 @@ module PipelineCheck =
         | PipelineRefusal.UnitMismatch(s, at, l, r) ->
             sprintf "step %d: unit mismatch in %s: %s against %s; convert one side explicitly" s at l r
 
+    /// Stable code identifying the pipeline refusal case.
+    let rec code (r: PipelineRefusal) : string =
+        match r with
+        | PipelineRefusal.UnknownColumn _ -> "FDB-PIPE-UNKNOWN-COLUMN"
+        | PipelineRefusal.UnknownTable _ -> "FDB-PIPE-UNKNOWN-TABLE"
+        | PipelineRefusal.UnrelatedJoin _ -> "FDB-PIPE-UNRELATED-JOIN"
+        | PipelineRefusal.OpenWalk _ -> "FDB-PIPE-OPEN-WALK"
+        | PipelineRefusal.EmbeddedOperand _ -> "FDB-PIPE-EMBEDDED-OPERAND"
+        | PipelineRefusal.UnboundSortKey _ -> "FDB-PIPE-UNBOUND-SORT-KEY"
+        | PipelineRefusal.UnitMismatch _ -> "FDB-PIPE-UNIT-MISMATCH"
+        | PipelineRefusal.Operand(_, inner) -> code inner
+        | PipelineRefusal.OperandMisused _ -> "FDB-PIPE-OPERAND-MISUSED"
+        | PipelineRefusal.UnresolvedJoinKey _ -> "FDB-PIPE-UNRESOLVED-JOIN-KEY"
+
+    /// Structured, machine-actionable remedy payload for a pipeline refusal.
+    let rec remedy (r: PipelineRefusal) : RefusalRemedy =
+        match r with
+        | PipelineRefusal.Operand(_, inner) -> remedy inner
+        | PipelineRefusal.UnknownColumn(_, c, members) ->
+            { Code = code r
+              Action = RemedyAction.ChooseFrom("column", members)
+              Summary = sprintf "replace unknown column '%s' with one of the available columns" c }
+        | PipelineRefusal.UnknownTable(_, t, tables) ->
+            { Code = code r
+              Action = RemedyAction.ChooseFrom("table", tables)
+              Summary = sprintf "replace unknown table '%s' with one of the model's declared tables" t }
+        | PipelineRefusal.UnrelatedJoin(_, t, _, relations) ->
+            { Code = code r
+              Action = RemedyAction.ChooseFrom("relation", relations)
+              Summary = sprintf "join table '%s' on one of the relations declared by the model" t }
+        | PipelineRefusal.OpenWalk(_, reason) ->
+            { Code = code r
+              Action = RemedyAction.RewritePipeline reason
+              Summary = sprintf "project or constrain columns explicitly so the schema walk stays closed (%s)" reason }
+        | PipelineRefusal.EmbeddedOperand _ ->
+            { Code = code r
+              Action = RemedyAction.RewritePipeline "use a modelled table Ref source rather than an Embedded table"
+              Summary = "replace the embedded table operand with a modelled table reference" }
+        | PipelineRefusal.UnboundSortKey(_, p) ->
+            { Code = code r
+              Action = RemedyAction.BindParameter p
+              Summary = sprintf "substitute parameter '%s' for the sort key before checking" p }
+        | PipelineRefusal.UnitMismatch(_, at, l, rUnit) ->
+            { Code = code r
+              Action = RemedyAction.RewritePipeline(sprintf "convert %s explicitly between %s and %s" at l rUnit)
+              Summary = sprintf "convert one side of %s explicitly (%s vs %s)" at l rUnit }
+        | PipelineRefusal.OperandMisused(_, o, reason) ->
+            { Code = code r
+              Action = RemedyAction.RewritePipeline reason
+              Summary = sprintf "fix grouped operand '%s' usage: %s" o reason }
+        | PipelineRefusal.UnresolvedJoinKey(_, t, key, resolved) ->
+            { Code = code r
+              Action = RemedyAction.RewritePipeline(sprintf "join '%s' on an unmodified model key column" t)
+              Summary = sprintf "use an unmodified model column as join key '%s' on '%s' (%s)" key t resolved }
+
     /// A declared relation as the column-name pairs a pipeline would write, oriented so the
     /// joined (right) table is `right`. `None` when the relation does not involve `right` and
     /// `left`, or names a column the model does not hold.

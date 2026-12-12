@@ -261,7 +261,13 @@ let private permitted (m: ModelNode) (subject: Subject) (ts: Map<string, Table>)
 
 let private page (n: int) = Limit(Slot.Lit n, Slot.Lit 0)
 let private str (s: string) = Lit(Str s)
-let private agg (name: string) (fn: AggFn) (over: string) : Agg = { Name = name; Fn = fn; Of = over }
+
+let private agg (name: string) (fn: AggFn) (over: string) : Agg =
+    { Name = name
+      Fn = fn
+      Of = over
+      Weight = None }
+
 let private onDept = [ "dept", "dept" ]
 
 /// The templates a pipeline is drawn from, over `staff`, each with what it is there to reach; `n`
@@ -1163,6 +1169,29 @@ let tests =
                   Expect.stringStarts said (Policy.code r) "the rule first"
                   Expect.stringContains said (Policy.attributeRead r) "the attribute read"
                   Expect.stringContains said (Policy.remedy r) "what would satisfy it"
+                  let payload = Policy.remedyPayload r
+                  Expect.equal payload.Code (Policy.code r) "structured remedy carries policy code"
+                  Expect.equal payload.Summary (Policy.remedy r) "structured remedy matches prose summary"
+
+                  match RefusalRemedy.toJson payload with
+                  | JObj _ -> ()
+                  | other -> failtestf "expected JObj for structured remedy, got %A" other
+
+          testCase "structured remedies cover pipeline and lowering refusals"
+          <| fun _ ->
+              let pipeRem =
+                  PipelineCheck.remedy (PipelineRefusal.UnknownColumn(1, "missing", [ "a"; "b" ]))
+
+              Expect.equal pipeRem.Code "FDB-PIPE-UNKNOWN-COLUMN" "pipeline refusal code"
+              Expect.equal pipeRem.Action (RemedyAction.ChooseFrom("column", [ "a"; "b" ])) "pipeline chooseFrom"
+
+              let lowRem = Refusal.remedy (Refusal.UnboundParam(2, "p_min"))
+              Expect.equal lowRem.Code "unboundParam" "lowering refusal tag"
+              Expect.equal lowRem.Action (RemedyAction.BindParameter "p_min") "lowering bindParameter"
+
+              match RefusalRemedy.toJson lowRem with
+              | JObj _ -> ()
+              | other -> failtestf "expected JObj for lowering remedy, got %A" other
 
           testCase
               "a grouped operand is admitted as a pipeline over its table: its grants, its row policy before its grouping, its floor, one join"

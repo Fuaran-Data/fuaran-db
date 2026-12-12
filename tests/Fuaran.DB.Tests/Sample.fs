@@ -361,7 +361,12 @@ module Staged =
               "customers", customers
               "web_orders", web ]
 
-    let private agg (name: string) (fn: AggFn) (over: string) : Agg = { Name = name; Fn = fn; Of = over }
+    let private agg (name: string) (fn: AggFn) (over: string) : Agg =
+        { Name = name
+          Fn = fn
+          Of = over
+          Weight = None }
+
     let private text (v: string) = Lit(Str v)
     let private whole (n: int) = Lit(Int n)
     let private eq a b = Binary(Eq, a, b)

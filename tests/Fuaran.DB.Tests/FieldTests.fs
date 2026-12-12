@@ -388,7 +388,14 @@ let tests =
                       [ Project [ "weight_kg", "w"; "id", "id" ]
                         GroupBy(
                             [ "id" ],
-                            [ { Name = "total"; Fn = Sum; Of = "w" }; { Name = "n"; Fn = Count; Of = "w" } ]
+                            [ { Name = "total"
+                                Fn = Sum
+                                Of = "w"
+                                Weight = None }
+                              { Name = "n"
+                                Fn = Count
+                                Of = "w"
+                                Weight = None } ]
                         ) ]
 
               Expect.isEmpty summed.Suffix "the whole pipeline lowers"

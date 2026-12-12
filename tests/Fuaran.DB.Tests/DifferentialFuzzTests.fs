@@ -372,7 +372,11 @@ let private generateTables (rng0: Rng.T) : Map<string, Table> * Rng.T =
           "empty_t", emptyT ],
     r
 
-let private agg (name: string) (fn: AggFn) (over: string) : Agg = { Name = name; Fn = fn; Of = over }
+let private agg (name: string) (fn: AggFn) (over: string) : Agg =
+    { Name = name
+      Fn = fn
+      Of = over
+      Weight = None }
 
 let private generateCase (seed: int) : FuzzCase =
     let mutable r = Rng.ofSeed seed

@@ -1067,7 +1067,11 @@ module internal Lowering =
         | Sum
         | Mean
         | Median
-        | StdDev ->
+        | StdDev
+        | WeightedSum
+        | WeightedMean
+        | WeightedVariance
+        | EffectiveN ->
             match ty with
             | IntType
             | FloatType
@@ -1089,7 +1093,11 @@ module internal Lowering =
         | Median
         | StdDev
         | First
-        | Last -> true
+        | Last
+        | WeightedSum
+        | WeightedMean
+        | WeightedVariance
+        | EffectiveN -> true
         | Sum
         | Mean
         | Min
@@ -1162,7 +1170,7 @@ module internal Lowering =
                     { Output =
                         { Alias = mint (b.Next + i)
                           Field =
-                            match DataFrame.aggregateUnit a.Fn source.Output.Field.Unit with
+                            match DataFrame.aggregateUnit a.Fn source.Output.Field.Unit None with
                             | Some u -> Field.withUnit u field
                             | None -> field }
                       Origin = None })

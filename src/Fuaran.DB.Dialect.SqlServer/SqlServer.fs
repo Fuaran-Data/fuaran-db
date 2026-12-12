@@ -176,7 +176,11 @@ module SqlServer =
             | Min
             | Max
             | Count
-            | CountDistinct -> None
+            | CountDistinct
+            | WeightedSum
+            | WeightedMean
+            | WeightedVariance
+            | EffectiveN -> None
             | Median -> Some "T-SQL has no median aggregate; PERCENTILE_CONT is a window function"
             | StdDev -> Some "T-SQL's STDEVP sums in the engine's order; not measured"
             | First
@@ -322,7 +326,11 @@ module SqlServer =
         | Median
         | StdDev
         | First
-        | Last -> render (Construct.Aggregate fn) [ arg ]
+        | Last
+        | WeightedSum
+        | WeightedMean
+        | WeightedVariance
+        | EffectiveN -> render (Construct.Aggregate fn) [ arg ]
 
     /// `ORDER BY` the keys with nulls last in either direction, then `OFFSET … FETCH`. T-SQL refuses a
     /// fetch of no rows, so a page of zero rows is spelled as a `WHERE` that keeps none.

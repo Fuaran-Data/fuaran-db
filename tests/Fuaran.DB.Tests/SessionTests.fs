@@ -289,7 +289,8 @@ let spend: Operand =
               [ "customer_id" ],
               [ { Name = "top"
                   Fn = Max
-                  Of = "amount" } ]
+                  Of = "amount"
+                  Weight = None } ]
           ) ] }
 
 /// Each customer's key, left-joined to its largest order: reads only public columns.
@@ -390,10 +391,12 @@ let keyedPipeline: Transform list =
           [],
           [ { Name = "customers"
               Fn = Count
-              Of = "customer_id" }
+              Of = "customer_id"
+              Weight = None }
             { Name = "largest"
               Fn = Max
-              Of = "top" } ]
+              Of = "top"
+              Weight = None } ]
       )
       Limit(Slot.Lit 10, Slot.Lit 0) ]
 
@@ -428,7 +431,8 @@ let seededSteps: (string * Transform) list =
             { BootstrapSpec.create
                   [ { Name = "spend"
                       Fn = Mean
-                      Of = "amount" } ]
+                      Of = "amount"
+                      Weight = None } ]
                   20
                   7L with
                 Level = Some 0.9
@@ -482,7 +486,8 @@ let refusedSteps: (string * Transform) list =
           BootstrapSpec.create
               [ { Name = "spend"
                   Fn = Mean
-                  Of = "amount" } ]
+                  Of = "amount"
+                  Weight = None } ]
               20
               7L
       ) ]
@@ -516,10 +521,12 @@ let keyedNone: Transform list =
           [],
           [ { Name = "customers"
               Fn = Count
-              Of = "customer_id" }
+              Of = "customer_id"
+              Weight = None }
             { Name = "nevers"
               Fn = Count
-              Of = "never" } ]
+              Of = "never"
+              Weight = None } ]
       )
       Limit(Slot.Lit 10, Slot.Lit 0) ]
 

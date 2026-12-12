@@ -144,7 +144,11 @@ module PlacementLaws =
             | NowGrain.Date -> Date "2026-06-02"
             | NowGrain.Timestamp -> Timestamp "2026-06-02T12:00:00Z"
 
-    let private agg (name: string) (fn: AggFn) (over: string) : Agg = { Name = name; Fn = fn; Of = over }
+    let private agg (name: string) (fn: AggFn) (over: string) : Agg =
+        { Name = name
+          Fn = fn
+          Of = over
+          Weight = None }
 
     let private customersTable (rows: (Cell * Cell * Cell) list) : Table =
         tableOf

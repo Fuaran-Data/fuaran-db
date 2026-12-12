@@ -196,7 +196,11 @@ module PostgreSql =
             | Min
             | Max
             | Count
-            | CountDistinct -> None
+            | CountDistinct
+            | WeightedSum
+            | WeightedMean
+            | WeightedVariance
+            | EffectiveN -> None
             | Median ->
                 Some
                     "PostgreSQL's median is the ordered-set aggregate percentile_cont, which answers a double for every input type; not measured"
@@ -347,7 +351,11 @@ module PostgreSql =
         | Median
         | StdDev
         | First
-        | Last -> render (Construct.Aggregate fn) [ arg ]
+        | Last
+        | WeightedSum
+        | WeightedMean
+        | WeightedVariance
+        | EffectiveN -> render (Construct.Aggregate fn) [ arg ]
 
     /// `ORDER BY` the keys with nulls last in either direction, then `LIMIT … OFFSET`. The provider
     /// clamps both counts at zero, and `LIMIT 0` keeps no rows.
