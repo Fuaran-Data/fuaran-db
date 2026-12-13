@@ -1,5 +1,67 @@
 # Fuaran.DB — decisions (newest first)
 
+## 2026-12-13 — D38: the warehouse legs, through the shipped dialect values, and none of them run (Phase 38)
+
+Azure Synapse and a Microsoft Fabric warehouse speak T-SQL, and Amazon Redshift descends from PostgreSQL, so the two
+shipped dialects may reach all three with a few named refusals and no new package. That is a hypothesis. The second
+dialect existed to find what the first had left in the provider (D11), which is the reason not to assume this one.
+The phase allows three outcomes per engine: the shipped value certifies as it stands; a variant value beside it in
+the same package certifies, differing only in spellings and in refusals it adds by name; or the engine needs a
+dialect of its own, recorded as a finding with its evidence. The kit decides which. Tests only: no package surface
+moves.
+
+1. **No warehouse was run.** None was provisioned for the phase, and provisioning one is the operator's act. So no
+   dialect is certified against any warehouse, no variant value exists, no refusal is added, no separate dialect is
+   called for, and none of the three outcomes is chosen for any engine. Every README row says "not run". *Reopen*
+   at the first armed run, Synapse first (operator ruling 2026-11-16), Redshift second, Fabric third.
+2. **Three legs, on the two engine legs' pattern, in a test file of their own** (`WarehouseTests.fs`).
+   `FUARAN_DB_SYNAPSE` and `FUARAN_DB_FABRIC` arm the kit through `SqlServer.dialect`; `FUARAN_DB_REDSHIFT` arms it
+   through `PostgreSql.dialect`. Without its variable each leg is a Pending test and a printed line, never a
+   failure, so the gate is green on a machine with no warehouse. A test holds both directions: a leg is Pending for
+   an unset or empty variable, and is the armed list, built without connecting, for a set one. Armed, each runs
+   three tests: it names the engine that answered; it runs the kit and prints every fixture's verdict, the step
+   count the engine ran and where the boundary fell, failing on any fixture that differs unexpectedly; and it runs
+   the write fixtures. Each difference an armed run prints is then classified by hand as a spelling a variant value
+   carries, a refusal by name through `Refuses`, or something beyond what a variant can express. The SQL Server
+   leg's staged shapes, timestamp round-trip, second-schema read, plan check and falsifier are not carried: the
+   phase asks for the kit, and each of those can follow once a first run shows that the kit seeds at all.
+3. **A warehouse is not given a database per run.** The engine legs create a database and drop it. A dedicated
+   SQL pool is itself a database, a warehouse endpoint is commonly handed out as one database with no right to
+   create another, and the PostgreSQL leg's database options are PostgreSQL's own. So a T-SQL leg runs in the
+   database the connection string names. Before it seeds, it refuses to start if that database already holds,
+   in the caller's default schema, a table of the kit's or of the write ledger's: the leg replaces those tables,
+   and must never replace one it did not create. It drops every table it seeded afterwards. The Redshift leg
+   creates a schema for the run, sets its connection's `search_path` to it, and drops it afterwards, so it needs
+   no right over any table outside that schema.
+4. **Which engine answered is stated, and a run certifies only that one.** A T-SQL leg reads
+   `SERVERPROPERTY('EngineEdition')` and names 6 as a dedicated SQL pool and 11 as a serverless SQL pool or a
+   Fabric warehouse, which share the number. Any other edition is named "another T-SQL endpoint" with its number,
+   and a run against it certifies that endpoint, not a warehouse. Beside the class it reports the product
+   version, the edition, the database's collation and `@@VERSION`, each as `unreported` where the endpoint does
+   not answer it. The two numbers come from the vendor's documentation and no live run has confirmed them here.
+   The Redshift leg reports `version()`, which names the Redshift build.
+5. **The write fixtures run on a warehouse, as a test of their own** (D34). The phase came before the write, and
+   a warehouse may refuse the shape D34.5 lowers to, a parameterised multi-row `INSERT`, or ceilings other than
+   the 1000 rows and 2098 parameters `SqlServer.dialect` refuses past. Run apart from the read kit, a refused
+   append is its own finding and does not hide the read result. Whether any of the three engines admits the shape
+   is not known, because nothing was run.
+6. **Redshift is reached with the driver the PostgreSQL leg uses.** Npgsql 10 marks its Redshift compatibility
+   mode obsolete, as doing nothing, and the build refuses the obsolete member. So the leg opens a plain,
+   unpooled connection. If an armed run fails at connect on Npgsql's catalog type loading, the remedy is the
+   data source builder's `ConfigureTypeLoading` with `EnableTypeLoading(false)`, a change to the test host and
+   not to the dialect.
+7. **Fabric: `SqlDialectVariant.FabricWarehouse` is not minted.** The name came with the leg's request; no
+   `SqlDialectVariant` type exists in this repository, and with no run there is nothing for one to say. The four
+   differences the request named are open questions for an armed run, not findings. They are `datetime2`
+   precision (the type map already writes microseconds as `datetime2(6)`, refuses nanoseconds, and writes
+   `datetime2(0)` and `datetime2(3)` for the coarser units), collations, `decimal(38, 10)`, and date-predicate
+   pruning over Delta and Parquet storage. Pruning decides what a statement costs, not what it answers, so the
+   kit cannot certify it.
+8. **When a variant is the outcome**, it is a value in the existing dialect package beside the shipped one, a
+   test holds the shipped value's text and answers against its own engine unchanged, and the ship provides
+   `impl=Fuaran.DB.Provider.Dialect:<the variant's name>`. When a separate dialect is the outcome, the finding is
+   recorded here with the differences that forced it, and the package is not started in the same phase.
+
 ## 2026-12-13 — D37: a named value resolves to its stored spelling, by a lookup the model declares per column (Phase 39)
 
 A question names things, and the pipeline that answers it binds each value as the source stores it. A model writing

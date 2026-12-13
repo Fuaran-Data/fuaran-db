@@ -146,6 +146,11 @@ and for the value lookup a table declares per column (Phase 39, DECISIONS.md D37
   lookup request; the write policy puts an op adding or amending a lookup up for approval and denies a bound below
   one.
 - **Corpus (Phase 39).** `wire-fixtures/` gains one op vector and three reject vectors.
+- **No surface change — the warehouse legs (Phase 38, DECISIONS.md D38).** The suite gains three engine legs, armed
+  by `FUARAN_DB_SYNAPSE`, `FUARAN_DB_FABRIC` and `FUARAN_DB_REDSHIFT` and Pending without them, that run the kit and
+  the write fixtures through the shipped `SqlServer.dialect` and `PostgreSql.dialect` values. No package's surface
+  moves and no dialect value is added. None of the legs has been run, so nothing here certifies a dialect against a
+  warehouse.
 
 ### 0.8.0
 
