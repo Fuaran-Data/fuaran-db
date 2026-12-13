@@ -116,6 +116,7 @@ let private unlimited =
                         match c.Kind with
                         | NodeKind.Limit _ -> false
                         | NodeKind.Key _
+                        | NodeKind.Lookup _
                         | NodeKind.AppendOnly _
                         | NodeKind.Model _
                         | NodeKind.Source _
@@ -248,6 +249,7 @@ let private permitted (m: ModelNode) (subject: Subject) (ts: Map<string, Table>)
                 match c.Kind with
                 | NodeKind.RowPolicy p -> Some(Filter(ColExpr.substitute subject.Attributes p.Predicate))
                 | NodeKind.Key _
+                | NodeKind.Lookup _
                 | NodeKind.AppendOnly _
                 | NodeKind.Model _
                 | NodeKind.Source _
@@ -2584,6 +2586,7 @@ let private policedBy (table: string) (predicate: ColExpr) : ModelNode =
                         | NodeKind.Measure _
                         | NodeKind.Limit _
                         | NodeKind.Key _
+                        | NodeKind.Lookup _
                         | NodeKind.AppendOnly _ -> c) })
         model
 

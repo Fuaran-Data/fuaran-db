@@ -69,7 +69,17 @@ let sampleOps: ModelOp list =
                   : KeySpec
               ))
       )
-      ModelOp.Add("t:orders", leaf "a:orders" (NodeKind.AppendOnly({ Name = "orders append" }: AppendOnlySpec))) ]
+      ModelOp.Add("t:orders", leaf "a:orders" (NodeKind.AppendOnly({ Name = "orders append" }: AppendOnlySpec)))
+      // then a lookup declaration under a table, its column by id (Phase 39, DECISIONS.md D37)
+      ModelOp.Add(
+          "t:orders",
+          leaf
+              "u:orders.channel"
+              (NodeKind.Lookup
+                  { Name = "channel"
+                    ColumnId = "c:orders.channel"
+                    MaxValues = 20 })
+      ) ]
 
 [<Tests>]
 let tests =

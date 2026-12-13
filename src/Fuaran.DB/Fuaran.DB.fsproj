@@ -30,6 +30,7 @@
     <Compile Include="Policy.Floor.fs" />
     <Compile Include="Policy.Admit.fs" />
     <Compile Include="Policy.fs" />
+    <Compile Include="ValueLookup.fs" />
     <Compile Include="Append.fs" />
     <Compile Include="Drift.fs" />
     <Compile Include="Wire.fs" />

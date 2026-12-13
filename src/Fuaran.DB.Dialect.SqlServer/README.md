@@ -138,6 +138,17 @@ first.
 | Date truncation | Refused: `DatePart` and `DateDiffDays` run locally. | `difference-date-truncation` |
 | The integer width of a pushed `Sum` | Decoded: a `Sum` over `int` is widened to `bigint` in the engine and refused past int32 by `decodeCell`, with the reference's own refusal. | `sum-int-overflow` |
 
+## The value lookup
+
+A value lookup (`ValueLookup`, `DECISIONS.md` D37) is answered only from a statement that carries the whole of it.
+Here an **exact** match lowers, as `=` under the column's collation: under a case-insensitive collation it matches a
+stored value that differs from the search text only in case, and the grouping that follows answers one spelling
+per case-folded value, the engine's choice. A **prefix** or **contains** match does not lower (`StartsWith` and
+`Contains` are refused, above: T-SQL's `LIKE` reads wildcards in the pattern and matches under the column's
+collation), so the lowering leaves the match to run locally over rows the row ceiling may have cut, and the lookup
+refuses it by name (`DB-LOOKUP-NOT-LOWERED`) rather than answer a list that could miss a value. No search text is
+ever spelled into a `LIKE` pattern.
+
 ## Certification
 
 `Fuaran.DB.Conformance` runs its fixtures through this dialect and a host's executor and reports each as

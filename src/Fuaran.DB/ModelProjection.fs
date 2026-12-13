@@ -27,7 +27,8 @@ open Fuaran.Compute
 /// the subject may read each classification it holds. A projection carries no physical identifier,
 /// row policy, limit, fingerprint, recording rule, key or append-only mark, and no classification the
 /// subject is not granted; those are the custodian's business. A key and an append-only mark govern the
-/// one write (DECISIONS.md D34), and a requester builds reads against a projection, never a write.
+/// one write (DECISIONS.md D34), and a requester builds reads against a projection, never a write. It
+/// carries a column's lookup declaration only where the subject reads the column row by row (D37).
 type ProjectedModel =
     {
         /// The readable sub-model: a well-formed model whose physical identifiers are its model names.
@@ -108,6 +109,7 @@ module ModelProjection =
                     Kind = NodeKind.Column { c with Physical = c.Name }
                     Children = [] }
         | NodeKind.Key _
+        | NodeKind.Lookup _
         | NodeKind.AppendOnly _
         | NodeKind.Column _
         | NodeKind.Model _
@@ -118,7 +120,33 @@ module ModelProjection =
         | NodeKind.RowPolicy _
         | NodeKind.Limit _ -> None
 
-    let private table (readable: Set<string>) (n: ModelNode) : ModelNode option =
+    /// A table's lookup declarations a peer may use (DECISIONS.md D37): each naming a column the
+    /// projection keeps whose classification the peer reads row by row. A lookup answers stored values,
+    /// so a peer reading the column only in aggregate or as a key is not told it exists.
+    let private lookups (rowLevel: Set<string>) (n: ModelNode) (columns: ModelNode list) : ModelNode list =
+        let kept =
+            columns
+            |> List.choose (fun c ->
+                match c.Kind with
+                | NodeKind.Column cs when rowLevel.Contains cs.Classification -> Some c.Id
+                | NodeKind.Column _
+                | NodeKind.Model _
+                | NodeKind.Source _
+                | NodeKind.Table _
+                | NodeKind.Join _
+                | NodeKind.Measure _
+                | NodeKind.RowPolicy _
+                | NodeKind.Limit _
+                | NodeKind.Key _
+                | NodeKind.AppendOnly _
+                | NodeKind.Lookup _ -> None)
+            |> Set.ofList
+
+        Model.lookups n
+        |> List.filter (fun (_, l) -> kept.Contains l.ColumnId)
+        |> List.map (fun (l, _) -> { l with Children = [] })
+
+    let private table (readable: Set<string>) (rowLevel: Set<string>) (n: ModelNode) : ModelNode option =
         match n.Kind with
         | NodeKind.Table t ->
             match n.Children |> List.choose (column readable) with
@@ -127,8 +155,9 @@ module ModelProjection =
                 Some
                     { n with
                         Kind = NodeKind.Table { t with Physical = t.Name }
-                        Children = columns }
+                        Children = columns @ lookups rowLevel n columns }
         | NodeKind.Key _
+        | NodeKind.Lookup _
         | NodeKind.AppendOnly _
         | NodeKind.Model _
         | NodeKind.Source _
@@ -141,8 +170,9 @@ module ModelProjection =
     /// The projection of `model` for a subject holding `grants`: the classifications the model declares
     /// and the grants reach; the tables with a column of one of them, holding just those columns; the
     /// sources holding such a table; the relations whose tables and key columns all survive; the
-    /// measures whose column survives. Physical identifiers become model names; row policies, limits,
-    /// keys, append-only marks, fingerprints and the recording rule are dropped. Grants over nothing the model declares carry
+    /// measures whose column survives; the lookup declarations over a column the subject reads row by
+    /// row. Physical identifiers become model names; row policies, limits, keys, append-only marks,
+    /// lookups over any other column, fingerprints and the recording rule are dropped. Grants over nothing the model declares carry
     /// nothing. A subject with no grants projects to the empty model.
     let project (model: ModelNode) (grants: Fuaran.DB.Grant list) : ProjectedModel =
         let spec =
@@ -159,10 +189,16 @@ module ModelProjection =
 
         let readable = held |> List.map _.Classification |> Set.ofList
 
+        let rowLevel =
+            held
+            |> List.filter (fun g -> g.Level = GrantLevel.RowLevel)
+            |> List.map _.Classification
+            |> Set.ofList
+
         let source (n: ModelNode) =
             match n.Kind with
             | NodeKind.Source s ->
-                match n.Children |> List.choose (table readable) with
+                match n.Children |> List.choose (table readable rowLevel) with
                 | [] -> None
                 | tables ->
                     Some
@@ -170,6 +206,7 @@ module ModelProjection =
                             Kind = NodeKind.Source { s with Fingerprint = None }
                             Children = tables }
             | NodeKind.Key _
+            | NodeKind.Lookup _
             | NodeKind.AppendOnly _
             | NodeKind.Model _
             | NodeKind.Table _
@@ -204,6 +241,7 @@ module ModelProjection =
                         Some n
                     | NodeKind.Measure m when kept.Contains m.Column -> Some n
                     | NodeKind.Key _
+                    | NodeKind.Lookup _
                     | NodeKind.AppendOnly _
                     | NodeKind.Join _
                     | NodeKind.Measure _
@@ -228,7 +266,7 @@ module ModelProjection =
     let fault (p: ProjectedModel) : string option =
         if project p.Model p.Grants <> p then
             Some
-                "it is not its own projection: it carries a physical identifier, a row policy, a limit, a key, an append-only mark, a fingerprint, a recording rule, a part no grant reads, or grants not one per declared classification in order"
+                "it is not its own projection: it carries a physical identifier, a row policy, a limit, a key, an append-only mark, a lookup over a column not read row by row, a fingerprint, a recording rule, a part no grant reads, or grants not one per declared classification in order"
         else
             match ModelRules.check p.Model with
             | [] -> None
@@ -401,6 +439,7 @@ module ModelProjection =
             | NodeKind.Measure m ->
                 Some(m.Name, sprintf "%s|%s|%s" m.Name (ModelWire.aggTag m.Fn) (columnName p m.Column))
             | NodeKind.Key _
+            | NodeKind.Lookup _
             | NodeKind.AppendOnly _
             | NodeKind.Model _
             | NodeKind.Source _

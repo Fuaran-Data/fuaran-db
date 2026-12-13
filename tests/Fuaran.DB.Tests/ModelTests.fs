@@ -90,7 +90,11 @@ let tests =
 
               ModelOps.apply (ModelOp.Add("s:sales", nested)) state
               |> expectRejection (
-                  ModelRejection.IllegalChild("table", "table", [ "column"; "rowPolicy"; "limit"; "key"; "appendOnly" ])
+                  ModelRejection.IllegalChild(
+                      "table",
+                      "table",
+                      [ "column"; "rowPolicy"; "limit"; "key"; "appendOnly"; "lookup" ]
+                  )
               )
 
           testCase "applyAll stops at the first refusal with its index"

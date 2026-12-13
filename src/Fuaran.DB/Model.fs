@@ -244,6 +244,22 @@ type AppendOnlySpec =
         Name: string
     }
 
+/// The declaration that a column's stored values may be looked up (Phase 39, DECISIONS.md D37): a
+/// question naming a value resolves it to the spelling the source stores, through a bounded request the
+/// policy admits as it admits any other (`ValueLookup`). A value list is a disclosure, so a column is
+/// looked up only where its table declares this, and nowhere by default.
+type LookupSpec =
+    {
+        /// The declaration's name.
+        Name: string
+        /// The column looked up, by id: a text column of the table holding the declaration, and no
+        /// column named by two declarations.
+        ColumnId: string
+        /// The most values one lookup answers; positive. A lookup is bounded tighter still when the
+        /// read's row ceiling leaves less room, and its answer says when the bound cut it short.
+        MaxValues: int
+    }
+
 /// The model's node kinds — closed.
 [<RequireQualifiedAccess>]
 type NodeKind =
@@ -257,6 +273,7 @@ type NodeKind =
     | Limit of LimitSpec
     | Key of KeySpec
     | AppendOnly of AppendOnlySpec
+    | Lookup of LookupSpec
 
 /// One node of the dataset model. Plain data, so two models compare with `=`.
 type ModelNode =
@@ -321,6 +338,7 @@ module ModelNode =
         | NodeKind.Limit _ -> "limit"
         | NodeKind.Key _ -> "key"
         | NodeKind.AppendOnly _ -> "appendOnly"
+        | NodeKind.Lookup _ -> "lookup"
 
     /// Every kind tag, in declaration order.
     let allKindTags =
@@ -333,14 +351,15 @@ module ModelNode =
           "rowPolicy"
           "limit"
           "key"
-          "appendOnly" ]
+          "appendOnly"
+          "lookup" ]
 
     /// The containment grammar: the kinds each kind may hold. A leaf kind holds none.
     let allowedChildren (parentTag: string) : string list =
         match parentTag with
         | "model" -> [ "source"; "join"; "measure"; "limit" ]
         | "source" -> [ "table" ]
-        | "table" -> [ "column"; "rowPolicy"; "limit"; "key"; "appendOnly" ]
+        | "table" -> [ "column"; "rowPolicy"; "limit"; "key"; "appendOnly"; "lookup" ]
         | _ -> []
 
     /// The node's name, whatever its kind.
@@ -356,6 +375,7 @@ module ModelNode =
         | NodeKind.Limit s -> s.Name
         | NodeKind.Key s -> s.Name
         | NodeKind.AppendOnly s -> s.Name
+        | NodeKind.Lookup s -> s.Name
 
     /// Whether the node's kind may hold children.
     let isContainer (n: ModelNode) : bool =
@@ -402,6 +422,7 @@ module Model =
         | NodeKind.RowPolicy _
         | NodeKind.Limit _
         | NodeKind.Key _
+        | NodeKind.Lookup _
         | NodeKind.AppendOnly _ -> None
 
     /// Every table node with its spec, in preorder.
@@ -418,6 +439,7 @@ module Model =
             | NodeKind.RowPolicy _
             | NodeKind.Limit _
             | NodeKind.Key _
+            | NodeKind.Lookup _
             | NodeKind.AppendOnly _ -> None)
 
     /// A table node's columns, with their specs, in order.
@@ -434,6 +456,7 @@ module Model =
             | NodeKind.RowPolicy _
             | NodeKind.Limit _
             | NodeKind.Key _
+            | NodeKind.Lookup _
             | NodeKind.AppendOnly _ -> None)
 
     /// The table a pipeline names by `name`, if the model holds exactly that name.
@@ -474,6 +497,7 @@ module Model =
             | NodeKind.RowPolicy _
             | NodeKind.Limit _
             | NodeKind.Key _
+            | NodeKind.Lookup _
             | NodeKind.AppendOnly _ -> None)
 
     /// A table node's key, if it declares one: the first, since the rules refuse a second.
@@ -490,6 +514,7 @@ module Model =
             | NodeKind.Measure _
             | NodeKind.RowPolicy _
             | NodeKind.Limit _
+            | NodeKind.Lookup _
             | NodeKind.AppendOnly _ -> None)
 
     /// Whether a table node is marked append-only.
@@ -506,7 +531,30 @@ module Model =
             | NodeKind.Measure _
             | NodeKind.RowPolicy _
             | NodeKind.Limit _
-            | NodeKind.Key _ -> false)
+            | NodeKind.Key _
+            | NodeKind.Lookup _ -> false)
+
+    /// A table node's value-lookup declarations (Phase 39, DECISIONS.md D37), in order.
+    let lookups (table: ModelNode) : (ModelNode * LookupSpec) list =
+        table.Children
+        |> List.choose (fun n ->
+            match n.Kind with
+            | NodeKind.Lookup l -> Some(n, l)
+            | NodeKind.Model _
+            | NodeKind.Source _
+            | NodeKind.Table _
+            | NodeKind.Column _
+            | NodeKind.Join _
+            | NodeKind.Measure _
+            | NodeKind.RowPolicy _
+            | NodeKind.Limit _
+            | NodeKind.Key _
+            | NodeKind.AppendOnly _ -> None)
+
+    /// The declaration that a table node's column `columnId` may be looked up: the first, since the
+    /// rules refuse a second.
+    let lookupOf (columnId: string) (table: ModelNode) : (ModelNode * LookupSpec) option =
+        lookups table |> List.tryFind (fun (_, l) -> l.ColumnId = columnId)
 
 /// The reducer: one op over a model state, or a typed refusal. Total.
 module ModelOps =

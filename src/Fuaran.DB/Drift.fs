@@ -115,6 +115,7 @@ module Drift =
             match n.Kind with
             | NodeKind.Source s -> s.Name = source
             | NodeKind.Key _
+            | NodeKind.Lookup _
             | NodeKind.AppendOnly _
             | NodeKind.Model _
             | NodeKind.Table _
@@ -130,6 +131,7 @@ module Drift =
                     match t.Kind with
                     | NodeKind.Table spec -> Some(t, spec)
                     | NodeKind.Key _
+                    | NodeKind.Lookup _
                     | NodeKind.AppendOnly _
                     | NodeKind.Model _
                     | NodeKind.Source _

@@ -99,7 +99,8 @@ public feed, names one contract and is never repacked: a change after that point
 ### 0.9.0 — DRAFT
 
 Draft slot opened ahead of tagged `v0.8.0`, for the expression bounds at admission (Phase 98, DECISIONS.md D35) and
-for the one write: an append to a table the model declares append-only under a key (Phase 100, DECISIONS.md D34).
+for the one write: an append to a table the model declares append-only under a key (Phase 100, DECISIONS.md D34),
+and for the value lookup a table declares per column (Phase 39, DECISIONS.md D37).
 
 - **Breaking — `PolicyRefusal` gains `ExpressionTooLarge of site: ExprSite * bound: ExprBound`, and `Policy.codes` gains `"DB-EXPR-BOUND"` (Phase 98, DECISIONS.md D35).** Adding a case to the closed union `PolicyRefusal` breaks exhaustive matches written by consumers. `Policy.admit`, `Policy.admitWith`, `Policy.admitMode`, `Policy.admitWithMode`, `Policy.columns` and `TemplateRegistry.admit` now refuse, fail-closed and before any other walk reads it, every pipeline expression (a filter's predicate, a derive's expression, a definition's body, a fit's or a prediction's terms and offset, a clustering's features; a grouped operand's at the step that joins it) and every row-policy predicate nested more than 64 levels deep or reaching more than 1024 nodes, a shared sub-expression counted per path. They admitted such pipelines before; a pipeline within both ceilings is admitted exactly as before.
 - **Additive — `Fuaran.DB` gains `ExprBound` (`Depth of ceiling | Nodes of ceiling`), `ExprSite` (`Step of int | RowPolicy of table * policy`), the `ExprBounds` module (`maxDepth`, `maxNodes`, `children`, `check`) and `Reads.exprsOf` (Phase 98, DECISIONS.md D35).** `ExprBound` and `ExprSite` are closed unions, closed on purpose: a case added to either is breaking.
@@ -125,6 +126,26 @@ for the one write: an append to a table the model declares append-only under a k
   model that adds them; the AI-tools `tables` tool names a table's key and mark only when declared.
 - **Corpus (Phase 100).** `conformance/appends/` holds the write fixtures, and `wire-fixtures/` gains two op vectors
   and four reject vectors.
+- **Breaking — `NodeKind` gains `Lookup of LookupSpec`, a leaf a `table` may hold (Phase 39, DECISIONS.md D37).**
+  A case added to the closed union breaks every exhaustive match a consumer has written, and
+  `Model.allowedChildren "table"` names the new kind. `ColumnSpec` is unchanged, so no consumer that constructs a
+  column breaks. The wire gains the `lookup` node tag (`name`, `column` by id, `maxValues`); every existing vector
+  keeps its bytes. Classed by the rule a closed union gaining a case follows; the surface guard runs inside a pack
+  of the shared feed and was not run for this change.
+- **Additive — the model rules gain `DB-LOOKUP-COLUMN`, `DB-LOOKUP-TYPE`, `DB-LOOKUP-BOUND` and
+  `DB-LOOKUP-REPEATED`, and `Model` gains `lookups` and `lookupOf` (Phase 39).** A model with no lookup is checked
+  as before.
+- **Additive — `Fuaran.DB` gains the value lookup:** `LookupSpec`, `LookupMatch` (`Exact | Prefix | Contains`),
+  `LookupRequest`, `Lookup`, `LookupAnswer`, `LookupRefusal` and the `ValueLookup` module (`build`, `authorise`,
+  `admit`, `placed`, `answer`, `code`, `codes`, `describe`, `remedy`, `matchTag`, `matchTags`, `tryMatch`), with
+  the `DB-LOOKUP-*` request codes. `LookupMatch` and `LookupRefusal` are closed on purpose: a case added to either
+  is breaking.
+- **Behavioural — the projection carries a lookup declaration only over a column the subject reads row by row**,
+  and drops it otherwise; a projection's bytes do not move for a model that declares none, or one the subject may
+  not use. The AI-tools `tables` tool states a declared column's `lookup` bound, and its description describes the
+  lookup request; the write policy puts an op adding or amending a lookup up for approval and denies a bound below
+  one.
+- **Corpus (Phase 39).** `wire-fixtures/` gains one op vector and three reject vectors.
 
 ### 0.8.0
 

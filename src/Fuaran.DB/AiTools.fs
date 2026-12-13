@@ -26,6 +26,7 @@ module AiTools =
                     match c.Kind with
                     | NodeKind.RowPolicy p -> Some(JStr p.Name)
                     | NodeKind.Key _
+                    | NodeKind.Lookup _
                     | NodeKind.AppendOnly _
                     | NodeKind.Model _
                     | NodeKind.Source _
@@ -44,12 +45,20 @@ module AiTools =
                       |> List.map (fun (c, cs) ->
                           // A column's unit, label and description go to the caller when the model
                           // states them (Phase 2), so a pipeline it writes can respect the unit.
+                          // A column declared for lookup says so, with its bound, and only then
+                          // (DECISIONS.md D37): a column with none describes as it did before.
+                          let lookup =
+                              Model.lookupOf c.Id t
+                              |> Option.map (fun (_, l) -> "lookup", JObj [ "maxValues", JInt l.MaxValues ])
+                              |> Option.toList
+
                           JObj(
                               [ "id", JStr c.Id
                                 "name", JStr cs.Name
                                 "type", JStr(ColumnType.tag cs.Type)
                                 "classification", JStr cs.Classification ]
                               @ ModelWire.metadataJson cs.Field
+                              @ lookup
                           ))
                   )
                   "rowPolicies", JArr policies ]
@@ -123,6 +132,7 @@ module AiTools =
 
                 Some(JObj([ "id", JStr n.Id; "name", JStr s.Name ] @ fingerprint))
             | NodeKind.Key _
+            | NodeKind.Lookup _
             | NodeKind.AppendOnly _
             | NodeKind.Model _
             | NodeKind.Table _
@@ -149,7 +159,7 @@ module AiTools =
             Run = fun s -> outlineOf s.Root }
           { Name = "tables"
             Description =
-              "Every table with its columns (name, type, classification, and the unit, label and description where the model states them), its row policies, its key by column name where it declares one, and whether it is append-only: the one write the model admits is an append to an append-only table."
+              "Every table with its columns (name, type, classification, and the unit, label and description where the model states them), its row policies, its key by column name where it declares one, and whether it is append-only: the one write the model admits is an append to an append-only table. A column carrying 'lookup' may be asked for its stored values by a value lookup request: a table, the column and a search text matched exact, by prefix or as contained, answering at most 'maxValues' distinct values sorted, with a flag when the bound cut the list short, and no counts. Use it to learn how the source spells a named value before binding it in a pipeline. It needs a row-level grant on the column's classification, the table's row policies filter it, and it is refused by name where the source cannot run the whole match itself."
             Run = fun s -> tablesOf s.Root }
           { Name = "relations"
             Description = "The joins the model permits, by table and column name."
@@ -200,7 +210,12 @@ module AiTools =
             Some
                 { Message = sprintf "key '%s' names no column" k.Name
                   Alternatives = [] }
+        | NodeKind.Lookup l when l.MaxValues < 1 ->
+            Some
+                { Message = sprintf "lookup '%s' declares maxValues %d; it must be positive" l.Name l.MaxValues
+                  Alternatives = [] }
         | NodeKind.Key _
+        | NodeKind.Lookup _
         | NodeKind.AppendOnly _
         | NodeKind.Join _
         | NodeKind.Model _
@@ -210,20 +225,38 @@ module AiTools =
         | NodeKind.Measure _
         | NodeKind.RowPolicy _ -> None
 
+    let private isLookup (k: NodeKind) : bool =
+        match k with
+        | NodeKind.Lookup _ -> true
+        | NodeKind.Model _
+        | NodeKind.Source _
+        | NodeKind.Table _
+        | NodeKind.Column _
+        | NodeKind.Join _
+        | NodeKind.Measure _
+        | NodeKind.RowPolicy _
+        | NodeKind.Limit _
+        | NodeKind.Key _
+        | NodeKind.AppendOnly _ -> false
+
     /// The write policy. An op whose payload breaks a model rule that needs no model to decide is
     /// denied, with the rule as its guidance. A retirement needs approval, because what a retired
-    /// node governed stops existing for every pipeline checked against the model. Everything else
-    /// is allowed; the reducer and the rules decide the rest.
+    /// node governed stops existing for every pipeline checked against the model; so does an op that
+    /// adds or amends a lookup declaration, because a value list is a disclosure (DECISIONS.md D37).
+    /// Everything else is allowed; the reducer and the rules decide the rest.
     let decide (_actor: string) (op: ModelOp) : PolicyDecision =
-        let fault =
+        let fault, discloses =
             match op with
-            | ModelOp.Add(_, node) -> ModelNode.preorder node |> List.tryPick (fun n -> payloadFault n.Kind)
-            | ModelOp.Amend(_, kind) -> payloadFault kind
-            | ModelOp.Retire _ -> None
+            | ModelOp.Add(_, node) ->
+                let nodes = ModelNode.preorder node
+                nodes |> List.tryPick (fun n -> payloadFault n.Kind), nodes |> List.exists (fun n -> isLookup n.Kind)
+            | ModelOp.Amend(_, kind) -> payloadFault kind, isLookup kind
+            | ModelOp.Retire _ -> None, false
 
         match fault, op with
         | Some g, _ -> PolicyDecision.Deny g
         | None, ModelOp.Retire _ -> PolicyDecision.NeedsApproval
+        | None, _ when discloses -> PolicyDecision.NeedsApproval
         | None, ModelOp.Add _
         | None, ModelOp.Amend _ -> PolicyDecision.Allow
 

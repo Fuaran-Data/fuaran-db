@@ -132,6 +132,14 @@ The last column is what the recorded engine run measured (PostgreSQL 17.11, `DEC
 | Date truncation | Refused: `DatePart` and `DateDiffDays` run locally. | `difference-date-truncation` | agreed, boundary at the refusal |
 | The integer width of a pushed `Sum` | Decoded: the engine answers a `bigint`, and `decodeCell` refuses it past int32 with the reference's own refusal. | `sum-int-overflow` | agreed |
 
+## The value lookup
+
+A value lookup (`ValueLookup`, `DECISIONS.md` D37) lowers whole for every comparison it offers, and reads the
+search text literally in each: an **exact** match is `=`, a **prefix** match `starts_with(column, text)` and a
+**contains** match `strpos(column, text) > 0`. None of the three reads a pattern, so no character of the text is a
+wildcard and nothing needs escaping. Each compares under the `C` collation the dialect reads every string under:
+case-sensitively, by code point. The grouping and the sort that follow use the same collation.
+
 ## Certification
 
 `Fuaran.DB.Conformance` runs its fixtures through this dialect and a host's executor, and reports each one as

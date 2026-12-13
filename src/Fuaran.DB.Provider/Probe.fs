@@ -73,6 +73,7 @@ module Probe =
             match n.Kind with
             | NodeKind.Source _ -> Some n.Id
             | NodeKind.Key _
+            | NodeKind.Lookup _
             | NodeKind.AppendOnly _
             | NodeKind.Model _
             | NodeKind.Table _

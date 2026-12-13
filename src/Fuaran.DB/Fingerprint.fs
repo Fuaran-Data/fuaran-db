@@ -126,6 +126,7 @@ module Fingerprint =
             match n.Kind with
             | NodeKind.Source s -> Some s
             | NodeKind.Key _
+            | NodeKind.Lookup _
             | NodeKind.AppendOnly _
             | NodeKind.Model _
             | NodeKind.Table _

@@ -244,6 +244,11 @@ module ModelWire =
         // A key's columns are ids, in key order (DECISIONS.md D34).
         | NodeKind.Key s -> [ "name", JStr s.Name; "columns", strs s.ColumnIds ]
         | NodeKind.AppendOnly s -> [ "name", JStr s.Name ]
+        // A lookup names its column by id (DECISIONS.md D37).
+        | NodeKind.Lookup s ->
+            [ "name", JStr s.Name
+              "column", JStr s.ColumnId
+              "maxValues", JInt s.MaxValues ]
 
     let private isContainerTag (tag: string) =
         not (List.isEmpty (ModelNode.allowedChildren tag))
@@ -316,6 +321,7 @@ module ModelWire =
               "timeoutSeconds" ]
         | "key" -> [ "name"; "columns" ]
         | "appendOnly" -> [ "name" ]
+        | "lookup" -> [ "name"; "column"; "maxValues" ]
         | _ -> []
 
     let private pairOf (path: string) (v: JVal) : Result<string * string, WireError> =
@@ -508,6 +514,18 @@ module ModelWire =
             result {
                 let! name = str path "name" fs
                 return NodeKind.AppendOnly({ Name = name }: AppendOnlySpec)
+            }
+        | "lookup" ->
+            result {
+                let! name = str path "name" fs
+                let! column = str path "column" fs
+                let! maxValues = intField path "maxValues" fs
+
+                return
+                    NodeKind.Lookup
+                        { Name = name
+                          ColumnId = column
+                          MaxValues = maxValues }
             }
         | other -> Error(WireError.UnknownKind(path + ".$type", other, ModelNode.allKindTags))
 

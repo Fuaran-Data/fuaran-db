@@ -1,5 +1,68 @@
 # Fuaran.DB — decisions (newest first)
 
+## 2026-12-13 — D37: a named value resolves to its stored spelling, by a lookup the model declares per column (Phase 39)
+
+A question names things, and the pipeline that answers it binds each value as the source stores it. A model writing
+the pipeline does not know the spelling; it guesses, and a guess that matches nothing returns an empty answer that
+reads as a true zero. No read tool can answer "which values does this column hold", because no package here opens a
+connection, so the lookup is a request the host runs like any other. A value list is a disclosure — the names in a
+customer column are personal data with no figure beside them — so it is declared per column and off unless stated.
+Breaking in the `0.9.0` draft slot.
+
+1. **A node of its own, not a member of the column.** `lookup` is a leaf a `table` may hold (`LookupSpec { Name;
+   ColumnId; MaxValues }`), naming its column by id as D34's `key` does. A member of `ColumnSpec` was considered and
+   declined: every consumer that constructs a column specification by record would break (this repository's own
+   suites and the conformance kit construct many), where a node kind breaks only exhaustive matches over
+   `NodeKind`, which D2.1 makes deliberate. As a node it is added, amended and retired by the op vocabulary D2.3
+   already has, the AI-tools policy can single it out (rule 6), the projection drops it per peer as a node (rule 3),
+   and a model declaring none keeps its wire bytes. New rule codes: `DB-LOOKUP-COLUMN` (not a column of its own
+   table), `DB-LOOKUP-TYPE` (not a string column: a search text matches text), `DB-LOOKUP-BOUND` (`MaxValues`
+   below one) and `DB-LOOKUP-REPEATED` (two declarations of one column).
+2. **The phase's rule against "a classification the model marks as never row-readable" is not built: the model
+   marks no such thing.** `ModelSpec` declares the classifications and the recordable ones; how far a subject reads
+   a classification is the subject's grant, never the model's. The row-level gate is therefore the policy's (rule
+   4) and the projection's (rule 3). A model-wide ceiling on grant levels would be a new policy concept, read by
+   admission and by the proofs of D30, and is its own decision.
+3. **The projection carries a declaration only for a peer reading its column row by row.** A peer holding the
+   column's classification in aggregate or as a key is not told the lookup exists, so two models differing only in
+   such a declaration project to the same bytes for it (D10's property).
+4. **The request: model, column and search text to a pipeline or a named refusal** (`ValueLookup`). `build` reads
+   the model alone: the table and column by model name, a declaration of the column (`DB-LOOKUP-UNDECLARED`
+   naming the declared columns otherwise), a text column, and a bound — the declaration's `MaxValues`, tightened to
+   one fewer than the row ceiling the model and the table declare, refused as `DB-LOOKUP-NO-BOUND` below one. The
+   pipeline is `Filter(match)`, `GroupBy([column], [])`, `Sort [column ascending]`, `Limit(bound + 1)`: the column's
+   distinct values and no aggregate, so the lookup returns values and no counts, and one row past the bound tells a
+   full list from a cut one. `Distinct` was declined for the grouping because no dialect lowers it; a grouping on
+   one key lowers everywhere. `answer` reads the rows back: the first `Bound` values, and `Truncated` when there was
+   one more.
+5. **Policy: a row-level grant, the row policies, the limits — as any request.** `authorise` refuses a subject that
+   does not read the column's classification at `RowLevel` by name (`DB-LOOKUP-NOT-ROW-LEVEL`, naming the level it
+   holds). Of D30's lattice only `RowLevel` may read a column's stored values: `Aggregate` returns them only inside
+   an aggregate and `Keyed` never returns them (D18). `admit` then admits the pipeline through `Policy.admit`, ad
+   hoc, so the table's row policies wrap it as its first step, its cost limits hold — including the grouping cap,
+   which must admit one key (`DB-COST-GROUP-KEYS` otherwise) — and the policy refuses an aggregate-only or keyed
+   subject on its own terms besides. A host that records passes `Lookup.Table` and `Lookup.Pipeline` to its
+   session after `build` and `authorise`; the session admits and records it as it does any request, and a search
+   text over an unrecordable classification is a redacted literal on the record.
+6. **The matching question.** The lookup offers `Exact`, `Prefix` and `Contains` (`LookupMatch`), each reading the
+   text literally: the reference compares strings, and no dialect that lowers one spells a pattern. PostgreSQL
+   lowers all three (`=`, `starts_with`, `strpos(…) > 0`) under the `C` collation; DuckDB all three (`=`,
+   `starts_with`, `contains`) under `POSIX`; SQL Server lowers `Exact` only, as `=` under the column's collation,
+   and refuses `StartsWith` and `Contains` as it always has (D8), since its `LIKE` reads wildcards and matches under
+   the column's collation. No escaped-`LIKE` lowering is added: it could not be certified here, the SQL Server leg
+   being unarmed. Each dialect's README records its comparisons and collation. **Where a comparison does not
+   lower, the lookup is refused, never answered** (`placed`, `DB-LOOKUP-NOT-LOWERED`): a statement is capped at
+   the row ceiling (D27.1), so a match or grouping left to the local suffix would run over a list the cap may have
+   cut and could miss a value while reading as complete. The rule is that the local suffix is empty — the statement
+   carries the whole lookup — and `answer` asks it again, so no truncated list is answered.
+7. **The surface.** The AI-tools `tables` tool states a declared column's `lookup` bound and describes the request
+   in its description; the op catalogue is model ops, so the request is described there and not as an op. The
+   write policy puts an op adding or amending a lookup up for approval, since it decides a disclosure, and denies
+   a bound below one as a payload fault.
+
+*Reopen* (2) when a model-side ceiling on grant levels is decided; (6) when the SQL Server leg is armed and an
+escaped `LIKE` under a stated binary collation can be certified, or when a dialect lowers `Distinct`.
+
 ## 2026-12-13 — D35: admission holds every expression to the lowering's depth and node ceilings (Phase 98)
 
 D27 gave the SQL lowering two ceilings on an expression, 64 levels of nesting and 1024 nodes, walked so
