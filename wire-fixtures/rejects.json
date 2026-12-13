@@ -94,5 +94,29 @@
     "as": "node",
     "input": "{\"$type\":\"column\",\"classification\":\"public\",\"id\":\"c:x\",\"name\":\"w\",\"physical\":\"W\",\"type\":\"float\",\"unit\":\"furlong\"}",
     "code": "DB-WIRE-BAD-FIELD"
+  },
+  {
+    "name": "key-columns-not-an-array",
+    "as": "node",
+    "input": "{\"$type\":\"key\",\"columns\":\"c:a\",\"id\":\"k\",\"name\":\"x\"}",
+    "code": "DB-WIRE-WRONG-SHAPE"
+  },
+  {
+    "name": "key-column-not-a-string",
+    "as": "node",
+    "input": "{\"$type\":\"key\",\"columns\":[1],\"id\":\"k\",\"name\":\"x\"}",
+    "code": "DB-WIRE-WRONG-SHAPE"
+  },
+  {
+    "name": "key-missing-columns",
+    "as": "node",
+    "input": "{\"$type\":\"key\",\"id\":\"k\",\"name\":\"x\"}",
+    "code": "DB-WIRE-MISSING-FIELD"
+  },
+  {
+    "name": "append-only-with-children",
+    "as": "node",
+    "input": "{\"$type\":\"appendOnly\",\"children\":[],\"id\":\"a\",\"name\":\"x\"}",
+    "code": "DB-WIRE-UNKNOWN-FIELD"
   }
 ]

@@ -1,0 +1,1 @@
+{"description":"an append of no row","id":"append-no-rows","kit":"0.9.0","refused":"DB-WRITE-NO-ROWS","request":{"columns":["stream","version","kind","payload"],"rows":[],"table":"events"},"writer":{"principal":"ledger-writer","writable":["public","restricted"]}}

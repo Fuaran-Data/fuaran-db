@@ -57,7 +57,19 @@ let sampleOps: ModelOp list =
                       )
                       |> Field.withLabel "Revenue"
                       |> Field.withDescription "The order's revenue, net of discounts." }
-      ) ]
+      )
+      // then a key and an append-only mark under a table (Phase 100, DECISIONS.md D34)
+      ModelOp.Add(
+          "t:orders",
+          leaf
+              "k:orders"
+              (NodeKind.Key(
+                  { Name = "order"
+                    ColumnIds = [ "c:orders.order_id"; "c:orders.order_date" ] }
+                  : KeySpec
+              ))
+      )
+      ModelOp.Add("t:orders", leaf "a:orders" (NodeKind.AppendOnly({ Name = "orders append" }: AppendOnlySpec))) ]
 
 [<Tests>]
 let tests =

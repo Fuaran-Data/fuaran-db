@@ -68,6 +68,10 @@ server infrastructure.
 - **Joins:** every join kind the provider lowers (`Inner`, `Left`, `Right`, `Outer`, `Semi`, `Anti`).
 - **Derived columns:** `Case`, `Coalesce`, `Not`, `IsNull`, `InList`, comparisons, and `Cast` over the
   declared subset (`int` -> `float`, `int` -> `bool`, `bool` -> `int`).
+- **The one write** (`DECISIONS.md` D34): an admitted append is `INSERT INTO "t" ("a", "b") VALUES ($1, $2), …`,
+  every value a parameter and no `COLLATE` on a written value. In process there is no ceiling on an append's
+  rows or parameters, so `Construct.Append` is never refused. A host runs the `WriteStatement` as a command that
+  answers rows affected, never through its read path.
 
 ## Every refusal it declares
 
@@ -116,3 +120,5 @@ containers:
 - **Parquet file-backed views (`read_parquet`):** 117 fixtures — **116 agreed, 1 differing as pinned (`CodePointOrder`), 0 differing unexpectedly**.
 - **CSV file-backed views (`read_csv` with model-driven column types):** 117 fixtures — **116 agreed, 1 differing as pinned (`CodePointOrder`), 0 differing unexpectedly**.
 - **Staged shapes, second-schema tables, timestamp unit round-trip, and `NOCASE` collation falsifier:** all agreed.
+- **The write fixtures (kit 0.9.0):** 16 fixtures — the 4 admitted appends (one of 700 rows) written by the engine and
+  read back as the reference reads them back, and the 12 refused each by its `DB-WRITE-*` code.

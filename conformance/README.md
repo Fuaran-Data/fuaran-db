@@ -15,6 +15,14 @@ version it was emitted by, and the suite fails when a file here is not what the 
   it reads, and its `pipeline` with the bindings substituted. The operand means the reference's answer to that
   pipeline over that table, so a host resolves the join's source by evaluating it.
 
+- `appends/` is the one write (`DECISIONS.md` D34): `seed.json` is a ledger model and its tables, as above;
+  `manifest.json` names every write fixture; and `fixtures/<id>.json` is one append: the writer and the
+  classifications it may write, the table, the columns in the append's order and the rows, then either the
+  `refused` code the check refuses it with, or, `admitted`, the row count and each dialect's text of the one
+  `INSERT` it lowers to (or that dialect's refusal of it by name). A host appends an admitted fixture to the
+  seeded tables, reads the table back in key order, and compares with the reference's answer to the same read
+  after the same write.
+
 A host in another language seeds the tables, lowers each pipeline through its own provider and dialect,
 runs the statement, finishes the suffix, and compares with `expected`: in order when `ordered` is true, as a
 bag otherwise. An answer that differs is differing as pinned only when it is one a declared pin predicts.

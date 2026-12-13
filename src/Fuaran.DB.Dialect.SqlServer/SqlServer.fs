@@ -113,6 +113,13 @@ module SqlServer =
         | [ a ] -> a
         | _ -> String.concat ", " args
 
+    /// The most rows one `VALUES` list holds (DECISIONS.md D34).
+    let maxRowValues = 1000
+
+    /// The most values one append binds: SQL Server takes 2100 parameters in a request, and the driver's
+    /// `sp_executesql` spends two on the statement text and its parameter declarations (DECISIONS.md D34).
+    let maxParameters = 2098
+
     /// Why each construct the dialect does not lower is refused. `None`: it lowers.
     let rec refuses (c: Construct) : string option =
         match c with
@@ -233,6 +240,19 @@ module SqlServer =
                         rs
                 )
             | _ -> refuses (Construct.Operator op)
+        // The one write (DECISIONS.md D34): a row constructor list and a request each have a ceiling.
+        | Construct.Append(rows, columns) ->
+            if rows > maxRowValues then
+                Some(sprintf "T-SQL's VALUES list holds at most %d rows; this append carries %d" maxRowValues rows)
+            elif rows * columns > maxParameters then
+                Some(
+                    sprintf
+                        "SQL Server takes at most 2100 parameters in one request, two of which the driver's sp_executesql spends on the text and its declarations, so %d remain; this append binds %d"
+                        maxParameters
+                        (rows * columns)
+                )
+            else
+                None
 
     /// A function or an operator over rendered arguments; only what `refuses` admits is reached.
     let rec private render (c: Construct) (args: string list) : string =
@@ -290,7 +310,8 @@ module SqlServer =
         | Construct.Parameter _
         | Construct.Rounding _
         | Construct.EmptyList
-        | Construct.Interpolation -> one args
+        | Construct.Interpolation
+        | Construct.Append _ -> one args
 
     /// An aggregate over a rendered column of this type.
     let private aggregate (fn: AggFn) (ty: ColumnType) (arg: string) : string =

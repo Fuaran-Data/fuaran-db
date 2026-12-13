@@ -25,6 +25,8 @@ module AiTools =
                 |> List.choose (fun c ->
                     match c.Kind with
                     | NodeKind.RowPolicy p -> Some(JStr p.Name)
+                    | NodeKind.Key _
+                    | NodeKind.AppendOnly _
                     | NodeKind.Model _
                     | NodeKind.Source _
                     | NodeKind.Table _
@@ -33,7 +35,7 @@ module AiTools =
                     | NodeKind.Measure _
                     | NodeKind.Limit _ -> None)
 
-            JObj
+            JObj(
                 [ "id", JStr t.Id
                   "name", JStr spec.Name
                   "columns",
@@ -50,7 +52,24 @@ module AiTools =
                               @ ModelWire.metadataJson cs.Field
                           ))
                   )
-                  "rowPolicies", JArr policies ])
+                  "rowPolicies", JArr policies ]
+                // The write declarations (DECISIONS.md D34), each written only when declared, so a table
+                // declaring neither describes as it did before them: the key by column name, and the
+                // mark that the table admits its one write, an append.
+                @ (Model.keyOf t
+                   |> Option.map (fun (_, k) ->
+                       let columnName (id: string) =
+                           Model.columns t
+                           |> List.tryPick (fun (c, cs) -> if c.Id = id then Some cs.Name else None)
+                           |> Option.defaultValue id
+
+                       "key", JArr(k.ColumnIds |> List.map (columnName >> JStr)))
+                   |> Option.toList)
+                @ (if Model.isAppendOnly t then
+                       [ "appendOnly", JBool true ]
+                   else
+                       [])
+            ))
         |> JArr
 
     let private relationsOf (root: ModelNode) : JVal =
@@ -103,6 +122,8 @@ module AiTools =
                           "overReports", JArr(d.OverReports |> List.map JStr) ]
 
                 Some(JObj([ "id", JStr n.Id; "name", JStr s.Name ] @ fingerprint))
+            | NodeKind.Key _
+            | NodeKind.AppendOnly _
             | NodeKind.Model _
             | NodeKind.Table _
             | NodeKind.Column _
@@ -128,7 +149,7 @@ module AiTools =
             Run = fun s -> outlineOf s.Root }
           { Name = "tables"
             Description =
-              "Every table with its columns (name, type, classification, and the unit, label and description where the model states them) and its row policies."
+              "Every table with its columns (name, type, classification, and the unit, label and description where the model states them), its row policies, its key by column name where it declares one, and whether it is append-only: the one write the model admits is an append to an append-only table."
             Run = fun s -> tablesOf s.Root }
           { Name = "relations"
             Description = "The joins the model permits, by table and column name."
@@ -175,6 +196,12 @@ module AiTools =
             Some
                 { Message = sprintf "join '%s' declares no key pair" j.Name
                   Alternatives = [] }
+        | NodeKind.Key k when List.isEmpty k.ColumnIds ->
+            Some
+                { Message = sprintf "key '%s' names no column" k.Name
+                  Alternatives = [] }
+        | NodeKind.Key _
+        | NodeKind.AppendOnly _
         | NodeKind.Join _
         | NodeKind.Model _
         | NodeKind.Source _

@@ -11,6 +11,8 @@ module internal PolicyLimits =
         |> List.choose (fun n ->
             match n.Kind with
             | NodeKind.Limit l -> Some l
+            | NodeKind.Key _
+            | NodeKind.AppendOnly _
             | NodeKind.Model _
             | NodeKind.Source _
             | NodeKind.Table _

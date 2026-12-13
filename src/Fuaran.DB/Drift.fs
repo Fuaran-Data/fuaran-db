@@ -114,6 +114,8 @@ module Drift =
         |> List.tryFind (fun n ->
             match n.Kind with
             | NodeKind.Source s -> s.Name = source
+            | NodeKind.Key _
+            | NodeKind.AppendOnly _
             | NodeKind.Model _
             | NodeKind.Table _
             | NodeKind.Column _
@@ -127,6 +129,8 @@ module Drift =
                 |> List.choose (fun t ->
                     match t.Kind with
                     | NodeKind.Table spec -> Some(t, spec)
+                    | NodeKind.Key _
+                    | NodeKind.AppendOnly _
                     | NodeKind.Model _
                     | NodeKind.Source _
                     | NodeKind.Column _

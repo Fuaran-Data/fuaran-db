@@ -259,6 +259,9 @@ module DuckDb =
                         rs
                 )
             | _ -> refuses (Construct.Operator op)
+        // The one write (DECISIONS.md D34): DuckDB binds a statement's parameters in process, with no
+        // ceiling on their number or on a VALUES list's rows.
+        | Construct.Append _ -> None
 
     /// A function or an operator over rendered arguments; only what `refuses` admits is reached.
     let rec private render (c: Construct) (args: string list) : string =
@@ -319,7 +322,8 @@ module DuckDb =
         | Construct.Parameter _
         | Construct.Rounding _
         | Construct.EmptyList
-        | Construct.Interpolation -> one args
+        | Construct.Interpolation
+        | Construct.Append _ -> one args
 
     /// An aggregate over a rendered column of this type.
     let private aggregate (fn: AggFn) (ty: ColumnType) (arg: string) : string =

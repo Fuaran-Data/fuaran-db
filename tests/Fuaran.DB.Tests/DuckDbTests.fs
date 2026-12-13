@@ -105,6 +105,22 @@ let duckDbHost (conn: DuckDBConnection) : Host =
             with e ->
                 Error(HostFailure.Failed e.Message) }
 
+/// A write host over one open connection (Phase 100): the read host, and a write statement run as a
+/// command that answers rows affected, never through the read path.
+let duckDbWriteHost (conn: DuckDBConnection) : WriteHost =
+    { Host = duckDbHost conn
+      Append =
+        fun w ->
+            try
+                use cmd = new DuckDBCommand(w.Text, conn)
+
+                for p in w.Parameters do
+                    addParameter cmd p.Value
+
+                Ok(cmd.ExecuteNonQuery())
+            with e ->
+                Error(HostFailure.Failed e.Message) }
+
 /// Run `f` over a fresh in-memory DuckDB connection.
 let withInMemoryDb (f: DuckDBConnection -> 'a) : 'a =
     use conn = new DuckDBConnection("DataSource=:memory:")
@@ -145,7 +161,28 @@ let tests =
 
     testList
         "DuckDB dialect"
-        [ testCase "identifiers are double-quoted with a quote doubled, parameters are positional from $1"
+        [ // The one write (Phase 100, DECISIONS.md D34), in process: every admitted write fixture is
+          // written by the engine and read back as the reference reads it back, and every refused one is
+          // refused as it expects. DuckDB keeps no ceiling on an append's size, so none is refused by name.
+          testCase "the write fixtures run in process: written by the engine and read back as the reference reads them"
+          <| fun _ ->
+              let reports =
+                  withInMemoryDb (fun conn -> AppendFixtures.run DuckDb.dialect (duckDbWriteHost conn))
+
+              for r in reports do
+                  match r.Verdict with
+                  | AppendVerdict.Agreed
+                  | AppendVerdict.RefusedAsExpected _ -> ()
+                  | other -> failtestf "%s: %A" r.Fixture other
+
+              Expect.equal
+                  (reports
+                   |> List.filter (fun r -> r.Verdict = AppendVerdict.Agreed)
+                   |> List.length)
+                  4
+                  "the four admitted appends, the 700-row one among them"
+
+          testCase "identifiers are double-quoted with a quote doubled, parameters are positional from $1"
           <| fun _ ->
               Expect.equal (DuckDb.quote "Orders") "\"Orders\"" "plain"
               Expect.equal (DuckDb.quote "a\"b") "\"a\"\"b\"" "doubled quote"

@@ -125,6 +125,8 @@ module Fingerprint =
         |> Option.bind (fun n ->
             match n.Kind with
             | NodeKind.Source s -> Some s
+            | NodeKind.Key _
+            | NodeKind.AppendOnly _
             | NodeKind.Model _
             | NodeKind.Table _
             | NodeKind.Column _

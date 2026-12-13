@@ -342,3 +342,41 @@ let executeAs (wrong: Wrong) : PlacementLaws.Executor =
 
 /// The reference engine.
 let execute: PlacementLaws.Executor = executeAs right
+
+/// Apply the one write (DECISIONS.md D34) to tables keyed and named physically: the rows its form
+/// names, each value read from its parameter, appended to its table. A column of the table the form
+/// does not write gains a null. Refused, with the reason, for a table the map does not hold, a column
+/// the table does not hold, an ordinal with no parameter, or a value its column's type does not admit.
+let append (statement: WriteStatement) (tables: Map<string, Table>) : Result<Map<string, Table>, string> =
+    let form = statement.Form
+
+    let value (ordinal: int) =
+        statement.Parameters
+        |> List.tryFind (fun p -> p.Ordinal = ordinal)
+        |> Option.map _.Value
+        |> function
+            | Some v -> Ok v
+            | None -> Error(sprintf "the statement binds no parameter %d" ordinal)
+
+    match Map.tryFind form.Table tables with
+    | None -> Error(sprintf "no table '%s'" form.Table)
+    | Some table ->
+        match
+            form.Columns
+            |> List.tryFind (fun c -> not (table.Schema |> List.exists (fun f -> f.Name = c)))
+        with
+        | Some c -> Error(sprintf "table '%s' holds no column '%s'" form.Table c)
+        | None ->
+            form.Rows
+            |> traverse (traverse value)
+            |> Result.bind (fun rows ->
+                List.zip table.Schema table.Columns
+                |> traverse (fun (field, column) ->
+                    let added =
+                        match form.Columns |> List.tryFindIndex (fun c -> c = field.Name) with
+                        | Some j -> rows |> List.map (fun r -> List.item j r)
+                        | None -> rows |> List.map (fun _ -> Null)
+
+                    Column.ofCells field.Name field.Type (Column.toCells column @ added)
+                    |> Result.mapError (fun e -> sprintf "column '%s': %A" field.Name e)))
+            |> Result.map (fun columns -> Map.add form.Table { table with Columns = columns } tables)

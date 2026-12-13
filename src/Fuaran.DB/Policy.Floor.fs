@@ -40,6 +40,8 @@ module internal PolicyFloor =
         |> List.choose (fun n ->
             match n.Kind with
             | NodeKind.RowPolicy p -> Some p
+            | NodeKind.Key _
+            | NodeKind.AppendOnly _
             | NodeKind.Model _
             | NodeKind.Source _
             | NodeKind.Table _

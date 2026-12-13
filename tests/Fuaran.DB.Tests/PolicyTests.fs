@@ -115,6 +115,8 @@ let private unlimited =
                     |> List.filter (fun c ->
                         match c.Kind with
                         | NodeKind.Limit _ -> false
+                        | NodeKind.Key _
+                        | NodeKind.AppendOnly _
                         | NodeKind.Model _
                         | NodeKind.Source _
                         | NodeKind.Table _
@@ -245,6 +247,8 @@ let private permitted (m: ModelNode) (subject: Subject) (ts: Map<string, Table>)
             |> List.choose (fun c ->
                 match c.Kind with
                 | NodeKind.RowPolicy p -> Some(Filter(ColExpr.substitute subject.Attributes p.Predicate))
+                | NodeKind.Key _
+                | NodeKind.AppendOnly _
                 | NodeKind.Model _
                 | NodeKind.Source _
                 | NodeKind.Table _

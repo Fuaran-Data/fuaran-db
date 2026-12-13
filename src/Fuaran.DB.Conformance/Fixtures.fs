@@ -145,7 +145,7 @@ module Fixtures =
 
     /// A table of `(name, type)` columns over `rows`. The seed holds only cells its columns' types
     /// hold, so a refusal is a defect in the seed and throws.
-    let private tableOf (columns: (string * ColumnType) list) (rows: Cell list list) : Table =
+    let internal tableOf (columns: (string * ColumnType) list) (rows: Cell list list) : Table =
         { Schema = columns |> List.map (fun (name, ty) -> Field.create name ty)
           Columns =
             columns

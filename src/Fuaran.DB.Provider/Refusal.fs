@@ -156,6 +156,8 @@ module Refusal =
         | Construct.Interpolation -> "an interpolation through a curve's knots"
         | Construct.DecimalOperator(op, (lp, ls), (rp, rs)) ->
             sprintf "the decimal operator %A over decimal(%d,%d) and decimal(%d,%d)" op lp ls rp rs
+        | Construct.Append(rows, columns) ->
+            sprintf "an append of %d row(s) of %d value(s) each (%d parameters)" rows columns (rows * columns)
 
     /// The refusal as one sentence, naming the rule that placed it.
     let describe (r: Refusal) : string =
@@ -322,3 +324,26 @@ module Refusal =
             { Code = c
               Action = RemedyAction.RewritePipeline(sprintf "add an explicit Cast or typed literal (%s)" detail)
               Summary = sprintf "fix expression typing (%s)" detail }
+
+/// Why an admitted append lowers to no statement (DECISIONS.md D34). A write has no fold boundary — no
+/// evaluator finishes a write locally — so a refusal refuses the whole write, before any statement exists.
+[<RequireQualifiedAccess>]
+type WriteRefusal =
+    /// The dialect does not lower this construct of the append, with the dialect's reason: a parameter
+    /// of a type its engine cannot hold exactly, or an append past its engine's ceiling.
+    | DialectRefuses of construct: Construct * reason: string
+
+/// Reading a write refusal.
+[<RequireQualifiedAccess>]
+module WriteRefusal =
+
+    /// The refusal's code, stable, and what a host matches on.
+    let code (r: WriteRefusal) : string =
+        match r with
+        | WriteRefusal.DialectRefuses _ -> "DB-WRITE-DIALECT-REFUSES"
+
+    /// The refusal as one sentence.
+    let describe (r: WriteRefusal) : string =
+        match r with
+        | WriteRefusal.DialectRefuses(construct, reason) ->
+            sprintf "the dialect does not lower %s: %s" (Refusal.describeConstruct construct) reason

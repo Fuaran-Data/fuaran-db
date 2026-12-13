@@ -20,13 +20,16 @@ public feed, names one contract and is never repacked: a change after that point
   `PolicyRule` and `Admitted`, the projection's `ProjectedModel`, `ProjectionRefusal`, `ProjectionChange`
   and `ProjectionDrift`, the fingerprint's `FingerprintMethod`, `FingerprintKind`,
   `FingerprintDisclosure`, `TableReading`, `FileReading`, `FingerprintReading` and `FingerprintVerdict`,
+  the write's `KeySpec`, `AppendOnlySpec`, `Writer`, `AppendRequest`, `AppendRefusal` and `AppendAdmitted`,
   and the functions of `ModelNode`, `LimitSpec`, `Model`, `ModelOps`, `Reads`, `ModelRules`,
   `PipelineCheck`, `Policy`, `ModelProjection` (with `ModelProjection.Laws` and its `Case`), `Fingerprint`,
-  `Drift`, `ModelWire` and `AiTools`.
+  `Drift`, `ModelWire`, `AiTools` and `Append`.
 - **The public F# surface of `Fuaran.DB.Provider`**: `Construct`, `Scalar`, `Output`, `Pick`,
   `Relation`, `Parameter`, `Statement`, `Dialect`, `Refusal`, `Bindings`, `SplitReport`, `Lowered`,
-  `PlacementCase`, `TableProbe`, `Probe`, `ProbeRefusal`, `SchemaTable`, `SchemaQuoting`, `ValueTypeMap`, and the functions of
-  `Relation`, `Statement`, `Render`, `Refusal`, `Bindings`, `FoldSplit`, `PlacementLaws`, `Probe`, `SchemaTables` and `ParameterTypes`. Every package in the repository is cut at the one version.
+  `PlacementCase`, `TableProbe`, `Probe`, `ProbeRefusal`, `SchemaTable`, `SchemaQuoting`, `ValueTypeMap`, the write's
+  `AppendForm`, `WriteStatement` and `WriteRefusal`, and the functions of
+  `Relation`, `Statement`, `Render`, `Refusal`, `Bindings`, `FoldSplit`, `PlacementLaws`, `Probe`, `SchemaTables`, `ParameterTypes`,
+  `Write` and `WriteRefusal`. Every package in the repository is cut at the one version.
 - **The public F# surface of `Fuaran.DB.Session`**: `ResultDigest`, `SessionHeader`, `StatementRecord`,
   `WithheldPart`, `OperandRecord`, `SessionOp`, `SchemaEntry`, `Guard`, `Verdict`, `Split`, `Recorded`, `Outcome`,
   `RequestRecord`, `SessionState`, `SessionRejection`, `StatementIdentity`, `SessionReadFault`, `Execute`,
@@ -39,13 +42,14 @@ public feed, names one contract and is never repacked: a change after that point
   `Fuaran.DB.Dialect.PostgreSql`** (the `PostgreSql` module), **of
   `Fuaran.DB.Dialect.DuckDb`** (the `DuckDb` module) **and of
   `Fuaran.DB.Conformance`** (`Pin`, `Fixture`, `HostFailure`, `Host`, `Verdict`, `FixtureReport`,
-  `Report`, `ReferenceDialect.Wrong`, and the functions of `Fixtures`, `Kit` and `ReferenceDialect`). `Pin` and `Verdict` are closed unions, closed on
+  `Report`, `ReferenceDialect.Wrong`, the write's `AppendFixture`, `WriteHost`, `AppendVerdict` and `AppendReport`, and the
+  functions of `Fixtures`, `Kit`, `ReferenceDialect` and `AppendFixtures`). `Pin` and `Verdict` are closed unions, closed on
   purpose, as above.
 - **The closed unions are closed on purpose.** A case added to `NodeKind`, `ModelOp`,
   `ModelRejection`, `PipelineRefusal`, `WireError`, `TableDrift`, `GrantLevel`, `PolicySite`,
   `PolicyRefusal`, `PolicyRule`, `ProjectionRefusal`, `ProjectionChange`, `FingerprintMethod`, `FingerprintKind`, `FingerprintReading`,
   `FingerprintVerdict`, `ResultDigest`, `WithheldPart`, `SessionOp`, `Verdict`, `Recorded`, `Outcome`,
-  `SessionRejection`, `SessionReadFault`, `RunFailure`, `ReplayVerdict`, `BundleReplayVerdict`, `Construct`, `Scalar`, `Relation`, `Pick`, `Refusal`, `Probe` or `ProbeRefusal` breaks every exhaustive match a consumer has written, so it is a breaking change,
+  `SessionRejection`, `SessionReadFault`, `RunFailure`, `ReplayVerdict`, `BundleReplayVerdict`, `Construct`, `Scalar`, `Relation`, `Pick`, `Refusal`, `Probe`, `ProbeRefusal`, `AppendRefusal`, `WriteRefusal` or `AppendVerdict` breaks every exhaustive match a consumer has written, so it is a breaking change,
   never an additive one, whatever it looks like. A function added to the `Dialect` record breaks every
   dialect, for the same reason.
 - **A field added to a record** breaks every full-literal construction of it, and is breaking too.
@@ -55,6 +59,7 @@ public feed, names one contract and is never repacked: a change after that point
 - **The codes**: every `DB-*` rule code in `ModelRules.codes`, every policy refusal code in
   `Policy.codes`, every `DB-WIRE-*` code from `ModelWire.code`, every `DB-PROBE-*` code from `Probe.code`,
   `DB-PROJECTION-WITHHELD` from `ModelProjection.code`, every `DB-SESSION-*` code from `SessionOps.code`, `SessionWire.faultCode` and a recorded `Failed` op,
+  every `DB-WRITE-*` code from `Append.code` and `WriteRefusal.code`,
   and the AI surface's tool names and op kinds. A host matches on these; renaming one
   is breaking.
 - **What the check admits.** Making `PipelineCheck.check` or the model rules refuse something they
@@ -65,6 +70,11 @@ public feed, names one contract and is never repacked: a change after that point
 - **Only an admitted pipeline lowers.** `FoldSplit.lower` and `FoldSplit.explain` take the policy's
   `Admitted`, which `Policy.admit` alone constructs. Adding a public entry point that lowers a pipeline
   the policy has not admitted is a change to the posture, never an addition.
+- **What is writable, and only an admitted append lowers.** One write exists: an append to a table the model
+  marks append-only under a key (DECISIONS.md D34). `Write.lower` takes the check's `AppendAdmitted`, which
+  `Append.admit` alone constructs, and gives a `WriteStatement`, a type apart from a read's `Statement`. Adding
+  a second write, admitting an append the check refused, or a public entry point that lowers an append the
+  check has not admitted, is a change to the posture and needs a decision first.
 - **What a fingerprint discloses.** A method's kind and its disclosed misses are a contract a host trusts
   a schedule to: calling a method exact that was heuristic, or dropping a disclosed miss, is a change to the
   posture and needs a decision first. Adding a disclosed miss or over-report is a correction and rides.
@@ -85,6 +95,33 @@ public feed, names one contract and is never repacked: a change after that point
   to the text a form renders to is classed with the form's own changes.
 
 ## Versions
+
+### 0.9.0 — DRAFT
+
+Draft slot opened ahead of tagged `v0.8.0` for the one write: an append to a table the model declares append-only
+under a key (Phase 100, DECISIONS.md D34).
+
+- **Breaking — `NodeKind` gains `Key of KeySpec` and `AppendOnly of AppendOnlySpec`, both leaves a `table` may hold
+  (Phase 100, DECISIONS.md D34).** A case added to the closed union breaks every exhaustive match a consumer has
+  written, and `Model.allowedChildren "table"` names the two new kinds. The wire gains the `key` (`name`, `columns`
+  by id in key order) and `appendOnly` (`name`) node tags; every existing vector keeps its bytes.
+- **Breaking — `Construct` gains `Append of rows: int * columns: int` (Phase 100, DECISIONS.md D34).** Every
+  dialect's `refuses` and `render` decide it: SQL Server refuses more than 1000 rows or 2098 parameters,
+  PostgreSQL more than 65535 parameters, DuckDB none.
+- **Additive — the model rules gain `DB-KEY-EMPTY`, `DB-KEY-COLUMN`, `DB-KEY-REPEATED`,
+  `DB-TABLE-DECLARES-TWICE` and `DB-APPEND-ONLY-UNKEYED`, and `Model` gains `keyOf` and `isAppendOnly`.** A
+  model with neither node kind is checked as before.
+- **Additive — `Fuaran.DB` gains the check of the one write:** `KeySpec`, `AppendOnlySpec`, `Writer`,
+  `AppendRequest`, `AppendRefusal`, `AppendAdmitted` and the `Append` module (`admit`, `code`, `codes`,
+  `describe`), with the `DB-WRITE-*` codes.
+- **Additive — `Fuaran.DB.Provider` gains the write's lowering:** `AppendForm`, `WriteStatement`,
+  `WriteRefusal` (`DB-WRITE-DIALECT-REFUSES`), `Write.lower` and `Render.append`.
+- **Additive — `Fuaran.DB.Conformance` gains `ReferenceDialect.append` and the write fixtures** (`AppendFixture`,
+  `WriteHost`, `AppendVerdict`, `AppendReport`, `AppendFixtures`), emitted to `conformance/appends/`.
+- **Behavioural — the projection drops keys and append-only marks**, so a projection's bytes do not move for a
+  model that adds them; the AI-tools `tables` tool names a table's key and mark only when declared.
+- **Corpus.** Conformance fixtures under `conformance/` are re-emitted at kit `0.9.0`; `wire-fixtures/` gains two
+  op vectors and four reject vectors.
 
 ### 0.8.0
 

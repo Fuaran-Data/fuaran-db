@@ -225,6 +225,25 @@ module LimitSpec =
           below 1 "timeoutSeconds" l.TimeoutSeconds ]
         |> List.tryPick id
 
+/// A table's key (Phase 100, DECISIONS.md D34): an ordered list of its own columns, by id, that
+/// together name one row. A table declares at most one.
+type KeySpec =
+    {
+        /// The key's name.
+        Name: string
+        /// The key's columns, by id, in key order; at least one, each a column of the table holding
+        /// the key, none twice.
+        ColumnIds: string list
+    }
+
+/// The mark that a table admits one write, an append of rows, and no other (Phase 100, DECISIONS.md
+/// D34). A table carrying it declares a key; a table without it admits no write at all.
+type AppendOnlySpec =
+    {
+        /// The mark's name.
+        Name: string
+    }
+
 /// The model's node kinds — closed.
 [<RequireQualifiedAccess>]
 type NodeKind =
@@ -236,6 +255,8 @@ type NodeKind =
     | Measure of MeasureSpec
     | RowPolicy of RowPolicySpec
     | Limit of LimitSpec
+    | Key of KeySpec
+    | AppendOnly of AppendOnlySpec
 
 /// One node of the dataset model. Plain data, so two models compare with `=`.
 type ModelNode =
@@ -298,6 +319,8 @@ module ModelNode =
         | NodeKind.Measure _ -> "measure"
         | NodeKind.RowPolicy _ -> "rowPolicy"
         | NodeKind.Limit _ -> "limit"
+        | NodeKind.Key _ -> "key"
+        | NodeKind.AppendOnly _ -> "appendOnly"
 
     /// Every kind tag, in declaration order.
     let allKindTags =
@@ -308,14 +331,16 @@ module ModelNode =
           "join"
           "measure"
           "rowPolicy"
-          "limit" ]
+          "limit"
+          "key"
+          "appendOnly" ]
 
     /// The containment grammar: the kinds each kind may hold. A leaf kind holds none.
     let allowedChildren (parentTag: string) : string list =
         match parentTag with
         | "model" -> [ "source"; "join"; "measure"; "limit" ]
         | "source" -> [ "table" ]
-        | "table" -> [ "column"; "rowPolicy"; "limit" ]
+        | "table" -> [ "column"; "rowPolicy"; "limit"; "key"; "appendOnly" ]
         | _ -> []
 
     /// The node's name, whatever its kind.
@@ -329,6 +354,8 @@ module ModelNode =
         | NodeKind.Measure s -> s.Name
         | NodeKind.RowPolicy s -> s.Name
         | NodeKind.Limit s -> s.Name
+        | NodeKind.Key s -> s.Name
+        | NodeKind.AppendOnly s -> s.Name
 
     /// Whether the node's kind may hold children.
     let isContainer (n: ModelNode) : bool =
@@ -373,7 +400,9 @@ module Model =
         | NodeKind.Join _
         | NodeKind.Measure _
         | NodeKind.RowPolicy _
-        | NodeKind.Limit _ -> None
+        | NodeKind.Limit _
+        | NodeKind.Key _
+        | NodeKind.AppendOnly _ -> None
 
     /// Every table node with its spec, in preorder.
     let tables (root: ModelNode) : (ModelNode * TableSpec) list =
@@ -387,7 +416,9 @@ module Model =
             | NodeKind.Join _
             | NodeKind.Measure _
             | NodeKind.RowPolicy _
-            | NodeKind.Limit _ -> None)
+            | NodeKind.Limit _
+            | NodeKind.Key _
+            | NodeKind.AppendOnly _ -> None)
 
     /// A table node's columns, with their specs, in order.
     let columns (table: ModelNode) : (ModelNode * ColumnSpec) list =
@@ -401,7 +432,9 @@ module Model =
             | NodeKind.Join _
             | NodeKind.Measure _
             | NodeKind.RowPolicy _
-            | NodeKind.Limit _ -> None)
+            | NodeKind.Limit _
+            | NodeKind.Key _
+            | NodeKind.AppendOnly _ -> None)
 
     /// The table a pipeline names by `name`, if the model holds exactly that name.
     let tryTable (name: string) (root: ModelNode) : (ModelNode * TableSpec) option =
@@ -439,7 +472,41 @@ module Model =
             | NodeKind.Column _
             | NodeKind.Measure _
             | NodeKind.RowPolicy _
-            | NodeKind.Limit _ -> None)
+            | NodeKind.Limit _
+            | NodeKind.Key _
+            | NodeKind.AppendOnly _ -> None)
+
+    /// A table node's key, if it declares one: the first, since the rules refuse a second.
+    let keyOf (table: ModelNode) : (ModelNode * KeySpec) option =
+        table.Children
+        |> List.tryPick (fun n ->
+            match n.Kind with
+            | NodeKind.Key k -> Some(n, k)
+            | NodeKind.Model _
+            | NodeKind.Source _
+            | NodeKind.Table _
+            | NodeKind.Column _
+            | NodeKind.Join _
+            | NodeKind.Measure _
+            | NodeKind.RowPolicy _
+            | NodeKind.Limit _
+            | NodeKind.AppendOnly _ -> None)
+
+    /// Whether a table node is marked append-only.
+    let isAppendOnly (table: ModelNode) : bool =
+        table.Children
+        |> List.exists (fun n ->
+            match n.Kind with
+            | NodeKind.AppendOnly _ -> true
+            | NodeKind.Model _
+            | NodeKind.Source _
+            | NodeKind.Table _
+            | NodeKind.Column _
+            | NodeKind.Join _
+            | NodeKind.Measure _
+            | NodeKind.RowPolicy _
+            | NodeKind.Limit _
+            | NodeKind.Key _ -> false)
 
 /// The reducer: one op over a model state, or a typed refusal. Total.
 module ModelOps =

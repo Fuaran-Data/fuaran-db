@@ -50,6 +50,10 @@ type Construct =
     /// bounds (DECISIONS.md D15.5, D27), so a fixed-scale dialect can refuse truncating decimal
     /// arithmetic by name without refusing float or integer arithmetic.
     | DecimalOperator of op: BinOp * left: (int * int) * right: (int * int)
+    /// A multi-row append (DECISIONS.md D34): one `INSERT` of `rows` rows of `columns` values each, every
+    /// value a parameter. Asked once per write, so an engine with a ceiling on a statement's parameters
+    /// or on a `VALUES` list's rows refuses an append above it by name.
+    | Append of rows: int * columns: int
 
 /// A scalar expression of the statement, over the columns of the relation it is evaluated in.
 /// There is no literal case: every value is a parameter.
@@ -142,6 +146,36 @@ type Parameter =
         Type: ColumnType
         /// The dialect's name for that type.
         DialectType: string
+    }
+
+/// The abstract form of the one write (DECISIONS.md D34): one multi-row `INSERT` into one model table.
+/// As for a read, no value is text and no identifier comes from the request: the table and its columns
+/// are the model's PHYSICAL identifiers, and every value is a parameter ordinal.
+type AppendForm =
+    {
+        /// The table's PHYSICAL identifier.
+        Table: string
+        /// The columns written, by PHYSICAL identifier, in the order each row's values follow.
+        Columns: string list
+        /// One list of parameter ordinals per row, one ordinal per column.
+        Rows: int list list
+    }
+
+/// A write statement (DECISIONS.md D34): the text a dialect rendered, its parameters in marker order,
+/// and the form the text was rendered from. A TYPE apart from `Statement`: it carries no result
+/// columns, and a host's read path, which takes a `Statement` and answers rows, cannot be handed one.
+type WriteStatement =
+    {
+        /// The statement text: an `INSERT` whose every identifier is a physical identifier of the
+        /// model and whose every value is a parameter marker.
+        Text: string
+        /// The parameters, in ordinal order: row by row, column by column.
+        Parameters: Parameter list
+        /// The abstract form `Text` renders.
+        Form: AppendForm
+        /// The statement timeout, in seconds, the model and the table declare; `None` when neither
+        /// declares one.
+        TimeoutSeconds: int option
     }
 
 /// A statement: the text a dialect rendered, its parameters in marker order, the result schema in

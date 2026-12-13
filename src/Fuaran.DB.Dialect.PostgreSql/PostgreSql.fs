@@ -129,6 +129,10 @@ module PostgreSql =
         | [ a ] -> a
         | _ -> String.concat ", " args
 
+    /// The most parameters one statement binds: the extended protocol's `Bind` message counts them in
+    /// 16 bits (DECISIONS.md D34).
+    let maxParameters = 65535
+
     /// Why each construct the dialect does not lower is refused. `None`: it lowers.
     let rec refuses (c: Construct) : string option =
         match c with
@@ -243,6 +247,17 @@ module PostgreSql =
         | Construct.Interpolation -> Some "an interpolation is evaluated locally"
         // PostgreSQL `numeric` is unconstrained and exact for Add/Sub/Mul; Div/Mod delegate to Operator.
         | Construct.DecimalOperator(op, _, _) -> refuses (Construct.Operator op)
+        // The one write (DECISIONS.md D34): the extended protocol counts a statement's parameters in 16 bits.
+        | Construct.Append(rows, columns) ->
+            if rows * columns > maxParameters then
+                Some(
+                    sprintf
+                        "PostgreSQL's wire protocol counts a statement's parameters in 16 bits, at most %d; this append binds %d"
+                        maxParameters
+                        (rows * columns)
+                )
+            else
+                None
 
     /// A function or an operator over rendered arguments; only what `refuses` admits is reached.
     let rec private render (c: Construct) (args: string list) : string =
@@ -313,7 +328,8 @@ module PostgreSql =
         | Construct.Parameter _
         | Construct.Rounding _
         | Construct.EmptyList
-        | Construct.Interpolation -> one args
+        | Construct.Interpolation
+        | Construct.Append _ -> one args
 
     /// An aggregate over a rendered column of this type.
     let private aggregate (fn: AggFn) (ty: ColumnType) (arg: string) : string =

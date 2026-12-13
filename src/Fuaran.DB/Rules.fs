@@ -80,6 +80,26 @@ module ModelRules =
     [<Literal>]
     let FingerprintCoverage = "DB-FINGERPRINT-COVERAGE"
 
+    /// A key declares no column (Phase 100, DECISIONS.md D34).
+    [<Literal>]
+    let KeyEmpty = "DB-KEY-EMPTY"
+
+    /// A key names a column that is not a column of its own table.
+    [<Literal>]
+    let KeyColumn = "DB-KEY-COLUMN"
+
+    /// A key names one column more than once.
+    [<Literal>]
+    let KeyRepeated = "DB-KEY-REPEATED"
+
+    /// A table declares more than one key, or more than one append-only mark.
+    [<Literal>]
+    let TableDeclaresTwice = "DB-TABLE-DECLARES-TWICE"
+
+    /// A table is marked append-only and declares no key (Phase 100, DECISIONS.md D34).
+    [<Literal>]
+    let AppendOnlyUnkeyed = "DB-APPEND-ONLY-UNKEYED"
+
     /// Every code a model rule can report.
     let codes =
         [ JoinDangling
@@ -98,7 +118,12 @@ module ModelRules =
           FingerprintDangling
           FingerprintForeign
           FingerprintType
-          FingerprintCoverage ]
+          FingerprintCoverage
+          KeyEmpty
+          KeyColumn
+          KeyRepeated
+          TableDeclaresTwice
+          AppendOnlyUnkeyed ]
 
     let private defect code (message: string) (node: string) related : Defect<string> =
         { Defect.create code Severity.Error message (Some node) with
@@ -243,6 +268,8 @@ module ModelRules =
                           n.Id
                           [ m.Column ] ]
                 | Some _ -> []
+            | NodeKind.Key _
+            | NodeKind.AppendOnly _
             | NodeKind.Model _
             | NodeKind.Source _
             | NodeKind.Table _
@@ -250,6 +277,88 @@ module ModelRules =
             | NodeKind.Join _
             | NodeKind.RowPolicy _
             | NodeKind.Limit _ -> [])
+
+    /// A table's write declarations (Phase 100, DECISIONS.md D34): its key names its own columns, at
+    /// least one and none twice; it declares at most one key and one append-only mark; and a table marked
+    /// append-only declares a key.
+    let private writeRules (t: ModelNode) (spec: TableSpec) : Defect<string> list =
+        let own = Model.columns t |> List.map (fun (c, _) -> c.Id)
+
+        let keys, marks =
+            t.Children
+            |> List.fold
+                (fun (ks, ms) n ->
+                    match n.Kind with
+                    | NodeKind.Key k -> ks @ [ n, k ], ms
+                    | NodeKind.AppendOnly _ -> ks, ms @ [ n ]
+                    | NodeKind.Model _
+                    | NodeKind.Source _
+                    | NodeKind.Table _
+                    | NodeKind.Column _
+                    | NodeKind.Join _
+                    | NodeKind.Measure _
+                    | NodeKind.RowPolicy _
+                    | NodeKind.Limit _ -> ks, ms)
+                ([], [])
+
+        let keyDefects =
+            keys
+            |> List.collect (fun (n, k) ->
+                let empty =
+                    if List.isEmpty k.ColumnIds then
+                        [ defect KeyEmpty (sprintf "key '%s' of table '%s' names no column" k.Name spec.Name) n.Id [] ]
+                    else
+                        []
+
+                let foreign =
+                    k.ColumnIds
+                    |> List.distinct
+                    |> List.filter (fun c -> not (List.contains c own))
+                    |> List.map (fun c ->
+                        defect
+                            KeyColumn
+                            (sprintf
+                                "key '%s' names '%s', which is not a column of table '%s'; its columns are: %s"
+                                k.Name
+                                c
+                                spec.Name
+                                (String.concat ", " own))
+                            n.Id
+                            [ t.Id ])
+
+                let repeated =
+                    k.ColumnIds
+                    |> List.countBy id
+                    |> List.filter (fun (_, m) -> m > 1)
+                    |> List.map (fun (c, _) ->
+                        defect KeyRepeated (sprintf "key '%s' names column '%s' more than once" k.Name c) n.Id [])
+
+                empty @ foreign @ repeated)
+
+        let twice (what: string) (nodes: ModelNode list) =
+            match nodes with
+            | _ :: second :: _ ->
+                [ defect
+                      TableDeclaresTwice
+                      (sprintf "table '%s' declares more than one %s" spec.Name what)
+                      second.Id
+                      [ t.Id ] ]
+            | _ -> []
+
+        let unkeyed =
+            match marks, keys with
+            | mark :: _, [] ->
+                [ defect
+                      AppendOnlyUnkeyed
+                      (sprintf "table '%s' is marked append-only and declares no key" spec.Name)
+                      mark.Id
+                      [ t.Id ] ]
+            | _ -> []
+
+        keyDefects
+        @ twice "key" (keys |> List.map fst)
+        @ twice "append-only mark" marks
+        @ unkeyed
 
     let private tableRules (root: ModelNode) : Defect<string> list =
         Model.tables root
@@ -275,6 +384,8 @@ module ModelRules =
                                     (String.concat ", " names))
                                 p.Id
                                 [ t.Id ])
+                    | NodeKind.Key _
+                    | NodeKind.AppendOnly _
                     | NodeKind.Model _
                     | NodeKind.Source _
                     | NodeKind.Table _
@@ -290,7 +401,7 @@ module ModelRules =
                 |> List.map (fun (c, _) ->
                     defect NameDuplicate (sprintf "table '%s' names column '%s' more than once" spec.Name c) t.Id [])
 
-            policies @ duplicates)
+            policies @ duplicates @ writeRules t spec)
 
     let private modelRules (root: ModelNode) : Defect<string> list =
         let rootDefects, declared =
@@ -341,6 +452,8 @@ module ModelRules =
                     LimitSpec.fault l
                     |> Option.map (fun m -> defect LimitNonPositive m n.Id [])
                     |> Option.toList
+                | NodeKind.Key _
+                | NodeKind.AppendOnly _
                 | NodeKind.Model _
                 | NodeKind.Source _
                 | NodeKind.Table _
@@ -372,6 +485,8 @@ module ModelRules =
     let private isTable (n: ModelNode) : bool =
         match n.Kind with
         | NodeKind.Table _ -> true
+        | NodeKind.Key _
+        | NodeKind.AppendOnly _
         | NodeKind.Model _
         | NodeKind.Source _
         | NodeKind.Column _
@@ -473,6 +588,8 @@ module ModelRules =
                             ))
 
                 (pairs |> List.collect (pairDefects root src name own)) @ coverage
+            | NodeKind.Key _
+            | NodeKind.AppendOnly _
             | NodeKind.Source _
             | NodeKind.Model _
             | NodeKind.Table _

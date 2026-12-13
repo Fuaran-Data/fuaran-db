@@ -72,6 +72,8 @@ module Probe =
         |> List.choose (fun n ->
             match n.Kind with
             | NodeKind.Source _ -> Some n.Id
+            | NodeKind.Key _
+            | NodeKind.AppendOnly _
             | NodeKind.Model _
             | NodeKind.Table _
             | NodeKind.Column _

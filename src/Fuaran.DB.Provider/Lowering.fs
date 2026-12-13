@@ -1314,3 +1314,54 @@ module internal Lowering =
                 | Bootstrap _ -> b, lowered, Some(Refusal.VerbNotLowered(step, "bootstrap"))
 
         go 1 start planned
+
+/// The one write's lowering (`domain:Fuaran.DB.Provider.Append`, DECISIONS.md D34): an admitted append
+/// to one parameterised multi-row `INSERT`, or the dialect's refusal of it by name. Pure.
+[<RequireQualifiedAccess>]
+module Write =
+
+    /// Lower an admitted append through a dialect. The dialect is asked about a parameter of each
+    /// column's type, then about the append's size, and a refusal refuses the whole write: a write has no
+    /// fold boundary. Every value is a parameter, row by row and column by column; the table and its
+    /// columns are the model's physical identifiers.
+    let lower (d: Dialect) (admitted: AppendAdmitted) : Result<WriteStatement, WriteRefusal> =
+        let columns = admitted.Columns
+        let width = List.length columns
+        let rows = admitted.Rows
+
+        let asked =
+            (columns |> List.map (fun c -> Construct.Parameter c.Type) |> List.distinct)
+            @ [ Construct.Append(List.length rows, width) ]
+
+        match asked |> List.tryPick (fun c -> d.Refuses c |> Option.map (fun why -> c, why)) with
+        | Some(c, why) -> Error(WriteRefusal.DialectRefuses(c, why))
+        | None ->
+            let form: AppendForm =
+                { Table = admitted.Table.Physical
+                  Columns = columns |> List.map _.Physical
+                  Rows = rows |> List.mapi (fun i _ -> List.init width (fun j -> i * width + j)) }
+
+            let parameters =
+                rows
+                |> List.mapi (fun i row ->
+                    List.zip columns row
+                    |> List.mapi (fun j (c, value) ->
+                        let ordinal = i * width + j
+
+                        let p: Parameter =
+                            { Ordinal = ordinal
+                              Marker = d.ParameterMarker ordinal
+                              Value = value
+                              Type = c.Type
+                              DialectType = ParameterTypes.forValue d c.Type value }
+
+                        p))
+                |> List.concat
+
+            let statement: WriteStatement =
+                { Text = Render.append d form
+                  Parameters = parameters
+                  Form = form
+                  TimeoutSeconds = admitted.TimeoutSeconds }
+
+            Ok statement

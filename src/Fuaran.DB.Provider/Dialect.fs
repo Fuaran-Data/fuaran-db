@@ -627,3 +627,17 @@ module Render =
                 m
 
         renderWith d marker (relationDepth form > 8 || hasPushableGroupedJoin form) next form
+
+    /// The text of the one write (DECISIONS.md D34) through a dialect: `INSERT INTO` the table, as
+    /// `SchemaTables.quoteTable` names it, its columns each quoted as one identifier, then one
+    /// parenthesised row of parameter markers per row. A marker is written as it is: a value stored is
+    /// not compared, so no `ReadValue` wraps it. Pure: the same form and dialect render the same text.
+    let append (d: Dialect) (form: AppendForm) : string =
+        "INSERT INTO "
+        + SchemaTables.quoteTable d form.Table
+        + " ("
+        + (form.Columns |> List.map d.QuoteIdentifier |> String.concat ", ")
+        + ") VALUES "
+        + (form.Rows
+           |> List.map (fun row -> "(" + (row |> List.map d.ParameterMarker |> String.concat ", ") + ")")
+           |> String.concat ", ")

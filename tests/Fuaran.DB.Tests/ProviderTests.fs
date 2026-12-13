@@ -2326,3 +2326,195 @@ let tests =
                   "composite covered keys push semi-join"
 
               Expect.stringContains compositeSql " AND " "composite semi-join compares both keys" ]
+
+// ---- the one write (Phase 100, DECISIONS.md D34) ----
+
+/// A write host over the reference engine: the seed held in memory, a write applied by the reference,
+/// a read run by its interpreter.
+let referenceWriteHost () : WriteHost =
+    let mutable held: Map<string, Table> = Map.empty
+
+    { Host =
+        { Seed =
+            fun tables ->
+                held <- tables
+                Ok()
+          Execute = fun statement -> ReferenceDialect.execute statement held |> Result.mapError HostFailure.Refused }
+      Append =
+        fun w ->
+            match ReferenceDialect.append w held with
+            | Ok tables ->
+                held <- tables
+                Ok w.Form.Rows.Length
+            | Error e -> Error(HostFailure.Failed e) }
+
+let private appendFixture (id: string) =
+    AppendFixtures.all |> List.find (fun f -> f.Id = id)
+
+let private written (dialect: Dialect) (id: string) : WriteStatement =
+    match AppendFixtures.lower dialect (appendFixture id) with
+    | Ok w -> w
+    | Error e -> failtestf "%s: %A" id e
+
+[<Tests>]
+let writeTests =
+    testList
+        "the one write's lowering"
+        [ testCase "an admitted append lowers to one multi-row INSERT, every value a parameter"
+          <| fun _ ->
+              let w = written d "append-two-rows"
+
+              Expect.equal
+                  w.Text
+                  "INSERT INTO \"LEDGER_EVENTS\" (\"EVT_STREAM\", \"EVT_VERSION\", \"EVT_KIND\", \"EVT_PAYLOAD\") VALUES (@p0, @p1, @p2, @p3), (@p4, @p5, @p6, @p7)"
+                  "the text"
+
+              Expect.equal (w.Parameters |> List.map _.Ordinal) [ 0..7 ] "ordinals row by row"
+              Expect.equal (w.Parameters |> List.map _.Marker) [ for i in 0..7 -> "@p" + string i ] "markers"
+
+              Expect.equal
+                  (w.Parameters |> List.map _.Value)
+                  ((appendFixture "append-two-rows").Request.Rows |> List.concat)
+                  "the values, in order"
+
+              Expect.equal
+                  (w.Parameters |> List.take 4 |> List.map _.Type)
+                  [ StringType; IntType; StringType; StringType ]
+                  "typed by column"
+
+              Expect.equal w.Form.Rows [ [ 0; 1; 2; 3 ]; [ 4; 5; 6; 7 ] ] "the form"
+              Expect.equal w.Form.Table "LEDGER_EVENTS" "the physical table"
+              Expect.equal w.TimeoutSeconds (Some 30) "the model's timeout"
+
+              for p in w.Parameters do
+                  match p.Value with
+                  | Str s when s <> "" -> Expect.isFalse (w.Text.Contains s) "no value is text"
+                  | _ -> ()
+
+          testCase "a write is a type apart from a read: it carries no result columns for a read path to expect"
+          <| fun _ ->
+              let members (t: System.Type) =
+                  t.GetProperties() |> Array.map _.Name |> Set.ofArray
+
+              Expect.notEqual typeof<WriteStatement> typeof<Statement> "two types"
+              Expect.isFalse (members typeof<WriteStatement> |> Set.contains "Columns") "no result columns"
+              Expect.isTrue (members typeof<Statement> |> Set.contains "Columns") "a read has them"
+
+          testCase "the append is spelled in each dialect, the columns in the append's order"
+          <| fun _ ->
+              Expect.equal
+                  (written PostgreSql.dialect "append-two-rows").Text
+                  "INSERT INTO \"LEDGER_EVENTS\" (\"EVT_STREAM\", \"EVT_VERSION\", \"EVT_KIND\", \"EVT_PAYLOAD\") VALUES ($1, $2, $3, $4), ($5, $6, $7, $8)"
+                  "postgresql"
+
+              Expect.equal
+                  (written SqlServer.dialect "append-two-rows").Text
+                  "INSERT INTO [LEDGER_EVENTS] ([EVT_STREAM], [EVT_VERSION], [EVT_KIND], [EVT_PAYLOAD]) VALUES (@p0, @p1, @p2, @p3), (@p4, @p5, @p6, @p7)"
+                  "sql server"
+
+              Expect.equal
+                  (written DuckDb.dialect "append-two-rows").Text
+                  "INSERT INTO \"LEDGER_EVENTS\" (\"EVT_STREAM\", \"EVT_VERSION\", \"EVT_KIND\", \"EVT_PAYLOAD\") VALUES ($1, $2, $3, $4), ($5, $6, $7, $8)"
+                  "duckdb"
+
+              Expect.equal
+                  (written d "append-columns-reordered").Text
+                  "INSERT INTO \"LEDGER_EVENTS\" (\"EVT_PAYLOAD\", \"EVT_KIND\", \"EVT_VERSION\", \"EVT_STREAM\") VALUES (@p0, @p1, @p2, @p3)"
+                  "reordered"
+
+          testCase "a table stated in a schema is named in two parts"
+          <| fun _ ->
+              let schemaed = inSchema "ledger" [ "LEDGER_EVENTS", "events" ] SqlServer.dialect
+
+              Expect.stringStarts
+                  (written schemaed "append-two-rows").Text
+                  "INSERT INTO [ledger].[events] ([EVT_STREAM]"
+                  "two parts"
+
+          testCase "an append past an engine's ceiling is refused by the dialect, by name, and lowers nowhere"
+          <| fun _ ->
+              match AppendFixtures.lower SqlServer.dialect (appendFixture "append-many-rows") with
+              | Error(Choice2Of2(WriteRefusal.DialectRefuses(Construct.Append(700, 4), why)) as r) ->
+                  Expect.stringContains why "2098" "the ceiling named"
+
+                  match r with
+                  | Choice2Of2 w -> Expect.equal (WriteRefusal.code w) "DB-WRITE-DIALECT-REFUSES" "the code"
+                  | Choice1Of2 _ -> ()
+              | other -> failtestf "expected the dialect's refusal, got %A" other
+
+              Expect.isSome (SqlServer.refuses (Construct.Append(1001, 1))) "more than 1000 rows"
+              Expect.isNone (SqlServer.refuses (Construct.Append(1000, 2))) "1000 rows of 2"
+              Expect.isSome (PostgreSql.refuses (Construct.Append(16384, 4))) "more than 65535 values"
+              Expect.isNone (PostgreSql.refuses (Construct.Append(700, 4))) "within"
+              Expect.isNone (DuckDb.refuses (Construct.Append(100000, 4))) "no ceiling in process"
+              Expect.isOk (AppendFixtures.lower PostgreSql.dialect (appendFixture "append-many-rows")) "postgresql"
+
+          testCase "a parameter type the dialect cannot hold refuses the write before any text"
+          <| fun _ ->
+              let refusing =
+                  { d with
+                      Refuses =
+                          fun c ->
+                              match c with
+                              | Construct.Parameter IntType -> Some "no ints here"
+                              | _ -> None }
+
+              match AppendFixtures.lower refusing (appendFixture "append-two-rows") with
+              | Error(Choice2Of2(WriteRefusal.DialectRefuses(Construct.Parameter IntType, "no ints here"))) -> ()
+              | other -> failtestf "expected the parameter refused, got %A" other
+
+          testCase "the kit's write fixtures agree over the reference engine, or are refused as each expects"
+          <| fun _ ->
+              let reports = AppendFixtures.run d (referenceWriteHost ())
+
+              for r in reports do
+                  match r.Verdict with
+                  | AppendVerdict.Agreed
+                  | AppendVerdict.RefusedAsExpected _ -> ()
+                  | other -> failtestf "%s: %A" r.Fixture other
+
+              Expect.equal
+                  (reports
+                   |> List.filter (fun r -> r.Verdict = AppendVerdict.Agreed)
+                   |> List.length)
+                  4
+                  "the four admitted appends written and read back"
+
+          // The falsifier: a host that answers each write's row count and writes nothing is caught by the
+          // read-back, so the agreement above is the engine's rows, not the host's word.
+          testCase "the kit goes red for a host that claims a write and keeps the seed"
+          <| fun _ ->
+              let honest = referenceWriteHost ()
+
+              let lying =
+                  { honest with
+                      Append = fun w -> Ok w.Form.Rows.Length }
+
+              let reports = AppendFixtures.run d lying
+
+              Expect.equal
+                  (reports
+                   |> List.filter (fun r ->
+                       match r.Verdict with
+                       | AppendVerdict.Unexpected _ -> true
+                       | _ -> false)
+                   |> List.length)
+                  4
+                  "every admitted append is caught"
+
+          testCase "the reference applies a write: the rows follow the seed, each value in its column"
+          <| fun _ ->
+              let w = written d "append-columns-reordered"
+
+              match ReferenceDialect.append w AppendFixtures.physical with
+              | Ok tables ->
+                  let t = tables["LEDGER_EVENTS"]
+                  Expect.equal (Table.rowCount t) 3 "two seeded, one appended"
+
+                  Expect.equal
+                      (t.Columns |> List.map (fun c -> Column.cell 2 c))
+                      [ Str "c"; Int 1; Str "opened"; Str "{}" ]
+                      "in the table's column order"
+              | Error e -> failtestf "%s" e
+
+              Expect.isError (ReferenceDialect.append w Map.empty) "no such table" ]

@@ -15,6 +15,11 @@ what it can check.
   dialect, with identifiers taken from the model and values always bound; the rest runs locally.
 - **Policy is decided on the tree, before any statement exists**: column grants, row policies, cost limits
   and minimum group sizes, each a named refusal or a visible rewrite.
+- **One write, and nothing else is writable.** A table the model declares append-only under a declared key takes
+  one op: append these rows. It is checked against the model and the writer's grants before any statement
+  exists, and lowers to one parameterised multi-row `INSERT`, a statement of its own type that no read path
+  accepts. There is no update, no delete, no upsert and no transaction held across statements
+  ([`DECISIONS.md`](DECISIONS.md) D34).
 - **What passed over a connection is recorded** as its own op-stream, so a published figure can name the
   statement, the schema and the moment it came from.
 
@@ -39,13 +44,18 @@ tree whether a pipeline is admitted, refusing by name or rewriting visibly. A gr
 classification in aggregate only, as a key (a grouping or join key whose value and grain never reach the
 result, and whose presence alone a filter or a condition may test), or row by row. For a peer that
 holds no credential, the model projects per subject to the part its grants may read, with no physical
-identifier, row policy or limit, and the same bytes whatever the model holds outside it; the peer pins the
+identifier, row policy, limit, key or append-only mark, and the same bytes whatever the model holds outside it; the peer pins the
 projection by hash, checks a fresh one for drift, and checks a pipeline against it before sending, and what
 the projection admits the owner's column authorisation admits too. A source may declare
 a fingerprint a host polls to learn that it moved without reading it, each method disclosing whether it is
 exact or heuristic and what it can miss; the provider writes each dialect's probe for it.
-`Fuaran.DB.Provider` lowers an admitted pipeline, and nothing else: the dialect seam, the fold split that
-lowers the longest reducing prefix to one parameterised statement and runs the rest locally, the named
+The one write is checked here too (`Append.admit`): the table must be marked append-only and keyed, the append must
+name each of its columns once, each cell must fit its column and no key cell may be null, and the writer must hold
+a write grant for every column's classification; a refusal is named by a `DB-WRITE-*` code and refuses the whole
+append.
+`Fuaran.DB.Provider` lowers an admitted pipeline and an admitted append, and nothing else: the dialect seam, the fold split that
+lowers the longest reducing prefix to one parameterised statement and runs the rest locally, the write's lowering to
+one `INSERT` with every value a parameter (`Write.lower`), the named
 refusals that set where the split falls, and the placement laws a dialect is certified against.
 A table outside the engine's default schema is read by stating it: the host that builds the dialect states each
 such table's schema and name, and the provider names it in two parts wherever a statement names a table, each quoted
@@ -61,7 +71,8 @@ tables, CSV files, and Parquet files with zero server infrastructure and zero dr
 library package ([its README](src/Fuaran.DB.Dialect.DuckDb/README.md)); the suite runs its full conformance
 leg in-process on every test run. `Fuaran.DB.Conformance` is the kit a
 dialect is certified with: a seed, stated fixtures with the reference's answers (emitted to [`conformance/`](conformance/)),
-and a runner over the host's executor.
+and a runner over the host's executor, with
+write fixtures that append through the host and read back through the dialect (`conformance/appends/`).
 `Fuaran.DB.Session` is the connection record. It holds what passed over a connection as a hash-chained
 op-stream: the schema each source reported, each pipeline with the grouped operands its joins name and its
 policy verdict, the fingerprint guarding

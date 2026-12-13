@@ -178,6 +178,23 @@ let pgHost (conn: NpgsqlConnection) : Host =
             with e ->
                 Error(HostFailure.Failed e.Message) }
 
+/// A write host over one open connection (Phase 100): the read host, and a write statement run as a
+/// command that answers rows affected, never through the read path.
+let pgWriteHost (conn: NpgsqlConnection) : WriteHost =
+    { Host = pgHost conn
+      Append =
+        fun w ->
+            try
+                use cmd = new NpgsqlCommand(w.Text, conn)
+                cmd.CommandTimeout <- defaultArg w.TimeoutSeconds 30
+
+                for p in w.Parameters do
+                    addParameter cmd p.Type p.Value
+
+                Ok(cmd.ExecuteNonQuery())
+            with e ->
+                Error(HostFailure.Failed e.Message) }
+
 /// The engine's version and the database's collation and its provider.
 let describeEngine (conn: NpgsqlConnection) : string * string =
     use cmd =
@@ -790,7 +807,25 @@ let tests =
            | connectionString ->
                testList
                    "ARMED"
-                   [ // A timestamp keeps its unit through the engine: a column created at each unit reports
+                   [ // The one write (Phase 100, DECISIONS.md D34): every write fixture admitted is written
+                     // by the engine and read back as the reference reads it back; every refused one is
+                     // refused as it expects; an append past the engine's ceiling is refused by name.
+                     testCase "the write fixtures against the configured PostgreSQL agree with the reference"
+                     <| fun _ ->
+                         let reports =
+                             withDatabase "fuaran_db_append_" false connectionString (fun conn ->
+                                 AppendFixtures.run PostgreSql.dialect (pgWriteHost conn))
+
+                         for r in reports do
+                             printfn "write fixture (postgresql, engine): %s %A" r.Fixture r.Verdict
+
+                             match r.Verdict with
+                             | AppendVerdict.Unexpected detail -> failtestf "%s: %s" r.Fixture detail
+                             | AppendVerdict.Agreed
+                             | AppendVerdict.RefusedAsExpected _
+                             | AppendVerdict.DialectRefused _ -> ()
+
+                     // A timestamp keeps its unit through the engine: a column created at each unit reports
                      // that unit back, and an instant bound at it reads back whole.
                      testCase "a timestamp column at each unit reports its unit and round-trips its fraction"
                      <| fun _ -> timestampRoundTrip connectionString

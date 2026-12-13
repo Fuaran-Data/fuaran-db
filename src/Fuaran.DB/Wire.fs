@@ -241,6 +241,9 @@ module ModelWire =
             @ optional "maxGroupKeys" s.MaxGroupKeys
             @ optional "minGroupSize" s.MinGroupSize
             @ optional "timeoutSeconds" s.TimeoutSeconds
+        // A key's columns are ids, in key order (DECISIONS.md D34).
+        | NodeKind.Key s -> [ "name", JStr s.Name; "columns", strs s.ColumnIds ]
+        | NodeKind.AppendOnly s -> [ "name", JStr s.Name ]
 
     let private isContainerTag (tag: string) =
         not (List.isEmpty (ModelNode.allowedChildren tag))
@@ -311,6 +314,8 @@ module ModelWire =
               "maxGroupKeys"
               "minGroupSize"
               "timeoutSeconds" ]
+        | "key" -> [ "name"; "columns" ]
+        | "appendOnly" -> [ "name" ]
         | _ -> []
 
     let private pairOf (path: string) (v: JVal) : Result<string * string, WireError> =
@@ -492,6 +497,17 @@ module ModelWire =
                           MaxGroupKeys = maxGroupKeys
                           MinGroupSize = minGroupSize
                           TimeoutSeconds = timeoutSeconds }
+            }
+        | "key" ->
+            result {
+                let! name = str path "name" fs
+                let! columns = strList path "columns" fs
+                return NodeKind.Key({ Name = name; ColumnIds = columns }: KeySpec)
+            }
+        | "appendOnly" ->
+            result {
+                let! name = str path "name" fs
+                return NodeKind.AppendOnly({ Name = name }: AppendOnlySpec)
             }
         | other -> Error(WireError.UnknownKind(path + ".$type", other, ModelNode.allKindTags))
 

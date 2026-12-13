@@ -1,5 +1,67 @@
 # Fuaran.DB — decisions (newest first)
 
+## 2026-12-13 — D34: one write, an append to a table the model declares append-only under a key (Phase 100)
+
+**Decided by the operator, 2026-12-12.** The domain's design made its first version read-only and called a write
+vocabulary a later, separate decision (D1.3 records it as "read-only first"; the design numbers it D12). It is
+amended for exactly one write: appending rows to a table the model declares append-only under a declared key. The
+rest of that ruling stands. This is the narrowest write there could be: one statement, which holds no transaction
+open across a boundary. Breaking, so `<Version>` advances to `0.9.0`.
+
+1. **What is writable: one op, append rows to one table, and nothing else.** No update, no delete, no upsert, no
+   general write vocabulary, and no transaction held across statements. A program that reads, decides and then
+   writes is still a bounded program the host runs, not something this library admits as one act. Creating a
+   table, a typed refusal for an append that collides with a stored key, and reading an append-only table back by
+   its key are not here (Phase 101); a stream store over this write is not here either (Phase 102). Until Phase
+   101, a host creates the table with its own DDL, and an append that collides with a stored key fails at the
+   engine, as the host's failure, not as a code of this library.
+2. **The model declares it, with two new node kinds under a table.** `key` names the table's columns by id, in
+   key order (`KeySpec { Name; ColumnIds }`); `appendOnly` marks the table (`AppendOnlySpec { Name }`). Both are
+   leaves a `table` may hold, at most one of each. They are node kinds rather than fields on the table so that
+   each is added, amended and retired by the op vocabulary D2.3 already has, and a table node every consumer
+   has written stays as it is. New rule codes: `DB-KEY-EMPTY` (a key naming no column), `DB-KEY-COLUMN` (a column
+   that is not the table's own), `DB-KEY-REPEATED` (a column twice), `DB-TABLE-DECLARES-TWICE` (a second key or a
+   second mark) and `DB-APPEND-ONLY-UNKEYED` (a mark on a table with no key). A key without the mark is admitted:
+   Phase 101 reads by it.
+3. **No new column type.** Core's closed `ColumnType` carries what the write needs: a serial position is an `int`
+   (to 2^31 - 1), or a `decimal`, which is exact and wider; stored text is a `string`. A native 64-bit integer is
+   Core's to add, not this domain's.
+4. **The check, before any statement exists** (`Append.admit`, codes `DB-WRITE-*`). A writer is its own value,
+   `Writer { Principal; Writable }`, naming the classifications it may write: a read grant is not a write grant,
+   and a writer that names none writes nothing (`DB-WRITE-NONE`, checked first). In order, the check refuses: a
+   table the model does not hold (`DB-WRITE-TABLE-UNKNOWN`); a table not marked append-only
+   (`DB-WRITE-NOT-APPEND-ONLY`); one marked with no key, or a key that does not resolve (`DB-WRITE-UNKEYED`); a
+   column the table does not hold, one named twice, or one left out (`DB-WRITE-COLUMN-UNKNOWN`, `-REPEATED`,
+   `-MISSING`), because what is stored is what the append says and never an engine default; a column whose
+   classification the writer may not write (`DB-WRITE-COLUMN-NOT-WRITABLE`); no rows (`DB-WRITE-NO-ROWS`); a row
+   of the wrong width (`DB-WRITE-ROW-WIDTH`); a cell its column's type cannot hold (`DB-WRITE-CELL-TYPE`); and a
+   null in a key column (`DB-WRITE-KEY-NULL`). A refusal refuses the whole append: there is no fold split for a
+   write, so nothing is written in part. Row policies, join caps and group floors govern what a read returns and
+   do not apply to a write; the tightest declared timeout does.
+5. **The lowering: one parameterised multi-row `INSERT`, a type apart from a read.** `Write.lower` takes the
+   check's `AppendAdmitted`, which only `Append.admit` constructs, and gives a `WriteStatement { Text; Parameters;
+   Form; TimeoutSeconds }`: `INSERT INTO <table> (<columns>) VALUES (<markers>), …`, with identifiers from the
+   model and every value a parameter, typed by its column. A `WriteStatement` carries no result columns and is
+   not a `Statement`, so no host can hand it to a path that expects rows. The dialect is asked first through its
+   existing seam, one `Construct.Parameter` per column type and one `Construct.Append(rows, columns)`, and may
+   refuse by name (`WriteRefusal.DialectRefuses`, `DB-WRITE-DIALECT-REFUSES`): SQL Server refuses more than 1000
+   row value lists or more than 2098 parameters (its 2100, less the two a parameterised call spends);
+   PostgreSQL refuses more than 65535 parameters; DuckDB, in process, refuses none. A host that needs a larger
+   append sends several, each its own statement.
+6. **The projection drops both.** A key and an append-only mark govern the write, and a peer builds reads against
+   a projection, never a write, so `ModelProjection.project` carries neither and a projection's bytes do not move
+   for a model that adds them. The AI-tools `tables` tool names a table's key by column name and its mark, each
+   only when declared, and the policy denies an op adding a key that names no column.
+7. **Conformance.** The kit gains a ledger model and write fixtures (`AppendFixtures`): four admitted appends
+   (one of 700 rows, which SQL Server refuses by name), and one refused for each `DB-WRITE-*` code. An admitted
+   append is written by the host and read back through the dialect's own read lowering; the reference applies the
+   same `WriteStatement` (`ReferenceDialect.append`) and runs the same read, and the two must agree. Emitted to
+   `conformance/appends/`, each admitted fixture pinning the text of every dialect. DuckDB runs them in process on
+   every run; the SQL Server and PostgreSQL legs run them when armed, and are Pending at this decision.
+
+*Reopen* (1) for any second write, which is a new decision, never a widening of this one; (3) when Core gains a
+64-bit integer; (5) if an engine's ceiling moves.
+
 ## 2026-12-12 — D33: `Fuaran.DB.Dialect.DuckDb` local-file analytical dialect and in-process certification (Phase 77)
 
 Adds `Fuaran.DB.Dialect.DuckDb` (`impl=Fuaran.DB.Provider.Dialect:Fuaran.DB.Dialect.DuckDb`), the third dialect of `Fuaran.DB.Provider`, targeting in-process analytical DuckDB over local tables, CSV files, and Parquet files with zero server infrastructure and zero database driver dependency in the library package. Additive in the `0.8.0` draft slot.

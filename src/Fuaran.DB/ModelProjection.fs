@@ -25,8 +25,9 @@ open Fuaran.Compute
 
 /// What one subject may know of a custodian's dataset model: the readable sub-model, and how far
 /// the subject may read each classification it holds. A projection carries no physical identifier,
-/// row policy, limit, fingerprint or recording rule, and no classification the subject is not
-/// granted; those are the custodian's business.
+/// row policy, limit, fingerprint, recording rule, key or append-only mark, and no classification the
+/// subject is not granted; those are the custodian's business. A key and an append-only mark govern the
+/// one write (DECISIONS.md D34), and a requester builds reads against a projection, never a write.
 type ProjectedModel =
     {
         /// The readable sub-model: a well-formed model whose physical identifiers are its model names.
@@ -106,6 +107,8 @@ module ModelProjection =
                 { n with
                     Kind = NodeKind.Column { c with Physical = c.Name }
                     Children = [] }
+        | NodeKind.Key _
+        | NodeKind.AppendOnly _
         | NodeKind.Column _
         | NodeKind.Model _
         | NodeKind.Source _
@@ -125,6 +128,8 @@ module ModelProjection =
                     { n with
                         Kind = NodeKind.Table { t with Physical = t.Name }
                         Children = columns }
+        | NodeKind.Key _
+        | NodeKind.AppendOnly _
         | NodeKind.Model _
         | NodeKind.Source _
         | NodeKind.Column _
@@ -137,7 +142,7 @@ module ModelProjection =
     /// and the grants reach; the tables with a column of one of them, holding just those columns; the
     /// sources holding such a table; the relations whose tables and key columns all survive; the
     /// measures whose column survives. Physical identifiers become model names; row policies, limits,
-    /// fingerprints and the recording rule are dropped. Grants over nothing the model declares carry
+    /// keys, append-only marks, fingerprints and the recording rule are dropped. Grants over nothing the model declares carry
     /// nothing. A subject with no grants projects to the empty model.
     let project (model: ModelNode) (grants: Fuaran.DB.Grant list) : ProjectedModel =
         let spec =
@@ -164,6 +169,8 @@ module ModelProjection =
                         { n with
                             Kind = NodeKind.Source { s with Fingerprint = None }
                             Children = tables }
+            | NodeKind.Key _
+            | NodeKind.AppendOnly _
             | NodeKind.Model _
             | NodeKind.Table _
             | NodeKind.Column _
@@ -196,6 +203,8 @@ module ModelProjection =
                         ->
                         Some n
                     | NodeKind.Measure m when kept.Contains m.Column -> Some n
+                    | NodeKind.Key _
+                    | NodeKind.AppendOnly _
                     | NodeKind.Join _
                     | NodeKind.Measure _
                     | NodeKind.Model _
@@ -219,7 +228,7 @@ module ModelProjection =
     let fault (p: ProjectedModel) : string option =
         if project p.Model p.Grants <> p then
             Some
-                "it is not its own projection: it carries a physical identifier, a row policy, a limit, a fingerprint, a recording rule, a part no grant reads, or grants not one per declared classification in order"
+                "it is not its own projection: it carries a physical identifier, a row policy, a limit, a key, an append-only mark, a fingerprint, a recording rule, a part no grant reads, or grants not one per declared classification in order"
         else
             match ModelRules.check p.Model with
             | [] -> None
@@ -391,6 +400,8 @@ module ModelProjection =
             match n.Kind with
             | NodeKind.Measure m ->
                 Some(m.Name, sprintf "%s|%s|%s" m.Name (ModelWire.aggTag m.Fn) (columnName p m.Column))
+            | NodeKind.Key _
+            | NodeKind.AppendOnly _
             | NodeKind.Model _
             | NodeKind.Source _
             | NodeKind.Table _

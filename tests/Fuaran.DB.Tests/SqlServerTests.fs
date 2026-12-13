@@ -72,11 +72,15 @@ let textOf (dialect: Dialect) (id: string) : string =
 let private emittedDir () =
     Path.Combine(repoRoot (), "conformance")
 
+/// The dialects whose text of each admitted append the emitted write fixtures pin (Phase 100).
+let pinnedDialects: Dialect list =
+    [ PostgreSql.dialect; SqlServer.dialect; DuckDb.dialect ]
+
 /// Write the emitted fixture set under `conformance/` (`--write-conformance`).
 let writeConformance () =
     let utf8 = UTF8Encoding(false)
 
-    for path, text in Kit.emit () do
+    for path, text in Kit.emit () @ AppendFixtures.emit pinnedDialects do
         let full = Path.Combine(emittedDir (), path)
         Directory.CreateDirectory(Path.GetDirectoryName full) |> ignore
         File.WriteAllText(full, text + "\n", utf8)
@@ -190,6 +194,23 @@ let sqlHost (conn: SqlConnection) : Host =
                             | Error _ -> None)
                         |> List.ofSeq
                     )
+            with e ->
+                Error(HostFailure.Failed e.Message) }
+
+/// A write host over one open connection (Phase 100): the read host, and a write statement run as a
+/// command that answers rows affected, never through the read path.
+let sqlWriteHost (conn: SqlConnection) : WriteHost =
+    { Host = sqlHost conn
+      Append =
+        fun w ->
+            try
+                use cmd = new SqlCommand(w.Text, conn)
+                cmd.CommandTimeout <- defaultArg w.TimeoutSeconds 30
+
+                for p in w.Parameters do
+                    addParameter cmd p.Marker p.Type p.Value
+
+                Ok(cmd.ExecuteNonQuery())
             with e ->
                 Error(HostFailure.Failed e.Message) }
 
@@ -663,7 +684,7 @@ let tests =
           testCase "the emitted fixture set under conformance/ is what the kit emits, stamped with the kit version"
           <| fun _ ->
               let utf8 = UTF8Encoding(false)
-              let emitted = Kit.emit ()
+              let emitted = Kit.emit () @ AppendFixtures.emit pinnedDialects
 
               for path, text in emitted do
                   let full = Path.Combine(emittedDir (), path)
@@ -690,6 +711,19 @@ let tests =
                            None)
                    |> Set.ofList)
                   "no fixture file the kit no longer emits"
+
+              Expect.equal
+                  (Directory.GetFiles(Path.Combine(emittedDir (), "appends", "fixtures"))
+                   |> Array.map Path.GetFileName
+                   |> Set.ofArray)
+                  (emitted
+                   |> List.choose (fun (p, _) ->
+                       if p.StartsWith "appends/fixtures/" then
+                           Some(p.Substring 17)
+                       else
+                           None)
+                   |> Set.ofList)
+                  "no write fixture file the kit no longer emits"
 
           testCase "the dialect and the kit reference no database driver"
           <| fun _ ->
@@ -917,7 +951,25 @@ let tests =
            | connectionString ->
                testList
                    "ARMED"
-                   [ // A timestamp keeps its unit through the engine: a column created at each unit reports
+                   [ // The one write (Phase 100, DECISIONS.md D34): every write fixture admitted is written
+                     // by the engine and read back as the reference reads it back; every refused one is
+                     // refused as it expects; an append past the engine's ceiling is refused by name.
+                     testCase "the write fixtures against the configured SQL Server agree with the reference"
+                     <| fun _ ->
+                         let reports =
+                             withDatabase "fuaran_db_append_" connectionString (fun conn ->
+                                 AppendFixtures.run SqlServer.dialect (sqlWriteHost conn))
+
+                         for r in reports do
+                             printfn "write fixture (sqlserver, engine): %s %A" r.Fixture r.Verdict
+
+                             match r.Verdict with
+                             | AppendVerdict.Unexpected detail -> failtestf "%s: %s" r.Fixture detail
+                             | AppendVerdict.Agreed
+                             | AppendVerdict.RefusedAsExpected _
+                             | AppendVerdict.DialectRefused _ -> ()
+
+                     // A timestamp keeps its unit through the engine: a column created at each unit reports
                      // that unit back, and an instant bound at it reads back whole.
                      testCase "a timestamp column at each unit reports its unit and round-trips its fraction"
                      <| fun _ -> timestampRoundTrip connectionString
