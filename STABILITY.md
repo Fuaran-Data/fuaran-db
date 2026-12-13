@@ -98,9 +98,12 @@ public feed, names one contract and is never repacked: a change after that point
 
 ### 0.9.0 — DRAFT
 
-Draft slot opened ahead of tagged `v0.8.0` for the one write: an append to a table the model declares append-only
-under a key (Phase 100, DECISIONS.md D34).
+Draft slot opened ahead of tagged `v0.8.0`, for the expression bounds at admission (Phase 98, DECISIONS.md D35) and
+for the one write: an append to a table the model declares append-only under a key (Phase 100, DECISIONS.md D34).
 
+- **Breaking — `PolicyRefusal` gains `ExpressionTooLarge of site: ExprSite * bound: ExprBound`, and `Policy.codes` gains `"DB-EXPR-BOUND"` (Phase 98, DECISIONS.md D35).** Adding a case to the closed union `PolicyRefusal` breaks exhaustive matches written by consumers. `Policy.admit`, `Policy.admitWith`, `Policy.admitMode`, `Policy.admitWithMode`, `Policy.columns` and `TemplateRegistry.admit` now refuse, fail-closed and before any other walk reads it, every pipeline expression (a filter's predicate, a derive's expression, a definition's body, a fit's or a prediction's terms and offset, a clustering's features; a grouped operand's at the step that joins it) and every row-policy predicate nested more than 64 levels deep or reaching more than 1024 nodes, a shared sub-expression counted per path. They admitted such pipelines before; a pipeline within both ceilings is admitted exactly as before.
+- **Additive — `Fuaran.DB` gains `ExprBound` (`Depth of ceiling | Nodes of ceiling`), `ExprSite` (`Step of int | RowPolicy of table * policy`), the `ExprBounds` module (`maxDepth`, `maxNodes`, `children`, `check`) and `Reads.exprsOf` (Phase 98, DECISIONS.md D35).** `ExprBound` and `ExprSite` are closed unions, closed on purpose: a case added to either is breaking.
+- **Corpus.** Conformance fixtures under `conformance/` are re-emitted at kit `0.9.0`; only the `kit` stamp moves.
 - **Breaking — `NodeKind` gains `Key of KeySpec` and `AppendOnly of AppendOnlySpec`, both leaves a `table` may hold
   (Phase 100, DECISIONS.md D34).** A case added to the closed union breaks every exhaustive match a consumer has
   written, and `Model.allowedChildren "table"` names the two new kinds. The wire gains the `key` (`name`, `columns`
@@ -120,8 +123,8 @@ under a key (Phase 100, DECISIONS.md D34).
   `WriteHost`, `AppendVerdict`, `AppendReport`, `AppendFixtures`), emitted to `conformance/appends/`.
 - **Behavioural — the projection drops keys and append-only marks**, so a projection's bytes do not move for a
   model that adds them; the AI-tools `tables` tool names a table's key and mark only when declared.
-- **Corpus.** Conformance fixtures under `conformance/` are re-emitted at kit `0.9.0`; `wire-fixtures/` gains two
-  op vectors and four reject vectors.
+- **Corpus (Phase 100).** `conformance/appends/` holds the write fixtures, and `wire-fixtures/` gains two op vectors
+  and four reject vectors.
 
 ### 0.8.0
 

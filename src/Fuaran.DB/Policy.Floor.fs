@@ -50,26 +50,30 @@ module internal PolicyFloor =
             | NodeKind.Measure _
             | NodeKind.Limit _ -> None)
 
-    /// A table's row policies with the subject's attributes substituted, or the attribute missing.
+    /// A table's row policies with the subject's attributes substituted; a predicate past `ExprBounds`
+    /// (DECISIONS.md D35), refused before the substitution walks it; or the attribute missing.
     let bound (subject: Subject) (table: TableSpec) (node: ModelNode) : Result<(string * ColExpr) list, PolicyRefusal> =
         policiesOf node
         |> List.fold
             (fun acc p ->
                 acc
                 |> Result.bind (fun done' ->
-                    let pred = ColExpr.substitute subject.Attributes p.Predicate
+                    match ExprBounds.check p.Predicate with
+                    | Error b -> Error(PolicyRefusal.ExpressionTooLarge(ExprSite.RowPolicy(table.Name, p.Name), b))
+                    | Ok() ->
+                        let pred = ColExpr.substitute subject.Attributes p.Predicate
 
-                    match ColExpr.paramsOf pred with
-                    | a :: _ ->
-                        Error(
-                            PolicyRefusal.AttributeMissing(
-                                table.Name,
-                                p.Name,
-                                a,
-                                subject.Attributes |> Map.toList |> List.map fst
+                        match ColExpr.paramsOf pred with
+                        | a :: _ ->
+                            Error(
+                                PolicyRefusal.AttributeMissing(
+                                    table.Name,
+                                    p.Name,
+                                    a,
+                                    subject.Attributes |> Map.toList |> List.map fst
+                                )
                             )
-                        )
-                    | [] -> Ok((p.Name, pred) :: done')))
+                        | [] -> Ok((p.Name, pred) :: done')))
             (Ok [])
         |> Result.map List.rev
 

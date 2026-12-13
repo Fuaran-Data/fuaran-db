@@ -1,5 +1,40 @@
 # Fuaran.DB — decisions (newest first)
 
+## 2026-12-13 — D35: admission holds every expression to the lowering's depth and node ceilings (Phase 98)
+
+D27 gave the SQL lowering two ceilings on an expression, 64 levels of nesting and 1024 nodes, walked so
+that a shared-reference DAG is stopped in at most 1024 visits. Admission had none, and it runs first: the
+pipeline check (`Reads.ofExpr`, `DataFrame.resolveUnits`), the lineage walk (`exprLins`), the derive
+classification (`deriveUses`) and the row-policy substitution (`ColExpr.substitute`) each recurse through
+an expression whole, once per path. An expression is a tree on the wire, but a host building one in code
+can share a sub-expression, and forty levels of a node naming its child twice is 2^40 paths: measured
+before this change, `Policy.columns` over such a derive gave no answer within ten seconds, and a 65-level
+chain was admitted only for the lowering to refuse it. Breaking in the `0.9.0` draft slot.
+
+1. **One bounded walk, in the domain.** `ExprBounds.check` (`Exprs.fs`) visits a node per path, asks the
+   depth (root = level 1) before it counts the node, and stops at the first ceiling crossed, answering
+   `ExprBound.Depth 64` or `ExprBound.Nodes 1024`. It holds at most 65 frames and makes at most 1025
+   visits whatever it is given, so a 100 000-level chain or a 2^60-path DAG is answered without a deep
+   stack. `ExprBounds.maxDepth` and `maxNodes` equal `Lowering.maxExprDepth` and `maxExprNodes`, and a
+   test pins the two pairs equal, so admission never admits what the lowering then refuses for size.
+   `ExprBounds.children` is the one closed statement of an expression's sub-expressions; `Reads.ofExpr`
+   now reads through it.
+2. **Every entry point, before the first unbounded walk.** `PolicyRefusal.ExpressionTooLarge(site, bound)`
+   (`"DB-EXPR-BOUND"`) is answered right after the grants-held check and before the pipeline check, for
+   every expression a written step carries (`Reads.exprsOf`: a filter's predicate, a derive's expression,
+   a definition's body, a fit's or a prediction's terms and offset, a clustering's features) at
+   `ExprSite.Step n`, and for every expression of a grouped operand at the step that brings it in. A row
+   policy's predicate is checked where admission first reads one, before the subject's attributes are
+   substituted into it, at `ExprSite.RowPolicy(table, policy)`. The ceilings are per expression, as the
+   lowering's are, so the work is linear in the pipeline as written.
+3. **Fail-closed, with a rewrite as the remedy.** The rule reads no subject attribute. Its remedy is a
+   `RewritePipeline`: split a step's expression across `Derive` steps (or share no sub-expression); for a
+   row policy, a pipeline that does not bring its table in, the model's predicate being the model
+   author's to fix.
+4. **Not covered here.** `PipelineCheck.check` / `checkWith` called directly, and so
+   `TemplateRegistry.registerWith`, still walk an expression unbounded before admission is asked; the
+   template registry's dispatch is covered, because it admits through `Policy.admitWithMode`.
+
 ## 2026-12-13 — D34: one write, an append to a table the model declares append-only under a key (Phase 100)
 
 **Decided by the operator, 2026-12-12.** The domain's design made its first version read-only and called a write

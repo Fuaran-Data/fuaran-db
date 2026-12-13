@@ -1581,24 +1581,30 @@ let tests =
                   [ 1..90 ]
                   |> List.fold (fun acc _ -> Binary(Add, acc, Lit(Float 1.0))) (Col "price")
 
-              match
-                  Policy.admit
-                      Fixtures.model
-                      subject
-                      (Ref "orders")
-                      [ Derive("d", deepExpr); Limit(Slot.Lit 10, Slot.Lit 0) ]
-              with
-              | Error r -> failtestf "admit: %s" (Policy.describe r)
-              | Ok a ->
-                  match FoldSplit.lower a SqlServer.dialect Bindings.none with
-                  | Error r -> failtestf "lower: %s" (Refusal.describe r)
-                  | Ok l ->
-                      Expect.equal
-                          l.Split.Lowered
-                          0
-                          "deep expression exceeding MaxExprDepth places boundary before derive"
+              let pipeline = [ Derive("d", deepExpr); Limit(Slot.Lit 10, Slot.Lit 0) ]
 
-                      Expect.isSome l.Split.Boundary "boundary refusal is recorded"
+              // Admission refuses it first (Phase 98, D35); the lowering's own ceiling stays the defence
+              // behind it, reached unchecked.
+              match Policy.admit Fixtures.model subject (Ref "orders") pipeline with
+              | Error(PolicyRefusal.ExpressionTooLarge(ExprSite.Step 1, ExprBound.Depth _)) -> ()
+              | Error r -> failtestf "admit: %s" (Policy.describe r)
+              | Ok _ -> failtest "admitted past the admission depth ceiling"
+
+              match
+                  FoldSplit.lowerUnchecked
+                      Fixtures.model
+                      SqlServer.dialect
+                      []
+                      (Ref "orders")
+                      pipeline
+                      Bindings.none
+                      None
+              with
+              | Error r -> failtestf "lower: %s" (Refusal.describe r)
+              | Ok l ->
+                  Expect.equal l.Split.Lowered 0 "deep expression exceeding MaxExprDepth places boundary before derive"
+
+                  Expect.isSome l.Split.Boundary "boundary refusal is recorded"
 
           testCase
               "Phase 57 (F12 / D15.5): SQL Server statically refuses decimal(38,10) product rounding while float Mul and PostgreSQL lower"
@@ -1683,20 +1689,22 @@ let tests =
               let dagBomb =
                   [ 1..12 ] |> List.fold (fun acc _ -> Binary(Add, acc, acc)) (Col "price")
 
-              match
-                  Policy.admit
-                      Fixtures.model
-                      subject
-                      (Ref "orders")
-                      [ Derive("bomb", dagBomb); Limit(Slot.Lit 10, Slot.Lit 0) ]
-              with
+              let bombed = [ Derive("bomb", dagBomb); Limit(Slot.Lit 10, Slot.Lit 0) ]
+
+              // Admission refuses it first (Phase 98, D35); the lowering's own ceiling stays the defence
+              // behind it, reached unchecked.
+              match Policy.admit Fixtures.model subject (Ref "orders") bombed with
+              | Error(PolicyRefusal.ExpressionTooLarge(ExprSite.Step 1, ExprBound.Nodes _)) -> ()
               | Error r -> failtestf "admit: %s" (Policy.describe r)
-              | Ok a ->
-                  match FoldSplit.lower a SqlServer.dialect Bindings.none with
-                  | Error r -> failtestf "lower: %s" (Refusal.describe r)
-                  | Ok l ->
-                      Expect.equal l.Split.Lowered 0 "shared-DAG bomb places boundary before derive"
-                      Expect.isSome l.Split.Boundary "boundary refusal is recorded"
+              | Ok _ -> failtest "admitted past the admission node ceiling"
+
+              match
+                  FoldSplit.lowerUnchecked Fixtures.model SqlServer.dialect [] (Ref "orders") bombed Bindings.none None
+              with
+              | Error r -> failtestf "lower: %s" (Refusal.describe r)
+              | Ok l ->
+                  Expect.equal l.Split.Lowered 0 "shared-DAG bomb places boundary before derive"
+                  Expect.isSome l.Split.Boundary "boundary refusal is recorded"
 
               // Depth-12 nested Sqrt and ConditionAsValue use CTE rendering and match reference evaluator exactly.
               let nest (n: int) (wrap: ColExpr -> ColExpr) (seed: ColExpr) =
