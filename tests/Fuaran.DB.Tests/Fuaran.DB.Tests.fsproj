@@ -27,6 +27,7 @@
     <Compile Include="SqlServerTests.fs" />
     <Compile Include="PostgreSqlTests.fs" />
     <Compile Include="DuckDbTests.fs" />
+    <Compile Include="WarehouseTests.fs" />
     <Compile Include="DifferentialFuzzTests.fs" />
     <Compile Include="SessionTests.fs" />
     <Compile Include="FieldTests.fs" />

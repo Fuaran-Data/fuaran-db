@@ -165,3 +165,17 @@ collation `en_US.utf8`. Of 107 fixtures, 106 agreed, 1 differed as pinned (`diff
 0 differed unexpectedly, the derive fixtures of D15 among them. Over the ICU root locale this dialect also gave
 106, 1 and 0, and the falsifier went red there on `difference-collation-order`. Before the `Sum` cast above,
 `count-operand-after-left-join` differed: the engine answered a `numeric` where the statement selects an int.
+
+## Warehouses
+
+The suite carries a warehouse leg through this dialect's shipped value, `PostgreSql.dialect`, unchanged (Phase 38,
+`DECISIONS.md` D38): `FUARAN_DB_REDSHIFT` arms it against Amazon Redshift, and it is Pending without the variable.
+Armed, it names the engine that answered by `version()`, runs the kit and the write fixtures in a schema it creates
+for the run and drops afterwards, and prints every fixture's verdict.
+
+**No warehouse run is recorded.** This dialect is not certified against Redshift, no variant value exists, and no
+refusal has been added for it.
+
+| Warehouse | Leg | Run | Engine and version | Agreed | Refusals that apply there |
+|---|---|---|---|---|---|
+| Amazon Redshift | `FUARAN_DB_REDSHIFT` | not run | not recorded | not recorded | not known: this dialect's own, until a run shows more |

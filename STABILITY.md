@@ -174,6 +174,11 @@ the row ceiling cut (Phase 103, DECISIONS.md D36).
   closed member list. A run refused over a cut result is recorded as `Failed` with `DB-ROW-CAP-REACHED`.
 - **Surface-guard class: breaking**, by the rules above (record fields and closed-union cases); the surface guard runs
   inside a pack of the shared feed and was not run for this change.
+- **No surface change — the warehouse legs (Phase 38, DECISIONS.md D38).** The suite gains three engine legs, armed
+  by `FUARAN_DB_SYNAPSE`, `FUARAN_DB_FABRIC` and `FUARAN_DB_REDSHIFT` and Pending without them, that run the kit and
+  the write fixtures through the shipped `SqlServer.dialect` and `PostgreSql.dialect` values. No package's surface
+  moves and no dialect value is added. None of the legs has been run, so nothing here certifies a dialect against a
+  warehouse.
 
 ### 0.8.0
 
