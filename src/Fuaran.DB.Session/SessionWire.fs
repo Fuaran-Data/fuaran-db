@@ -175,6 +175,7 @@ module SessionWire =
               "columns", JArr(s.Columns |> List.map fieldJson) ]
             @ optional "timeoutSeconds" (s.TimeoutSeconds |> Option.map JInt)
             @ optional "captureKey" (s.CaptureKey |> Option.map JStr)
+            @ optional "rowCap" (s.RowCap |> Option.map JInt)
         )
 
     let private partTag (p: WithheldPart) =
@@ -687,7 +688,17 @@ module SessionWire =
         result {
             let! fs = fieldsOf path v
 
-            do! only path [ "hash"; "text"; "parameters"; "columns"; "timeoutSeconds"; "captureKey" ] fs
+            do!
+                only
+                    path
+                    [ "hash"
+                      "text"
+                      "parameters"
+                      "columns"
+                      "timeoutSeconds"
+                      "captureKey"
+                      "rowCap" ]
+                    fs
 
             let! hash = str path "hash" fs
             let! text = str path "text" fs
@@ -695,6 +706,7 @@ module SessionWire =
             let! columns = fieldsAt path "columns" fs
             let! timeout = optInt path "timeoutSeconds" fs
             let! key = optStr path "captureKey" fs
+            let! rowCap = optInt path "rowCap" fs
 
             return
                 { Hash = hash
@@ -702,7 +714,8 @@ module SessionWire =
                   Parameters = parameters
                   Columns = columns
                   TimeoutSeconds = timeout
-                  CaptureKey = key }
+                  CaptureKey = key
+                  RowCap = rowCap }
         }
 
     let private operandOf (path: string) (v: JVal) : Result<OperandRecord, WireError> =

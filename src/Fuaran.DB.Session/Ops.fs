@@ -77,6 +77,10 @@ type StatementRecord =
         /// The capture key (`SessionHash.captureKey`), written only when the parameter values are
         /// recordable: the key is computed over them.
         CaptureKey: string option
+        /// The admitted `MaxRows` when steps were left after the split (`Statement.RowCap`): the
+        /// statement asked for one row more, so a `Returned` count above it says the rows were cut
+        /// (DECISIONS.md D36). Written only when present.
+        RowCap: int option
     }
 
 /// What a `Withheld` op withholds.

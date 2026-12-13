@@ -347,3 +347,35 @@ module WriteRefusal =
         match r with
         | WriteRefusal.DialectRefuses(construct, reason) ->
             sprintf "the dialect does not lower %s: %s" (Refusal.describeConstruct construct) reason
+
+/// Why an admitted read gives no answer over a statement whose rows were cut at the admitted `MaxRows`
+/// (DECISIONS.md D36). The statement asked for one row more than the cap and got it, so the rows it
+/// returned are not all the rows the steps after the split would read. A step that reads across rows
+/// (a sort, a window, a distinct, a pivot, a grouping, a join, a set operation, a model step), or a
+/// closing limit that the rows kept cannot fill, would answer over a cut set; it is refused instead,
+/// naming the cap and the first such step.
+type RowCapReached =
+    {
+        /// The admitted `MaxRows` the statement's rows were cut at.
+        MaxRows: int
+        /// The first step that would read across the cut rows, from 1, in the planned pipeline.
+        Step: int
+        /// That step's verb, as the split's report names it.
+        Verb: string
+    }
+
+/// Reading a row-cap refusal.
+[<RequireQualifiedAccess>]
+module RowCapReached =
+
+    /// The refusal's code, stable, and what a host matches on.
+    let code: string = "DB-ROW-CAP-REACHED"
+
+    /// The refusal as one sentence, with its two remedies.
+    let describe (r: RowCapReached) : string =
+        sprintf
+            "the statement returned more than the admitted %d rows, and step %d (%s) runs after the split and reads across rows, so its answer over the rows kept would be wrong; raise the declared row limit, or reduce the rows before step %d with steps that lower"
+            r.MaxRows
+            r.Step
+            r.Verb
+            r.Step

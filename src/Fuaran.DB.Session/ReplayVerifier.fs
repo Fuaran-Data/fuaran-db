@@ -126,6 +126,10 @@ type VerificationBundle =
         ResultDigest: ResultDigest
         /// Final result row count.
         RowCount: int
+        /// `Some MaxRows` when the statement's rows were cut at the admitted `MaxRows` and the answer
+        /// read from the first `MaxRows` of them (`Answer.TrimmedAt`, DECISIONS.md D36); `None`
+        /// otherwise. Written only when present, so a bundle with no cut keeps its bytes.
+        TrimmedAt: int option
         /// Cited external fact identifiers derived from or referenced by this request, sorted and
         /// distinct.
         FactRefs: string list
@@ -285,6 +289,7 @@ module ReplayVerifier =
           "rowCount", JInt b.RowCount
           "factRefs", JArr(b.FactRefs |> List.map JStr)
           "recordedAt", JStr b.RecordedAt ]
+        @ optional "trimmedAt" (b.TrimmedAt |> Option.map JInt)
         @ if includeSignature then
               optional "signature" (b.Signature |> Option.map signatureJson)
           else
@@ -465,7 +470,8 @@ module ReplayVerifier =
               "resultDigest"
               "rowCount"
               "factRefs"
-              "recordedAt" ]
+              "recordedAt"
+              "trimmedAt" ]
             @ (if allowSignature then [ "signature" ] else [])
 
         result {
@@ -517,6 +523,13 @@ module ReplayVerifier =
                 else
                     Ok()
 
+            let! trimmedAt = optInt p "trimmedAt" fs
+
+            do!
+                match trimmedAt with
+                | Some n when n < 0 -> Error(WireError.WrongShape("$.trimmedAt", "a non-negative integer"))
+                | _ -> Ok()
+
             let! factRefs = strList p "factRefs" fs
             let! _ = traverse (fun i f -> requireNonEmpty (sprintf "$.factRefs[%d]" i) f) factRefs
 
@@ -549,6 +562,7 @@ module ReplayVerifier =
                   SplitExplanation = splitExplanation
                   ResultDigest = resultDigest
                   RowCount = rowCount
+                  TrimmedAt = trimmedAt
                   FactRefs = factRefs
                   RecordedAt = recordedAt
                   Signature = signature }
@@ -711,6 +725,10 @@ module ReplayVerifier =
                               Summary = FoldSplit.describe lowered.Split }
                           ResultDigest = resultDigest
                           RowCount = rowCount
+                          TrimmedAt =
+                            match stmtRecord.RowCap, req.Returned with
+                            | Some cap, Some(returned, _, _) when returned > cap -> Some cap
+                            | _ -> None
                           FactRefs = cleanFactRefs
                           RecordedAt = recordedAt
                           Signature = None }
@@ -1017,81 +1035,94 @@ module ReplayVerifier =
                                                                     (Some pipeHash)
                                                                     None
                                                             | Ok rows ->
-                                                                match Statement.toTable lowered.Statement rows with
-                                                                | Error e ->
+                                                                let resolve name =
+                                                                    match Map.tryFind name inputs.Snapshot with
+                                                                    | Some t -> Ok t
+                                                                    | None -> Error(EvalError.UnresolvedSource name)
+
+                                                                match
+                                                                    FoldSplit.answer
+                                                                        lowered
+                                                                        resolve
+                                                                        inputs.Bindings
+                                                                        rows
+                                                                with
+                                                                | Error(Unanswered.Unreadable e) ->
                                                                     report
                                                                         BundleReplayVerdict.ResultMismatch
                                                                         ("snapshot result shape mismatch: "
                                                                          + ColumnCodec.errorString e)
                                                                         (Some pipeHash)
                                                                         None
-                                                                | Ok stmtTable ->
-                                                                    let resolve name =
-                                                                        match Map.tryFind name inputs.Snapshot with
-                                                                        | Some t -> Ok t
-                                                                        | None -> Error(EvalError.UnresolvedSource name)
+                                                                | Error(Unanswered.RowCapReached r) ->
+                                                                    report
+                                                                        BundleReplayVerdict.ResultMismatch
+                                                                        (RowCapReached.code
+                                                                         + ": "
+                                                                         + RowCapReached.describe r)
+                                                                        (Some pipeHash)
+                                                                        None
+                                                                | Error(Unanswered.Evaluation e) ->
+                                                                    report
+                                                                        BundleReplayVerdict.ResultMismatch
+                                                                        ("suffix evaluation failed: "
+                                                                         + Session.evalErrorCode e)
+                                                                        (Some pipeHash)
+                                                                        None
+                                                                | Ok answer when answer.TrimmedAt <> bundle.TrimmedAt ->
+                                                                    report
+                                                                        BundleReplayVerdict.ResultMismatch
+                                                                        (sprintf
+                                                                            "row-cap trim mismatch: bundle states %A, replayed %A"
+                                                                            bundle.TrimmedAt
+                                                                            answer.TrimmedAt)
+                                                                        (Some pipeHash)
+                                                                        None
+                                                                | Ok { Table = finalTable } ->
+                                                                    let actualRows = Table.rowCount finalTable
 
-                                                                    match
-                                                                        FoldSplit.finish
-                                                                            lowered
-                                                                            resolve
-                                                                            inputs.Bindings
-                                                                            stmtTable
-                                                                    with
-                                                                    | Error e ->
+                                                                    if actualRows <> bundle.RowCount then
                                                                         report
                                                                             BundleReplayVerdict.ResultMismatch
-                                                                            ("suffix evaluation failed: "
-                                                                             + Session.evalErrorCode e)
+                                                                            (sprintf
+                                                                                "row count mismatch: expected %d, replayed %d"
+                                                                                bundle.RowCount
+                                                                                actualRows)
                                                                             (Some pipeHash)
                                                                             None
-                                                                    | Ok finalTable ->
-                                                                        let actualRows = Table.rowCount finalTable
-
-                                                                        if actualRows <> bundle.RowCount then
+                                                                    else
+                                                                        match SessionHash.tableText finalTable with
+                                                                        | Error e ->
                                                                             report
                                                                                 BundleReplayVerdict.ResultMismatch
-                                                                                (sprintf
-                                                                                    "row count mismatch: expected %d, replayed %d"
-                                                                                    bundle.RowCount
-                                                                                    actualRows)
+                                                                                ("unencodable final table: " + e)
                                                                                 (Some pipeHash)
                                                                                 None
-                                                                        else
-                                                                            match SessionHash.tableText finalTable with
-                                                                            | Error e ->
+                                                                        | Ok finalText ->
+                                                                            match
+                                                                                SessionHash.tryResult
+                                                                                    secretOpt
+                                                                                    finalText
+                                                                            with
+                                                                            | Error msg ->
                                                                                 report
                                                                                     BundleReplayVerdict.ResultMismatch
-                                                                                    ("unencodable final table: " + e)
+                                                                                    msg
                                                                                     (Some pipeHash)
                                                                                     None
-                                                                            | Ok finalText ->
-                                                                                match
-                                                                                    SessionHash.tryResult
-                                                                                        secretOpt
-                                                                                        finalText
-                                                                                with
-                                                                                | Error msg ->
+                                                                            | Ok recomputed ->
+                                                                                if recomputed = bundle.ResultDigest then
+                                                                                    report
+                                                                                        BundleReplayVerdict.Verified
+                                                                                        "bundle signature, policy admission, split placement, source fingerprint, parameter commitment, and replayed result digest verified"
+                                                                                        (Some pipeHash)
+                                                                                        (Some recomputed)
+                                                                                else
                                                                                     report
                                                                                         BundleReplayVerdict.ResultMismatch
-                                                                                        msg
+                                                                                        "recomputed result digest does not match bundle result digest"
                                                                                         (Some pipeHash)
-                                                                                        None
-                                                                                | Ok recomputed ->
-                                                                                    if
-                                                                                        recomputed = bundle.ResultDigest
-                                                                                    then
-                                                                                        report
-                                                                                            BundleReplayVerdict.Verified
-                                                                                            "bundle signature, policy admission, split placement, source fingerprint, parameter commitment, and replayed result digest verified"
-                                                                                            (Some pipeHash)
-                                                                                            (Some recomputed)
-                                                                                    else
-                                                                                        report
-                                                                                            BundleReplayVerdict.ResultMismatch
-                                                                                            "recomputed result digest does not match bundle result digest"
-                                                                                            (Some pipeHash)
-                                                                                            (Some recomputed)
+                                                                                        (Some recomputed)
 
     /// Deterministically verify and replay `bundle` against `inputs`, returning `BundleReplayVerdict`.
     let verify (inputs: ReplayInputs) (bundle: VerificationBundle) : BundleReplayVerdict =

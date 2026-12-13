@@ -21,6 +21,9 @@ type RunFailure =
     | Evaluate of EvalError
     /// A table carried a value with no canonical text (a non-finite float).
     | Unencodable of message: string
+    /// The statement's rows were cut at the admitted `MaxRows`, and a step left after the split reads
+    /// across them (DECISIONS.md D36). Recorded as `DB-ROW-CAP-REACHED`.
+    | RowCapReached of RowCapReached
 
 /// The composite key identifying a subject's ad hoc aggregate query budget scope against a
 /// specific dataset model and source snapshot (DECISIONS.md D29).
@@ -149,6 +152,9 @@ type ReplayVerdict =
     | NotCaptured of reason: string
     /// The suffix failed on the captured rows.
     | Unevaluable of reason: string
+    /// The captured rows were cut at the admitted `MaxRows`, and the replay refused the steps after
+    /// the split by the code the record ended with (DECISIONS.md D36).
+    | Refused of code: string
 
 /// The recorder, the reader, the capture and the replay (`domain:Fuaran.DB.Session`).
 ///
@@ -574,7 +580,8 @@ module Session =
                     if recordable && not (List.isEmpty values) then
                         Some(SessionHash.captureKey hash values)
                     else
-                        None }
+                        None
+                  RowCap = statement.RowCap }
 
             let valueOps =
                 match values, recordable with
@@ -591,7 +598,9 @@ module Session =
                 match execute statement with
                 | Error message -> fail s1 "DB-SESSION-EXECUTE-FAILED" (RunFailure.Execute message)
                 | Ok rows ->
-                    match Statement.toTable statement rows with
+                    // The rows as returned, the sentinel row of a cut result included: the record
+                    // holds what crossed the boundary, and `answer` reads the cut.
+                    match Statement.toTable { statement with RowCap = None } rows with
                     | Error e -> fail s1 "DB-SESSION-RESULT-SHAPE" (RunFailure.Shape(ColumnCodec.errorString e))
                     | Ok table ->
                         match SessionHash.tableText table with
@@ -608,9 +617,13 @@ module Session =
                                 (SessionOp.Returned(id, List.length rows, SessionHash.result secret text, now ())
                                  :: rowOps)
                             |> Result.bind (fun s2 ->
-                                match FoldSplit.finish lowered resolve bindings table with
-                                | Error e -> fail s2 (evalErrorCode e) (RunFailure.Evaluate e)
-                                | Ok final ->
+                                match FoldSplit.answer lowered resolve bindings rows with
+                                | Error(Unanswered.Unreadable e) ->
+                                    fail s2 "DB-SESSION-RESULT-SHAPE" (RunFailure.Shape(ColumnCodec.errorString e))
+                                | Error(Unanswered.RowCapReached r) ->
+                                    fail s2 RowCapReached.code (RunFailure.RowCapReached r)
+                                | Error(Unanswered.Evaluation e) -> fail s2 (evalErrorCode e) (RunFailure.Evaluate e)
+                                | Ok { Table = final } ->
                                     match SessionHash.tableText final with
                                     | Error e -> fail s2 "DB-SESSION-RESULT-UNENCODABLE" (RunFailure.Unencodable e)
                                     | Ok finalText ->
@@ -679,6 +692,31 @@ module Session =
             | Some(_, rows) -> Ok rows
             | None -> Error("DB-SESSION-CAPTURE-MISS: the record holds no capture for " + key)
 
+    /// The recorded rows read back and the recorded suffix run over them, as `FoldSplit.answer` reads a
+    /// live result: a result longer than the statement's `RowCap` is read as cut (DECISIONS.md D36). A
+    /// captured cell its column's type cannot hold is refused as the table's validation would refuse
+    /// it, never thrown. The schema is the recorded fields, units included, so the suffix meets the
+    /// evaluator's unit check as it did live. A suffix that names another source is refused.
+    let private replayed (st: StatementRecord) (split: Split) (rows: Cell list list) : Result<Answer, Unanswered> =
+        let read (rows: Cell list list) =
+            st.Columns
+            |> List.mapi (fun j f -> Column.ofCells f.Name f.Type (rows |> List.map (List.item j)))
+            |> List.fold (fun acc c -> acc |> Result.bind (fun cs -> c |> Result.map (fun c -> c :: cs))) (Ok [])
+            |> Result.map (fun columns ->
+                { Schema = st.Columns
+                  Columns = List.rev columns })
+            |> Result.bind (fun table -> Table.validate table |> Result.map (fun () -> table))
+
+        let refuse name = Error(EvalError.UnresolvedSource name)
+
+        FoldSplit.answerWith
+            st.RowCap
+            split.Lowered
+            split.Suffix
+            read
+            (DataFrame.evalPipelineWithInEnv refuse Map.empty)
+            rows
+
     /// Replay one request from the record alone: rebuild its statement's result from the captured rows,
     /// run the recorded local suffix again in the reference evaluator, and compare the digest it
     /// reaches with the recorded one. No executor is taken, so no database can be reached; a suffix
@@ -705,39 +743,31 @@ module Session =
               Some(Recorded.Recorded rows),
               Some split,
               Some(Outcome.Finished(_, ResultDigest.Plain recorded, _)) ->
-                // A captured cell its column's type cannot hold is refused as the table's validation
-                // would refuse it, never thrown. The schema is the recorded fields, units included, so
-                // the suffix meets the evaluator's unit check as it did live.
-                let table =
-                    st.Columns
-                    |> List.mapi (fun j f -> Column.ofCells f.Name f.Type (rows |> List.map (List.item j)))
-                    |> List.fold
-                        (fun acc c -> acc |> Result.bind (fun cs -> c |> Result.map (fun c -> c :: cs)))
-                        (Ok [])
-                    |> Result.map (fun columns ->
-                        { Schema = st.Columns
-                          Columns = List.rev columns })
+                match replayed st split rows with
+                | Error(Unanswered.Unreadable e) -> ReplayVerdict.Unevaluable(ColumnCodec.errorString e)
+                | Error(Unanswered.Evaluation e) -> ReplayVerdict.Unevaluable(evalErrorCode e)
+                | Error(Unanswered.RowCapReached _) -> ReplayVerdict.Diverged(recorded, RowCapReached.code)
+                | Ok answer ->
+                    match SessionHash.tableText answer.Table with
+                    | Error e -> ReplayVerdict.Unevaluable e
+                    | Ok text ->
+                        let replayed = SessionHash.digest text
 
-                let refuse name = Error(EvalError.UnresolvedSource name)
-
-                match
-                    table
-                    |> Result.bind (fun table -> Table.validate table |> Result.map (fun () -> table))
-                with
-                | Error e -> ReplayVerdict.Unevaluable(ColumnCodec.errorString e)
-                | Ok table ->
-                    match DataFrame.evalPipelineWithInEnv refuse Map.empty split.Suffix table with
-                    | Error e -> ReplayVerdict.Unevaluable(evalErrorCode e)
-                    | Ok final ->
-                        match SessionHash.tableText final with
-                        | Error e -> ReplayVerdict.Unevaluable e
-                        | Ok text ->
-                            let replayed = SessionHash.digest text
-
-                            if replayed = recorded then
-                                ReplayVerdict.Reached recorded
-                            else
-                                ReplayVerdict.Diverged(recorded, replayed)
+                        if replayed = recorded then
+                            ReplayVerdict.Reached recorded
+                        else
+                            ReplayVerdict.Diverged(recorded, replayed)
+            | Some(st, _), Some(Recorded.Recorded rows), Some split, Some(Outcome.Failed(code, _)) when
+                code = RowCapReached.code
+                ->
+                match replayed st split rows with
+                | Error(Unanswered.RowCapReached _) -> ReplayVerdict.Refused code
+                | Error(Unanswered.Unreadable e) -> ReplayVerdict.Unevaluable(ColumnCodec.errorString e)
+                | Error(Unanswered.Evaluation e) -> ReplayVerdict.Unevaluable(evalErrorCode e)
+                | Ok answer ->
+                    match SessionHash.tableText answer.Table with
+                    | Error e -> ReplayVerdict.Unevaluable e
+                    | Ok text -> ReplayVerdict.Diverged(code, SessionHash.digest text)
             | _, Some(Recorded.Withheld cs), _, _ ->
                 ReplayVerdict.NotCaptured("the rows were withheld: " + String.concat ", " cs)
             | _, _, _, Some(Outcome.Failed(code, _)) -> ReplayVerdict.NotCaptured("the request failed: " + code)

@@ -1481,12 +1481,20 @@ let tests =
                           | Relation.Ordered(_, _, limitOrd, _) ->
                               let cap = l.Statement.Parameters[limitOrd].Value
 
+                              // Steps are left after the split in both, so the statement asks for at
+                              // most one row past the cap, the sentinel that says a result was cut, and
+                              // states the cap as its RowCap (Phase 103, DECISIONS.md D36).
+                              Expect.equal
+                                  l.Statement.RowCap
+                                  (Some admitted.Limits.MaxRows)
+                                  (sprintf "%s/%s: the statement states the cap" label dialect.Name)
+
                               match cap with
                               | Int n ->
                                   Expect.isLessThanOrEqual
                                       n
-                                      admitted.Limits.MaxRows
-                                      (sprintf "%s/%s: SQL limit <= MaxRows" label dialect.Name)
+                                      (admitted.Limits.MaxRows + 1)
+                                      (sprintf "%s/%s: SQL limit <= MaxRows + 1" label dialect.Name)
                               | other -> failtestf "%s/%s: expected Int limit param, got %A" label dialect.Name other
                           | other ->
                               failtestf
@@ -1835,7 +1843,10 @@ let tests =
                       [ { Classification = "public"
                           Level = GrantLevel.RowLevel } ] }
 
-              // Both UnorderedLimit and early FoldSplit (Lower is excluded) must return <= 3 rows from SQL.
+              // Both UnorderedLimit and early FoldSplit (Lower is excluded) return at most 3 rows and the
+              // sentinel from SQL, and no answer is read from more than 3 (Phase 103, DECISIONS.md D36):
+              // the filter that did not lower keeps one of the 3 rows kept, short of the limit's 2, so the
+              // read is refused rather than answered over the cut.
               for label, pipeline in
                   [ "unorderedLimit", [ Limit(Slot.Lit 2, Slot.Lit 0) ]
                     "earlyFoldSplit",
@@ -1852,8 +1863,21 @@ let tests =
                           | Ok rows ->
                               Expect.isLessThanOrEqual
                                   (List.length rows)
-                                  3
-                                  (sprintf "%s: SQL statement returned %d rows (> MaxRows=3)" label (List.length rows))
+                                  4
+                                  (sprintf
+                                      "%s: SQL statement returned %d rows (> MaxRows + 1 = 4)"
+                                      label
+                                      (List.length rows))
+
+                              match
+                                  FoldSplit.answer l (fun n -> Error(UnresolvedSource n)) Bindings.none rows, label
+                              with
+                              | Ok answer, "unorderedLimit" ->
+                                  Expect.equal (Table.rowCount answer.Table) 2 "the limit's two rows"
+                                  Expect.equal answer.TrimmedAt None "two rows asked, none cut"
+                              | Error(Unanswered.RowCapReached r), "earlyFoldSplit" ->
+                                  Expect.equal (r.MaxRows, r.Step, r.Verb) (3, 2, "limit") "the cap and the limit"
+                              | other, _ -> failtestf "%s: %A" label other
 
           testCase
               "Phase 94: filtered 1-day fact extract LEFT JOINing two grouped operands pushes key semi-joins before GROUP BY"
@@ -2526,3 +2550,352 @@ let writeTests =
               | Error e -> failtestf "%s" e
 
               Expect.isError (ReferenceDialect.append w Map.empty) "no such table" ]
+
+// ---- Phase 103: a step left over that reads across rows, over a row-capped statement (DECISIONS.md D36) ----
+
+/// The seven pipelines over a 1,000-row table inserted in shuffled order, under a declared `MaxRows`
+/// of 100: `cat = id % 3`, `k = id % 250`, `tag` one of two, `v = (id * 37) % 101 + 1`. Every pipeline
+/// starts with a filter that lowers and keeps 667 rows.
+module private RowCap =
+
+    let maxRows = 100
+
+    let col (id: string) (name: string) (ty: ColumnType) : ModelNode =
+        { Id = id
+          Kind = NodeKind.Column(ColumnSpec.create name (name.ToUpperInvariant()) ty "public")
+          Children = [] }
+
+    let model: ModelNode =
+        { Id = "m:rowcap"
+          Kind =
+            NodeKind.Model
+                { Name = "rowcap"
+                  Classifications = [ "public" ]
+                  Recordable = [ "public" ] }
+          Children =
+            [ { Id = "s:rowcap"
+                Kind = NodeKind.Source { Name = "rowcap"; Fingerprint = None }
+                Children =
+                  [ { Id = "t:events"
+                      Kind = NodeKind.Table { Name = "events"; Physical = "EVENTS" }
+                      Children =
+                        [ col "c:id" "id" IntType
+                          col "c:cat" "cat" IntType
+                          col "c:k" "k" IntType
+                          col "c:tag" "tag" StringType
+                          col "c:v" "v" IntType ] } ] }
+              { Id = "l:rowcap"
+                Kind =
+                  NodeKind.Limit
+                      { Name = "rowcap"
+                        MaxRows = maxRows
+                        MaxJoins = Some 0
+                        MaxGroupKeys = Some 2
+                        MinGroupSize = None
+                        TimeoutSeconds = Some 30 }
+                Children = [] } ] }
+
+    /// `ids` as the table's rows, in that order.
+    let tableOf (ids: int list) : Table =
+        { Schema =
+            [ Field.create "id" IntType
+              Field.create "cat" IntType
+              Field.create "k" IntType
+              Field.create "tag" StringType
+              Field.create "v" IntType ]
+          Columns =
+            [ Sample.column "id" IntType [ for i in ids -> Int i ]
+              Sample.column "cat" IntType [ for i in ids -> Int(i % 3) ]
+              Sample.column "k" IntType [ for i in ids -> Int(i % 250) ]
+              Sample.column "tag" StringType [ for i in ids -> Str(if i % 2 = 0 then "even" else "odd") ]
+              Sample.column "v" IntType [ for i in ids -> Int((i * 37) % 101 + 1) ] ] }
+
+    /// 1 to `n` in an order shuffled by a fixed seed.
+    let shuffled (n: int) : int list =
+        let a = [| 1..n |]
+        let rng = System.Random 103
+
+        for i in n - 1 .. -1 .. 1 do
+            let j = rng.Next(i + 1)
+            let t = a[i]
+            a[i] <- a[j]
+            a[j] <- t
+
+        List.ofArray a
+
+    let subject: Subject =
+        { Principal = "analyst"
+          Attributes = Map.empty
+          Grants =
+            [ { Classification = "public"
+                Level = GrantLevel.RowLevel } ] }
+
+    let kept = Filter(Binary(Ne, Col "cat", Lit(Int 0)))
+
+    let running: Transform =
+        Window
+            { PartitionBy = []
+              OrderBy = [ "id", Asc ]
+              Fn = CumulSum
+              Of = "v"
+              As = "run" }
+
+    let page (n: int) = Limit(Slot.Lit n, Slot.Lit 0)
+
+    /// The seven cases: id, pipeline, and whether the split leaves a step that reads across rows.
+    let cases: (string * Transform list * bool) list =
+        [ "1 sort, running sum, limit", [ kept; Sort [ Slot.Lit "id", Asc ]; running; page 10 ], true
+          "2 running sum, sort, limit", [ kept; running; Sort [ Slot.Lit "id", Asc ]; page 10 ], true
+          "2b running sum, sort descending, limit", [ kept; running; Sort [ Slot.Lit "id", Desc ]; page 10 ], true
+          "3 project, distinct, limit", [ kept; Project [ "k", "k" ]; Distinct; page 100 ], true
+          "3b project, distinct, sort, limit",
+          [ kept; Project [ "k", "k" ]; Distinct; Sort [ Slot.Lit "k", Asc ]; page 20 ],
+          true
+          "4 control: sort, limit", [ kept; Sort [ Slot.Lit "id", Asc ]; page 10 ], false
+          "5 pivot, limit",
+          [ kept
+            Pivot
+                { Index = [ "cat" ]
+                  On = "tag"
+                  Values = "v"
+                  Agg = Sum }
+            page 10 ],
+          true ]
+
+    let admitted (pipeline: Transform list) =
+        match Policy.admit model subject (Ref "events") pipeline with
+        | Ok a -> a
+        | Error r -> failtestf "admit: %s" (Policy.describe r)
+
+    let reference (table: Table) (pipeline: Transform list) =
+        PlacementLaws.reference
+            { Model = model
+              Source = Ref "events"
+              Pipeline = pipeline
+              Operands = []
+              Bindings = Bindings.none
+              Tables = Map.ofList [ "events", table ] }
+
+    let physical (table: Table) =
+        PlacementLaws.physicalTables model (Map.ofList [ "events", table ])
+
+    let lowered (dialect: Dialect) (pipeline: Transform list) =
+        match FoldSplit.lower (admitted pipeline) dialect Bindings.none with
+        | Ok l -> l
+        | Error r -> failtestf "lower: %s" (Refusal.describe r)
+
+    let rows (l: Lowered) (table: Table) =
+        match ReferenceDialect.execute l.Statement (physical table) with
+        | Ok rows -> rows
+        | Error e -> failtestf "execute: %A" e
+
+    let unresolved (n: string) : Result<Table, EvalError> = Error(UnresolvedSource n)
+
+    /// The read through `FoldSplit.answer`, over the reference engine.
+    let answer (table: Table) (pipeline: Transform list) =
+        let l = lowered d pipeline
+        l, FoldSplit.answer l unresolved Bindings.none (rows l table)
+
+    /// The bound limit parameter of a statement that ends in a page.
+    let limitOf (l: Lowered) =
+        match l.Statement.Form with
+        | Relation.Ordered(_, _, at, _) -> l.Statement.Parameters[at].Value
+        | other -> failtestf "no page: %A" other
+
+    let ofTag (tag: string) =
+        Filter(Binary(Eq, ApplyFn(Lower, [ Col "tag" ]), Lit(Str tag)))
+
+    let bagOf (t: Table) =
+        [ for i in 0 .. Table.rowCount t - 1 -> t.Columns |> List.map (Column.cell i) ]
+        |> List.countBy id
+        |> Map.ofList
+
+    /// Every row of `a` is a row of `b`, as often or less.
+    let within (a: Table) (b: Table) =
+        let b = bagOf b
+
+        bagOf a
+        |> Map.forall (fun row n -> Map.tryFind row b |> Option.exists (fun m -> n <= m))
+
+[<Tests>]
+let rowCapTests =
+    let table = RowCap.tableOf (RowCap.shuffled 1000)
+
+    let expectedRefusals =
+        Map.ofList
+            [ "1 sort, running sum, limit", (2, "sort")
+              "2 running sum, sort, limit", (2, "window")
+              "2b running sum, sort descending, limit", (2, "window")
+              "3 project, distinct, limit", (4, "distinct")
+              "3b project, distinct, sort, limit", (4, "distinct")
+              "5 pivot, limit", (3, "pivot") ]
+
+    testList
+        "a row-capped statement with steps left over (Phase 103)"
+        [ testCase "each pipeline whose suffix reads across a cut result is refused, naming the cap and the step"
+          <| fun _ ->
+              for id, pipeline, across in RowCap.cases do
+                  let l, answered = RowCap.answer table pipeline
+
+                  match answered, Map.tryFind id expectedRefusals with
+                  | Error(Unanswered.RowCapReached r), Some(step, verb) ->
+                      Expect.isTrue across id
+
+                      Expect.equal
+                          (r.MaxRows, r.Step, r.Verb)
+                          (RowCap.maxRows, step, verb)
+                          (id + ": the cap, and the first step that reads across rows")
+
+                      Expect.equal (FoldSplit.acrossRows l) (Some(step, verb)) (id + ": known before the rows are read")
+
+                      Expect.stringContains
+                          (RowCapReached.describe r)
+                          "raise the declared row limit"
+                          (id + ": the remedies")
+                  | Ok a, None ->
+                      // the control: nothing left after the split, so nothing was cut
+                      Expect.isFalse across id
+                      Expect.equal a.TrimmedAt None id
+
+                      Expect.isTrue
+                          (Kit.agrees false (Ok a.Table) (RowCap.reference table pipeline))
+                          (id + ": agrees with the reference over the whole table")
+                  | other, _ -> failtestf "%s: %A" id other
+
+          testCase "the reader that does not know of the cut refuses the cut result, rather than handing it back"
+          <| fun _ ->
+              for id, pipeline, across in RowCap.cases do
+                  if across then
+                      let l = RowCap.lowered d pipeline
+                      let rows = RowCap.rows l table
+                      Expect.equal (List.length rows) (RowCap.maxRows + 1) (id + ": the sentinel row came back")
+                      Expect.isError (Statement.toTable l.Statement rows) (id + ": toTable refuses a cut result")
+
+          testCase "the sentinel: one row past the cap with steps left, and the statement unchanged with nothing left"
+          <| fun _ ->
+              let _, case1, _ = RowCap.cases |> List.head
+
+              for dialect in [ d; SqlServer.dialect; PostgreSql.dialect; DuckDb.dialect ] do
+                  let l = RowCap.lowered dialect case1
+                  Expect.equal l.Statement.RowCap (Some RowCap.maxRows) (dialect.Name + ": the cap is stated")
+                  Expect.equal (RowCap.limitOf l) (Int(RowCap.maxRows + 1)) (dialect.Name + ": the sentinel")
+
+                  Expect.equal
+                      (PlacementLaws.requestTextIn dialect RowCap.model l.Statement)
+                      None
+                      (dialect.Name + ": the widened limit is a parameter, never text")
+
+              // Nothing left after the split: the statement is what it was before Phase 103.
+              let control =
+                  RowCap.lowered d [ RowCap.kept; Sort [ Slot.Lit "id", Asc ]; RowCap.page 10 ]
+
+              Expect.equal control.Statement.RowCap None "nothing left, no cap stated"
+              Expect.isEmpty control.Suffix "nothing left"
+
+              Expect.equal
+                  control.Statement.Text
+                  ("SELECT \"c1\", \"c2\", \"c3\", \"c4\", \"c5\" FROM (SELECT \"c1\", \"c2\", \"c3\", \"c4\", \"c5\" FROM "
+                   + "(SELECT \"ID\" AS \"c1\", \"CAT\" AS \"c2\", \"K\" AS \"c3\", \"TAG\" AS \"c4\", \"V\" AS \"c5\" FROM \"EVENTS\") AS \"t2\" "
+                   + "WHERE (\"c2\" <> @p0)) AS \"t1\" ORDER BY CASE WHEN \"c1\" IS NULL THEN 1 ELSE 0 END, \"c1\" ASC LIMIT @p1 OFFSET @p2")
+                  "the statement's text, as before Phase 103"
+
+              Expect.equal
+                  (control.Statement.Parameters |> List.map _.Value)
+                  [ Int 0; Int 10; Int 0 ]
+                  "its values, as before Phase 103"
+
+          testCase "at the cap exactly the read is answered, one row past it is refused, and within it agrees"
+          <| fun _ ->
+              let read (keep: int) =
+                  let pipeline =
+                      [ Filter(Binary(Le, Col "id", Lit(Int keep)))
+                        Sort [ Slot.Lit "id", Asc ]
+                        RowCap.running
+                        RowCap.page 10 ]
+
+                  pipeline, snd (RowCap.answer table pipeline)
+
+              for keep in [ 90; RowCap.maxRows ] do
+                  match read keep with
+                  | pipeline, Ok a ->
+                      Expect.equal a.TrimmedAt None (sprintf "%d rows: nothing cut" keep)
+
+                      Expect.isTrue
+                          (Kit.agrees true (Ok a.Table) (RowCap.reference table pipeline))
+                          (sprintf "%d rows: the reference's answer" keep)
+                  | _, other -> failtestf "%d rows: %A" keep other
+
+              match read (RowCap.maxRows + 1) with
+              | _, Error(Unanswered.RowCapReached r) ->
+                  Expect.equal (r.MaxRows, r.Step, r.Verb) (RowCap.maxRows, 2, "sort") "one row past the cap"
+              | _, other -> failtestf "one row past the cap: %A" other
+
+          testCase "a suffix that works row by row up to a closing limit is read from the rows kept, at the cap"
+          <| fun _ ->
+              let pipeline =
+                  [ RowCap.kept
+                    RowCap.ofTag "even"
+                    Derive("w", Binary(Mul, Col "v", Lit(Int 2)))
+                    RowCap.page 10
+                    Project [ "id", "id"; "w", "w" ] ]
+
+              let l, answered = RowCap.answer table pipeline
+              Expect.equal (FoldSplit.acrossRows l) None "no step reads across rows"
+
+              match answered with
+              | Ok a ->
+                  Expect.equal a.TrimmedAt (Some RowCap.maxRows) "read from the first 100 rows"
+                  Expect.equal (Table.rowCount a.Table) 10 "the limit, filled"
+
+                  match RowCap.reference table (List.filter (fun t -> t <> RowCap.page 10) pipeline) with
+                  | Ok whole -> Expect.isTrue (RowCap.within a.Table whole) "every row one the whole read keeps"
+                  | Error e -> failtestf "%A" e
+              | other -> failtestf "%A" other
+
+          testCase "a closing limit the rows kept cannot fill, and a step after it that reads across rows, refuse"
+          <| fun _ ->
+              let short = [ RowCap.kept; RowCap.ofTag "even"; RowCap.page 80 ]
+
+              match RowCap.answer table short with
+              | l, Error(Unanswered.RowCapReached r) ->
+                  Expect.equal (FoldSplit.acrossRows l) None "statically, nothing reads across rows"
+                  Expect.equal (r.MaxRows, r.Step, r.Verb) (RowCap.maxRows, 3, "limit") "the limit, short"
+              | _, other -> failtestf "short: %A" other
+
+              let sortedAfter =
+                  [ RowCap.kept
+                    RowCap.ofTag "even"
+                    RowCap.page 10
+                    Sort [ Slot.Lit "id", Asc ] ]
+
+              match RowCap.answer table sortedAfter with
+              | _, Error(Unanswered.RowCapReached r) ->
+                  Expect.equal (r.Step, r.Verb) (4, "sort") "a sort after the closing limit"
+              | _, other -> failtestf "sort after: %A" other
+
+          testCase "at Int32.MaxValue the sentinel cannot be asked for, so the cap read is one less"
+          <| fun _ ->
+              let wide =
+                  { RowCap.model with
+                      Children =
+                          RowCap.model.Children
+                          |> List.map (fun n ->
+                              match n.Kind with
+                              | NodeKind.Limit l ->
+                                  { n with
+                                      Kind =
+                                          NodeKind.Limit
+                                              { l with
+                                                  MaxRows = System.Int32.MaxValue } }
+                              | _ -> n) }
+
+              let _, case1, _ = RowCap.cases |> List.head
+
+              match Policy.admit wide RowCap.subject (Ref "events") case1 with
+              | Error r -> failtestf "admit: %s" (Policy.describe r)
+              | Ok a ->
+                  match FoldSplit.lower a d Bindings.none with
+                  | Error r -> failtestf "lower: %s" (Refusal.describe r)
+                  | Ok l ->
+                      Expect.equal l.Statement.RowCap (Some(System.Int32.MaxValue - 1)) "one less"
+                      Expect.equal (RowCap.limitOf l) (Int System.Int32.MaxValue) "no overflow" ]

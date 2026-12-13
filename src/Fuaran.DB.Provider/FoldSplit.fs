@@ -55,6 +55,29 @@ type Lowered =
         Operands: Operand list
     }
 
+/// A read's answer (`FoldSplit.answer`, DECISIONS.md D36): the table, and whether the statement's rows
+/// were cut at the admitted `MaxRows` and trimmed to it before the steps after the split ran over them.
+type Answer =
+    {
+        /// The answer.
+        Table: Table
+        /// `Some MaxRows` when the statement returned more rows than its cap and the answer was read
+        /// from the first `MaxRows` of them: every step after the split works row by row up to a
+        /// closing limit the rows kept could fill, so the answer is one the whole result also gives.
+        /// `None` when no row was cut.
+        TrimmedAt: int option
+    }
+
+/// Why a statement's rows give no answer.
+[<RequireQualifiedAccess>]
+type Unanswered =
+    /// The rows are not the statement's shape, or a cell is not its column's type.
+    | Unreadable of ColumnError
+    /// The rows were cut at the admitted `MaxRows`, and a step after the split reads across them.
+    | RowCapReached of RowCapReached
+    /// The steps after the split refused, in the reference evaluator.
+    | Evaluation of EvalError
+
 /// Bindings with nothing bound.
 [<RequireQualifiedAccess>]
 module Bindings =
@@ -112,22 +135,34 @@ module FoldSplit =
                     | Some dup -> Error(Refusal.RepeatedName(0, dup))
                     | None -> Ok(node, spec)
 
-    /// Enforce an admitted `MaxRows` ceiling at the SQL boundary (DECISIONS.md D27):
-    /// - If the form already ends in `Relation.Ordered`, clamp its bound limit parameter to `<= cap`.
-    /// - Otherwise (`UnorderedLimit`, early `FoldSplit`, or any uncapped prefix), wrap the form in an
-    ///   unordered `Relation.Ordered(form, [], capOrd, zeroOrd)` so SQL never streams more than `MaxRows`
-    ///   rows across the wire. When the sole remaining suffix step is a literal `Limit(n, offset)`, cap at
-    ///   `min cap (max 0 n + max 0 offset)` so both the ceiling and offset+count semantics hold.
+    /// Enforce an admitted `MaxRows` ceiling at the SQL boundary (DECISIONS.md D27, D36), answering
+    /// the statement's form and its `RowCap`.
+    /// - With nothing left after the split, the statement is capped at `MaxRows` exactly, and its rows
+    ///   are the answer: the policy's bounding limit (at most `MaxRows`) lowered, so no row is cut.
+    /// - With steps left, the statement asks for ONE row more than the cap (the sentinel), and its
+    ///   `RowCap` is the cap: a result longer than `RowCap` was cut, and `answer` reads it as such.
+    /// In both, a form that already ends in `Relation.Ordered` has its bound limit clamped to the
+    /// statement's limit; any other form is wrapped in an unordered `Relation.Ordered(form, [], at,
+    /// at + 1)`. When the sole remaining suffix step is a literal `Limit(n, offset)`, the wrap asks for
+    /// no more than `max 0 n + max 0 offset` rows. At `Int32.MaxValue` the sentinel cannot be asked for,
+    /// so the cap read is one less: a result of exactly `Int32.MaxValue` rows reads as cut.
     let private enforceMaxRows
         (dialect: Dialect)
         (maxRows: int option)
         (suffix: Transform list)
         (built: Built)
-        : Result<Built, Refusal> =
+        : Result<Built * int option, Refusal> =
         match maxRows with
-        | None -> Ok built
+        | None -> Ok(built, None)
         | Some rawCap ->
             let cap = max 0 rawCap
+
+            let rowCap, asked =
+                if List.isEmpty suffix then
+                    None, cap
+                else
+                    let rowCap = min cap (System.Int32.MaxValue - 1)
+                    Some rowCap, rowCap + 1
 
             match built.Relation with
             | Relation.Ordered(_, _, limitOrd, _) ->
@@ -136,12 +171,12 @@ module FoldSplit =
                     |> List.mapi (fun i (cell, ty) ->
                         if i = limitOrd then
                             match cell with
-                            | Int n when n > cap -> Int cap, ty
+                            | Int n when n > asked -> Int asked, ty
                             | _ -> cell, ty
                         else
                             cell, ty)
 
-                Ok { built with Params = clampedParams }
+                Ok({ built with Params = clampedParams }, rowCap)
             | _ ->
                 match dialect.Refuses(Construct.Parameter IntType) with
                 | Some why -> Error(Refusal.DialectRefuses(0, Construct.Parameter IntType, why))
@@ -150,15 +185,17 @@ module FoldSplit =
                         match suffix with
                         | [ Limit(Slot.Lit n, Slot.Lit offset) ] ->
                             let need = int64 (max 0 n) + int64 (max 0 offset)
-                            int (min (int64 cap) need)
-                        | _ -> cap
+                            int (min (int64 asked) need)
+                        | _ -> asked
 
                     let at = List.length built.Params
 
-                    Ok
+                    Ok(
                         { built with
                             Relation = Relation.Ordered(built.Relation, [], at, at + 1)
-                            Params = built.Params @ [ Int sqlCap, IntType; Int 0, IntType ] }
+                            Params = built.Params @ [ Int sqlCap, IntType; Int 0, IntType ] },
+                        rowCap
+                    )
 
     let private lowerCore
         (model: ModelNode)
@@ -207,7 +244,7 @@ module FoldSplit =
             let suffix = List.skip lowered report.Planned
 
             enforceMaxRows dialect maxRows suffix built
-            |> Result.map (fun capped ->
+            |> Result.map (fun (capped, rowCap) ->
                 let form = capped.Relation
 
                 { Statement =
@@ -222,7 +259,8 @@ module FoldSplit =
                               DialectType = ParameterTypes.forValue dialect ty value })
                       Columns = Relation.outputs form
                       Form = form
-                      TimeoutSeconds = timeoutSeconds }
+                      TimeoutSeconds = timeoutSeconds
+                      RowCap = rowCap }
                   Suffix = suffix
                   Split =
                     { Plan = report
@@ -399,3 +437,148 @@ module FoldSplit =
             bindings.Params
             lowered.Suffix
             result
+
+    let private rowLocal (t: Transform) =
+        match t with
+        | Filter _
+        | Project _
+        | Derive _
+        | Define _ -> true
+        | _ -> false
+
+    let private oneToOne (t: Transform) =
+        match t with
+        | Project _
+        | Derive _
+        | Define _ -> true
+        | _ -> false
+
+    /// The suffix read over rows cut at `cap`: the steps before its closing limit, the limit and the
+    /// steps after it, how many rows the first must leave for the limit to be filled, and the step a
+    /// shortfall names;
+    /// or the first step (from 1, in the planned pipeline, and its verb) that reads across rows. Before
+    /// the closing limit only steps that work row by row may run (a filter, a projection, a derive, a
+    /// definition); after it, only steps that keep every row. With no closing limit, every row kept
+    /// must survive the filters.
+    let private overCut
+        (lowered: int)
+        (suffix: Transform list)
+        (cap: int)
+        : Result<Transform list * Transform list * int * (int * string), int * string> =
+        let at i = lowered + i + 1
+        let steps = List.indexed suffix
+
+        let closing =
+            steps
+            |> List.tryFind (fun (_, t) ->
+                match t with
+                | Limit _ -> true
+                | _ -> false)
+
+        let before, after =
+            match closing with
+            | Some(i, _) -> List.take i steps, List.skip (i + 1) steps
+            | None -> steps, []
+
+        let firstOf (ok: Transform -> bool) (xs: (int * Transform) list) =
+            xs
+            |> List.tryFind (fun (_, t) -> not (ok t))
+            |> Option.map (fun (i, t) -> at i, verb t)
+
+        match firstOf rowLocal before, firstOf oneToOne after, closing with
+        | Some across, _, _
+        | None, Some across, _ -> Error across
+        | None, None, Some(i, Limit(Slot.Lit n, Slot.Lit offset)) ->
+            let need = min (int64 cap + 1L) (int64 (max 0 n) + int64 (max 0 offset))
+            Ok(List.map snd before, List.map snd (List.skip i steps), int need, (at i, "limit"))
+        | None, None, Some(i, t) -> Error(at i, verb t)
+        | None, None, None ->
+            let short =
+                firstOf oneToOne before |> Option.defaultValue (at 0, verb (List.head suffix))
+
+            Ok(List.map snd before, [], cap, short)
+
+    /// The first step left after the split that would read across the statement's rows were they cut at
+    /// its `RowCap` (from 1, in the planned pipeline, and its verb), or `None` when the steps left work
+    /// row by row up to a closing limit, or nothing is left. Whether the rows kept fill that limit is
+    /// known only once the rows are read (`answer`).
+    let acrossRows (lowered: Lowered) : (int * string) option =
+        match lowered.Statement.RowCap with
+        | Some cap when not (List.isEmpty lowered.Suffix) ->
+            match overCut lowered.Split.Lowered lowered.Suffix cap with
+            | Error across -> Some across
+            | Ok _ -> None
+        | _ -> None
+
+    /// `answer` over a split as recorded: the statement's `RowCap`, how many planned steps it carries, the
+    /// steps left, a reader of its rows that does not itself refuse a cut result, and a runner of steps
+    /// in the reference evaluator. What a replay from a record calls, where no `Lowered` exists.
+    let answerWith
+        (rowCap: int option)
+        (lowered: int)
+        (suffix: Transform list)
+        (read: Cell list list -> Result<Table, ColumnError>)
+        (run: Transform list -> Table -> Result<Table, EvalError>)
+        (rows: Cell list list)
+        : Result<Answer, Unanswered> =
+        let run steps table =
+            run steps table |> Result.mapError Unanswered.Evaluation
+
+        match rowCap with
+        | Some cap when List.length rows > cap && not (List.isEmpty suffix) ->
+            let refused (step, verb) =
+                Error(
+                    Unanswered.RowCapReached
+                        { MaxRows = cap
+                          Step = step
+                          Verb = verb }
+                )
+
+            match overCut lowered suffix cap with
+            | Error across -> refused across
+            | Ok(before, after, need, short) ->
+                read (List.truncate cap rows)
+                |> Result.mapError Unanswered.Unreadable
+                |> Result.bind (run before)
+                |> Result.bind (fun t ->
+                    if Table.rowCount t < need then
+                        refused short
+                    else
+                        run after t)
+                |> Result.map (fun t -> { Table = t; TrimmedAt = Some cap })
+        | Some cap when List.length rows > cap ->
+            Error(
+                Unanswered.Unreadable(
+                    ColumnError.MalformedShape(
+                        sprintf "the statement returned more than its %d-row cap with no step left to read them" cap
+                    )
+                )
+            )
+        | _ ->
+            read rows
+            |> Result.mapError Unanswered.Unreadable
+            |> Result.bind (run suffix)
+            |> Result.map (fun t -> { Table = t; TrimmedAt = None })
+
+    /// Read the statement's rows and run the steps left after the split over them: the one way to read a
+    /// statement whose rows may have been cut at the admitted `MaxRows` (DECISIONS.md D36). When the
+    /// statement returned no more than its `RowCap`, this is `Statement.toTable` then `finish`. When it
+    /// returned more, its rows were cut: the first `MaxRows` are kept, and the answer is given only when
+    /// every step left works row by row up to a closing limit those rows fill (`TrimmedAt`); otherwise it
+    /// is `Unanswered.RowCapReached`, naming the cap and the first step that reads across rows. No answer
+    /// is read from more than `MaxRows` rows of a cut result, and none across one.
+    let answer
+        (lowered: Lowered)
+        (resolve: string -> Result<Table, EvalError>)
+        (bindings: Bindings)
+        (rows: Cell list list)
+        : Result<Answer, Unanswered> =
+        let statement = lowered.Statement
+
+        answerWith
+            statement.RowCap
+            lowered.Split.Lowered
+            lowered.Suffix
+            (Statement.toTable { statement with RowCap = None })
+            (DataFrame.evalPipelineWithInEnv (Operand.resolver bindings.Params lowered.Operands resolve) bindings.Params)
+            rows

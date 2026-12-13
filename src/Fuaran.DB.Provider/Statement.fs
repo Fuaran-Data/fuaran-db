@@ -195,6 +195,10 @@ type Statement =
         /// (DECISIONS.md D5). `Some` on every statement `FoldSplit.lower` answers; `None` only
         /// from the placement laws, which certify where the split falls and admit nothing.
         TimeoutSeconds: int option
+        /// The admitted `MaxRows` when steps are left to run over this statement's result: the
+        /// statement asks for one row more, so a result longer than this was cut (DECISIONS.md D36).
+        /// `None` when nothing is left after the split, or no cap was admitted.
+        RowCap: int option
     }
 
 /// Reading a relation and a statement.
@@ -304,18 +308,29 @@ module Statement =
 
     /// The statement's rows as a table in the pipeline's names, read POSITIONALLY: the i-th cell of
     /// every row is the i-th column. A row of another width, or a cell its column's type does not
-    /// admit, is refused by name rather than read.
+    /// admit, is refused by name rather than read. So is a result longer than the statement's
+    /// `RowCap`: those rows were cut, and only `FoldSplit.answer` reads a cut result (DECISIONS.md
+    /// D36), so no reader hands back more than `MaxRows` rows.
     let toTable (s: Statement) (rows: Cell list list) : Result<Table, ColumnError> =
         let width = List.length s.Columns
+        let cut = s.RowCap |> Option.filter (fun cap -> List.length rows > cap)
 
-        match rows |> List.indexed |> List.tryFind (fun (_, r) -> List.length r <> width) with
-        | Some(i, r) ->
+        match cut, rows |> List.indexed |> List.tryFind (fun (_, r) -> List.length r <> width) with
+        | Some cap, _ ->
+            Error(
+                ColumnError.MalformedShape(
+                    sprintf
+                        "the statement returned more than its %d-row cap, so its rows were cut; FoldSplit.answer reads a cut result"
+                        cap
+                )
+            )
+        | None, Some(i, r) ->
             Error(
                 ColumnError.MalformedShape(
                     sprintf "result row %d carries %d cell(s); the statement selects %d" i (List.length r) width
                 )
             )
-        | None ->
+        | None, None ->
             let columns =
                 s.Columns
                 |> List.mapi (fun j o -> Column.ofCells o.Name o.Type (rows |> List.map (fun r -> List.item j r)))

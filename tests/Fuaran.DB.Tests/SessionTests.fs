@@ -2636,7 +2636,8 @@ let corpusRejects () : (string * string * string * string option * string) list 
                     Parameters = [ "@p0", StringType ]
                     Columns = [ Field.create "email" StringType ]
                     TimeoutSeconds = Some 30
-                    CaptureKey = None },
+                    CaptureKey = None
+                    RowCap = None },
                   "t"
               )
               SessionOp.ValuesRecorded("q", [ "@p0", Str "x" ]) ]
