@@ -270,6 +270,28 @@ let private agg (name: string) (fn: AggFn) (over: string) : Agg =
 
 let private onDept = [ "dept", "dept" ]
 
+/// An expression exactly `depth` levels deep: `Not` around one comparison (two levels) (D35).
+let private nested (depth: int) : ColExpr =
+    let rec go d =
+        if d <= 2 then
+            Binary(Eq, Col "region", str "north")
+        else
+            Not(go (d - 1))
+
+    go depth
+
+/// `levels` additions, each naming the one below it twice: built in `levels` steps, 2^`levels` paths
+/// to walk for anything that does not stop (D35).
+let private sharedDag (levels: int) : ColExpr =
+    let rec go n =
+        if n = 0 then
+            Col "staff_id"
+        else
+            let below = go (n - 1)
+            Binary(Add, below, below)
+
+    go levels
+
 /// The templates a pipeline is drawn from, over `staff`, each with what it is there to reach; `n`
 /// is the drawn page size.
 let private templates (n: int) : (string * Transform list) list =
@@ -388,6 +410,17 @@ let private sample (seed: int) (count: int) : Case list =
             Model = m
             Subject = subject
             Pipeline = pipeline } ]
+    // Past the draw, so the draw every other count was certified on is unchanged: an expression one
+    // level past the ceiling, for each subject, which the laws hold to as to any other case (D35).
+    @ [ for subject in subjects ->
+            { Label = "an expression nested past the ceiling"
+              Variant = "full"
+              Model = model
+              Subject = subject
+              Pipeline =
+                [ Filter(nested (ExprBounds.maxDepth + 1))
+                  Project [ "staff_id", "staff_id" ]
+                  page 5 ] } ]
 
 let private admitCase (c: Case) =
     Policy.admit c.Model c.Subject (Ref "staff") c.Pipeline
@@ -427,7 +460,9 @@ let private laws (tamper: Admitted -> Transform list) (seed: int) (count: int) :
 
     let note (slot: string option) (text: string) = if slot.IsNone then Some text else slot
 
-    sample seed count
+    let cases = sample seed count
+
+    cases
     |> List.iteri (fun i c ->
         let at =
             sprintf "seed=%d iter=%d (%s, %s, %s)" seed i c.Label c.Variant c.Subject.Principal
@@ -523,7 +558,7 @@ let private laws (tamper: Admitted -> Transform list) (seed: int) (count: int) :
              | _ -> 0))
 
     let law name (slot: string option) =
-        LawResult.subject "PolicyLaws" name count slot
+        LawResult.subject "PolicyLaws" name (List.length cases) slot
 
     [ law "admission is total: it never throws" total
       law "admission is pure: admitting twice answers the same verdict" pure'
@@ -2502,6 +2537,179 @@ let tests =
 
                   Expect.equal (Table.rowCount qr.Rows) 2 "eng (5 rows) and ops (3 rows) pass floor 3 in north"
               | other -> failtestf "end-to-end template dispatch failed: %A" other ]
+
+// ── Phase 98: expression bounds at admission (DECISIONS.md D35) ──
+
+/// `f`'s answer, failing the test when it has none within ten seconds: a walk that does not stop is a
+/// red test, never a hung run.
+let private inBoundedTime (what: string) (f: unit -> 'a) : 'a =
+    let clock = Diagnostics.Stopwatch.StartNew()
+    let run = Threading.Tasks.Task.Run(fun () -> f ())
+
+    if not (run.Wait(TimeSpan.FromSeconds 10.0)) then
+        failtestf "%s gave no answer within 10 s" what
+
+    Expect.isLessThan clock.ElapsedMilliseconds 5000L (sprintf "%s answers in milliseconds" what)
+    run.Result
+
+let private tooLarge (site: ExprSite) (bound: ExprBound) (verdict: Result<'a, PolicyRefusal>) (what: string) =
+    match verdict with
+    | Error(PolicyRefusal.ExpressionTooLarge(s, b)) ->
+        Expect.equal (s, b) (site, bound) (sprintf "%s: the site and the ceiling crossed" what)
+    | Error other -> failtestf "%s: refused by another rule first: %s" what (Policy.describe other)
+    | Ok _ -> failtestf "%s: admitted" what
+
+/// The model with every row policy of `table` replaced by `predicate`.
+let private policedBy (table: string) (predicate: ColExpr) : ModelNode =
+    Sample.replace
+        (sprintf "t:%s" table)
+        (fun t ->
+            { t with
+                Children =
+                    t.Children
+                    |> List.map (fun c ->
+                        match c.Kind with
+                        | NodeKind.RowPolicy p ->
+                            { c with
+                                Kind = NodeKind.RowPolicy { p with Predicate = predicate } }
+                        | NodeKind.Model _
+                        | NodeKind.Source _
+                        | NodeKind.Table _
+                        | NodeKind.Column _
+                        | NodeKind.Join _
+                        | NodeKind.Measure _
+                        | NodeKind.Limit _ -> c) })
+        model
+
+let private nodesCrossed = ExprBound.Nodes ExprBounds.maxNodes
+
+[<Tests>]
+let exprBoundTests =
+    testList
+        "policy expression bounds (D35)"
+        [ testCase "admission holds an expression to the SQL lowering's own two ceilings"
+          <| fun _ ->
+              Expect.equal ExprBounds.maxDepth Lowering.maxExprDepth "one nesting ceiling"
+              Expect.equal ExprBounds.maxNodes Lowering.maxExprNodes "one node ceiling"
+
+          testCase "a depth-40 shared-reference DAG is refused at the node ceiling, in milliseconds"
+          <| fun _ ->
+              let verdict =
+                  inBoundedTime "admitting a DAG of 2^40 paths" (fun () ->
+                      Policy.admit model hr (Ref "staff") [ Derive("x", sharedDag 40); Project [ "x", "x" ]; page 5 ])
+
+              tooLarge (ExprSite.Step 1) nodesCrossed verdict "the derive"
+
+          testCase "a chain one level past the nesting ceiling is refused; one at it is admitted and lowers"
+          <| fun _ ->
+              let over =
+                  inBoundedTime "admitting a 65-level chain" (fun () ->
+                      admit analyst [ Filter(nested 65); Project [ "staff_id", "staff_id" ]; page 5 ])
+
+              tooLarge (ExprSite.Step 1) (ExprBound.Depth ExprBounds.maxDepth) over "65 levels"
+
+              let at =
+                  admitted analyst [ Filter(nested 64); Project [ "staff_id", "staff_id" ]; page 5 ]
+
+              match FoldSplit.lower at ReferenceDialect.dialect Bindings.none with
+              | Ok _ -> ()
+              | Error r -> failtestf "64 levels admitted but not lowered: %s" (Refusal.describe r)
+
+          testCase
+              "every expression a step carries is bounded: a fit's terms, a clustering's features, a definition's body"
+          <| fun _ ->
+              let bomb = sharedDag 40
+
+              let steps =
+                  [ "a fit term", Fit(FitSpec.ols "salary" [ "t", bomb ])
+                    "a clustering feature", KMeans(KMeansSpec.create [ "f", bomb ] 2 7L)
+                    "a definition's body", Define({ Name = "f"; Params = []; Body = bomb }: FnDef) ]
+
+              for what, step in steps do
+                  tooLarge
+                      (ExprSite.Step 2)
+                      nodesCrossed
+                      (inBoundedTime what (fun () -> admit hr [ page 5; step; page 5 ]))
+                      what
+
+          testCase "a grouped operand's expression past the ceiling is refused at the join that brings it in"
+          <| fun _ ->
+              let bombed =
+                  { payroll with
+                      Name = "bombed"
+                      Pipeline = Filter(Binary(Gt, sharedDag 40, Lit(Int 0))) :: payroll.Pipeline }
+
+              let verdict =
+                  inBoundedTime "admitting a join to a bombed operand" (fun () ->
+                      Policy.admitWithMode
+                          AdmitMode.RegisteredTemplate
+                          model
+                          hr
+                          [ bombed ]
+                          (Ref "depts")
+                          [ Project [ "dept", "dept"; "region", "region" ]
+                            Join(Ref "bombed", onDept, Inner)
+                            keyedTail.Head
+                            page 5 ])
+
+              tooLarge (ExprSite.Step 2) nodesCrossed verdict "the operand"
+
+          testCase "a row policy's predicate past the ceiling is refused, at the source and after a join"
+          <| fun _ ->
+              let bomb = Binary(And, inRegion, Binary(Gt, sharedDag 40, Lit(Int 0)))
+
+              let atSource =
+                  inBoundedTime "admitting over a bombed source policy" (fun () ->
+                      Policy.admit
+                          (policedBy "staff" bomb)
+                          hr
+                          (Ref "staff")
+                          [ Project [ "staff_id", "staff_id" ]; page 5 ])
+
+              tooLarge (ExprSite.RowPolicy("staff", "own region")) nodesCrossed atSource "the source's policy"
+
+              let afterJoin =
+                  inBoundedTime "admitting over a bombed joined policy" (fun () ->
+                      Policy.admit
+                          (policedBy "depts" bomb)
+                          hr
+                          (Ref "staff")
+                          [ Join(Ref "depts", onDept, Inner); Project [ "staff_id", "staff_id" ]; page 5 ])
+
+              tooLarge (ExprSite.RowPolicy("depts", "department region")) nodesCrossed afterJoin "the joined policy"
+
+          testCase "the column validator holds the same bounds"
+          <| fun _ ->
+              let verdict =
+                  inBoundedTime "authorising a DAG of 2^40 paths" (fun () ->
+                      Policy.columns model hr (Ref "staff") [ Derive("x", sharedDag 40); page 5 ])
+
+              tooLarge (ExprSite.Step 1) nodesCrossed verdict "the column grants"
+
+          testCase "the walk stops a chain of 100000 levels at the ceiling without a deep stack"
+          <| fun _ ->
+              let mutable chain = Col "staff_id"
+
+              for _ in 1..100_000 do
+                  chain <- Not chain
+
+              Expect.equal (ExprBounds.check chain) (Error(ExprBound.Depth ExprBounds.maxDepth)) "the depth crossed"
+              Expect.equal (ExprBounds.check (sharedDag 60)) (Error nodesCrossed) "the nodes crossed"
+              Expect.equal (ExprBounds.check (nested 64)) (Ok()) "at the ceiling"
+
+          testCase "the refusal names its rule, the ceiling and a rewrite"
+          <| fun _ ->
+              let r =
+                  refused analyst [ Filter(nested 65); Project [ "staff_id", "staff_id" ]; page 5 ]
+
+              let said = Policy.describe r
+              Expect.stringContains said "DB-EXPR-BOUND" "names the rule"
+              Expect.stringContains said "deeper than 64 levels" "names the ceiling"
+              Expect.contains Policy.codes (Policy.code r) "a listed code"
+
+              match (Policy.remedyPayload r).Action with
+              | RemedyAction.RewritePipeline _ -> ()
+              | other -> failtestf "remedied as %A" other ]
 
 // ── Phase 74: F* PolicyNoninterference differential (Proofs.Oracle) & claims ladder (Proofs.Ladder) ──
 

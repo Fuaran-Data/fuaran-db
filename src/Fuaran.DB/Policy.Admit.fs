@@ -92,10 +92,35 @@ module internal PolicyAdmit =
             (Ok [])
         |> Result.map List.rev
 
-    /// The column authorisation, the first half of admission: grants held, the pipeline against the
-    /// model, then the column grants step by step and the result. `Ok` carries the source table, every
-    /// column admitted with its level, the grouping steps that need a floor, and the grouped operands
-    /// the pipeline joins.
+    /// Every expression of the pipeline within `ExprBounds` (DECISIONS.md D35): each written step's, and
+    /// each grouped operand's, at the step that brings it in. It runs before the pipeline check, the first
+    /// walk that recurses through an expression whole.
+    let withinExprBounds (operands: Operand list) (pipeline: Transform list) : Result<unit, PolicyRefusal> =
+        let operandExprs (step: Transform) =
+            match Reads.operandOf step with
+            | Some(Ref name) ->
+                Operand.tryFind name operands
+                |> Option.map (fun o -> o.Pipeline |> List.collect Reads.exprsOf)
+                |> Option.defaultValue []
+            | Some(Embedded _)
+            | None -> []
+
+        pipeline
+        |> List.indexed
+        |> List.tryPick (fun (i, step) ->
+            Reads.exprsOf step @ operandExprs step
+            |> List.tryPick (fun e ->
+                match ExprBounds.check e with
+                | Error b -> Some(PolicyRefusal.ExpressionTooLarge(ExprSite.Step(i + 1), b))
+                | Ok() -> None))
+        |> function
+            | Some r -> Error r
+            | None -> Ok()
+
+    /// The column authorisation, the first half of admission: grants held, the expression bounds, the
+    /// pipeline against the model, then the column grants step by step and the result. `Ok` carries
+    /// the source table, every column admitted with its level, the grouping steps that need a floor,
+    /// and the grouped operands the pipeline joins.
     let authorise
         (mark: string option)
         (model: ModelNode)
@@ -107,8 +132,10 @@ module internal PolicyAdmit =
         if List.isEmpty subject.Grants then
             Error(PolicyRefusal.NoGrants subject.Principal)
         else
-            PipelineCheck.checkWith model operands source pipeline
-            |> Result.mapError PolicyRefusal.Pipeline
+            withinExprBounds operands pipeline
+            |> Result.bind (fun () ->
+                PipelineCheck.checkWith model operands source pipeline
+                |> Result.mapError PolicyRefusal.Pipeline)
             |> Result.bind (fun _ ->
                 match source with
                 | Embedded _ -> Error(PolicyRefusal.Pipeline(PipelineRefusal.EmbeddedOperand 0))
@@ -366,10 +393,11 @@ module internal PolicyAdmit =
     /// (`AdmitMode.RegisteredTemplate` for Tier 1 registered templates; `AdmitMode.AdHoc` for Tier 2
     /// ad hoc queries, DECISIONS.md D29), its joins bringing in `operands` by name (DECISIONS.md D16).
     /// `Ok` is the admitted pipeline with every rule applied; `Error` the first refusal, in this order:
-    /// grants held, the pipeline and its operands against the model, the column grants step by step
-    /// (an operand's at the join that brings it in) and then the result, `SafeAggregate` normal form
-    /// (Tier 2 `AdHoc` over `Aggregate`/`Keyed` columns), the group floor, single-query differencing
-    /// closure (`MinGroupSize > 1`), the row policies, the cost limits.
+    /// grants held, the expression bounds (D35), the pipeline and its operands against the model, the
+    /// column grants step by step (an operand's at the join that brings it in) and then the result,
+    /// `SafeAggregate` normal form (Tier 2 `AdHoc` over `Aggregate`/`Keyed` columns), the group floor,
+    /// single-query differencing closure (`MinGroupSize > 1`), the row policies (each predicate held to
+    /// the expression bounds first), the cost limits.
     let admitWithMode
         (mode: AdmitMode)
         (model: ModelNode)

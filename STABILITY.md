@@ -86,6 +86,14 @@ public feed, names one contract and is never repacked: a change after that point
 
 ## Versions
 
+### 0.9.0 — DRAFT
+
+Draft slot opened ahead of tagged `v0.8.0`.
+
+- **Breaking — `PolicyRefusal` gains `ExpressionTooLarge of site: ExprSite * bound: ExprBound`, and `Policy.codes` gains `"DB-EXPR-BOUND"` (Phase 98, DECISIONS.md D35).** Adding a case to the closed union `PolicyRefusal` breaks exhaustive matches written by consumers. `Policy.admit`, `Policy.admitWith`, `Policy.admitMode`, `Policy.admitWithMode`, `Policy.columns` and `TemplateRegistry.admit` now refuse, fail-closed and before any other walk reads it, every pipeline expression (a filter's predicate, a derive's expression, a definition's body, a fit's or a prediction's terms and offset, a clustering's features; a grouped operand's at the step that joins it) and every row-policy predicate nested more than 64 levels deep or reaching more than 1024 nodes, a shared sub-expression counted per path. They admitted such pipelines before; a pipeline within both ceilings is admitted exactly as before.
+- **Additive — `Fuaran.DB` gains `ExprBound` (`Depth of ceiling | Nodes of ceiling`), `ExprSite` (`Step of int | RowPolicy of table * policy`), the `ExprBounds` module (`maxDepth`, `maxNodes`, `children`, `check`) and `Reads.exprsOf` (Phase 98, DECISIONS.md D35).** `ExprBound` and `ExprSite` are closed unions, closed on purpose: a case added to either is breaking.
+- **Corpus.** Conformance fixtures under `conformance/` are re-emitted at kit `0.9.0`; only the `kit` stamp moves.
+
 ### 0.8.0
 
 Draft slot opened ahead of tagged `v0.7.0` for the Two-Tier Disclosure Boundary (`SafeAggregate` normal form), Tier 1 `PipelineQuery` template registry, single-query two-aggregate differencing closure, and optional `IQueryBudgetLedger` session seam (Phase 73, DECISIONS.md D29). Tagged `v0.8.0` and published on nuget.org.

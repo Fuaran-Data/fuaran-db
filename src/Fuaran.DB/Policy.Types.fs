@@ -77,6 +77,15 @@ type PolicySite =
     | Step of int
     | Result
 
+/// Where an expression admission refused for its size sits (DECISIONS.md D35).
+[<RequireQualifiedAccess>]
+type ExprSite =
+    /// An expression of the written step, counted from 1; a grouped operand's, at the join that brings
+    /// it in.
+    | Step of int
+    /// A row policy's predicate, by its table's and its own model name.
+    | RowPolicy of table: string * policy: string
+
 /// The cost limits a read is held to: the tightest the model and every table read declare.
 type CostLimits =
     {
@@ -155,6 +164,9 @@ type PolicyRefusal =
     | TooManyJoins of joins: int * cap: int option
     /// A grouping step names more keys than the cap; a cap of `None` admits none.
     | TooManyGroupKeys of step: int * keys: int * cap: int option
+    /// An expression is nested deeper, or reaches more nodes, than `ExprBounds` admits; the walk
+    /// stopped at the ceiling and no rule read the expression (DECISIONS.md D35).
+    | ExpressionTooLarge of site: ExprSite * bound: ExprBound
 
 /// What the policy did to admit a pipeline — returned WITH the verdict, so a connection record can
 /// carry it.
@@ -235,6 +247,7 @@ module internal PolicyVocab =
         | PolicyRefusal.LimitAboveCeiling _ -> "DB-COST-LIMIT-CEILING"
         | PolicyRefusal.TooManyJoins _ -> "DB-COST-JOINS"
         | PolicyRefusal.TooManyGroupKeys _ -> "DB-COST-GROUP-KEYS"
+        | PolicyRefusal.ExpressionTooLarge _ -> "DB-EXPR-BOUND"
 
     /// Every refusal code, in declaration order.
     let codes =
@@ -257,7 +270,8 @@ module internal PolicyVocab =
           "DB-COST-LIMIT-UNBOUND"
           "DB-COST-LIMIT-CEILING"
           "DB-COST-JOINS"
-          "DB-COST-GROUP-KEYS" ]
+          "DB-COST-GROUP-KEYS"
+          "DB-EXPR-BOUND" ]
 
     /// The kind of an applied rule: what a sample must reach. A row policy is told apart by where
     /// it is applied, because the two places are two rewrites.
@@ -325,7 +339,8 @@ module internal PolicyVocab =
         | PolicyRefusal.LimitUnbound _
         | PolicyRefusal.LimitAboveCeiling _
         | PolicyRefusal.TooManyJoins _
-        | PolicyRefusal.TooManyGroupKeys _ -> "no subject attribute: the model's declarations decide it"
+        | PolicyRefusal.TooManyGroupKeys _
+        | PolicyRefusal.ExpressionTooLarge _ -> "no subject attribute: the model's declarations decide it"
 
     /// What would satisfy the rule.
     let remedy (r: PolicyRefusal) : string =
@@ -366,6 +381,16 @@ module internal PolicyVocab =
         | PolicyRefusal.LimitAboveCeiling(_, _, c) -> sprintf "a Limit of at most %d rows" c
         | PolicyRefusal.TooManyJoins _ -> "fewer joins, or a limit declaring a higher maxJoins"
         | PolicyRefusal.TooManyGroupKeys _ -> "fewer grouping columns, or a limit declaring a higher maxGroupKeys"
+        | PolicyRefusal.ExpressionTooLarge(ExprSite.Step _, _) ->
+            sprintf
+                "an expression at most %d levels deep reaching at most %d nodes: split it across Derive steps, or share no sub-expression"
+                ExprBounds.maxDepth
+                ExprBounds.maxNodes
+        | PolicyRefusal.ExpressionTooLarge(ExprSite.RowPolicy _, _) ->
+            sprintf
+                "a row policy predicate at most %d levels deep reaching at most %d nodes, or a pipeline that does not bring its table in"
+                ExprBounds.maxDepth
+                ExprBounds.maxNodes
 
     /// What the rule found, as a sentence.
     let private finding (r: PolicyRefusal) : string =
@@ -413,6 +438,16 @@ module internal PolicyVocab =
         | PolicyRefusal.LimitAboveCeiling(s, n, c) -> sprintf "step %d asks for %d rows; the ceiling is %d" s n c
         | PolicyRefusal.TooManyJoins(n, c) -> sprintf "the pipeline makes %d join(s); %s" n (cap c)
         | PolicyRefusal.TooManyGroupKeys(s, n, c) -> sprintf "step %d groups by %d column(s); %s" s n (cap c)
+        | PolicyRefusal.ExpressionTooLarge(at, b) ->
+            let where =
+                match at with
+                | ExprSite.Step s -> sprintf "an expression of step %d" s
+                | ExprSite.RowPolicy(t, p) -> sprintf "row policy '%s' on table '%s'" p t
+
+            match b with
+            | ExprBound.Depth c -> sprintf "%s is nested deeper than %d levels" where c
+            | ExprBound.Nodes c ->
+                sprintf "%s reaches more than %d nodes, shared sub-expressions counted per path" where c
 
     /// A refusal as one sentence: the rule, what it found, the subject attribute it read, and what
     /// would satisfy it.
@@ -451,6 +486,10 @@ module internal PolicyVocab =
             | PolicyRefusal.LimitAboveCeiling(_, _, ceiling) -> RemedyAction.AddLimit ceiling
             | PolicyRefusal.TooManyJoins _ -> RemedyAction.RewritePipeline "reduce the number of joins"
             | PolicyRefusal.TooManyGroupKeys _ -> RemedyAction.RewritePipeline "reduce the number of grouping keys"
+            | PolicyRefusal.ExpressionTooLarge(ExprSite.Step _, _) ->
+                RemedyAction.RewritePipeline "split the expression across Derive steps within the expression bounds"
+            | PolicyRefusal.ExpressionTooLarge(ExprSite.RowPolicy _, _) ->
+                RemedyAction.RewritePipeline "do not bring in the table whose row policy exceeds the expression bounds"
 
         { Code = c
           Action = action
