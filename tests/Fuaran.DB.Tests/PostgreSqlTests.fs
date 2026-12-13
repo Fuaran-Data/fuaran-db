@@ -684,6 +684,16 @@ let tests =
 
                   Expect.equal (Kit.counts report) (List.length Fixtures.all, 0, 0) "every fixture agreed"
 
+          testCase "the capped reads hold the cut law over the in-memory interpreter, through the PostgreSQL dialect"
+          <| fun _ ->
+              match Kit.runCapped PostgreSql.dialect SqlServerTests.memoryHost with
+              | Error e -> failtest e
+              | Ok report ->
+                  Kit.describe report
+                  |> List.iter (printfn "capped reads (postgresql, in memory): %s")
+
+                  Expect.equal (Kit.counts report) (List.length Fixtures.capped, 0, 0) "every capped read held"
+
           testCase
               "the code point pin is checkable: a code-point answer is predicted, another wrong answer is unexpected"
           <| fun _ ->
@@ -853,6 +863,20 @@ let tests =
 
                          Expect.equal u 0 "no fixture differs unexpectedly"
                          Expect.equal (caseInsensitive report) [] "strings compare case-sensitively here"
+
+                     testCase "the capped reads against the configured PostgreSQL hold the cut law (Phase 103)"
+                     <| fun _ ->
+                         let report =
+                             withDatabase "fuaran_db_capped_" false connectionString (fun conn ->
+                                 match Kit.runCapped PostgreSql.dialect (pgHost conn) with
+                                 | Ok report -> report
+                                 | Error e -> failtestf "the seed could not be placed: %s" e)
+
+                         Kit.describe report
+                         |> List.iter (printfn "capped reads (postgresql, engine): %s")
+
+                         let _, _, u = Kit.counts report
+                         Expect.equal u 0 "no capped read answered over a cut set of rows"
 
                      testCase "the staged shapes against the configured PostgreSQL equal the reference"
                      <| fun _ ->

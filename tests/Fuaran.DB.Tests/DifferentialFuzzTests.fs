@@ -993,6 +993,131 @@ let private runLiveDialectFuzz (dialect: Dialect) (host: Host) (cases: FuzzCase 
         | Error e -> failtestf "seed %d: %s seed failed: %s" c.Seed dialect.Name e
         | Ok() -> assertCaseParity dialect execLive c
 
+// ---- reads above a row cap (Phase 103, DECISIONS.md D36) ----
+
+/// A fuzz case moved above its row cap: the model's ceiling lowered to two or three rows, under the
+/// source's six to nine, the closing limit replaced by one within it (now and then past an offset), and on
+/// every other seed a filter that does not lower placed first, so every step is left after the split; on
+/// every fourth, that filter and the closing limit alone.
+let private cappedVariant (c: FuzzCase) : FuzzCase =
+    let cap = 2 + c.Seed % 2
+
+    let model =
+        { c.Model with
+            Children =
+                c.Model.Children
+                |> List.map (fun n ->
+                    match n.Kind with
+                    | NodeKind.Limit l ->
+                        { n with
+                            Kind = NodeKind.Limit { l with MaxRows = cap } }
+                    | _ -> n) }
+
+    // Every fourth seed keeps none of the case's own steps, so the steps left work row by row.
+    let body =
+        match List.rev c.Pipeline with
+        | _ when c.Seed % 4 = 0 -> []
+        | Limit _ :: rest -> List.rev rest
+        | _ -> c.Pipeline
+
+    let leading =
+        if c.Seed % 2 = 0 then
+            [ Filter(Binary(Ne, ApplyFn(Lower, [ Col "tag" ]), Lit(Str "zq-none"))) ]
+        else
+            []
+
+    let close =
+        Limit(Slot.Lit(1 + (c.Seed / 2) % 2), Slot.Lit(if c.Seed % 5 = 0 then 1 else 0))
+
+    { c with
+        Model = model
+        Pipeline = leading @ body @ [ close ] }
+
+/// The cut law's verdict on a capped case through `dialect` and `execute`, or why it was not admitted.
+let private cappedVerdict
+    (dialect: Dialect)
+    (execute: PlacementLaws.Executor)
+    (c: FuzzCase)
+    : Result<PlacementLaws.CutVerdict, string> =
+    match Policy.admitWithMode c.Mode c.Model c.Subject c.Operands (Ref c.Source) c.Pipeline with
+    | Error r -> Error(Policy.describe r)
+    | Ok admitted ->
+        let pCase: PlacementCase =
+            { Model = c.Model
+              Source = Ref c.Source
+              Pipeline = admitted.Pipeline
+              Operands = admitted.Operands
+              Bindings = c.Bindings
+              Tables = c.Tables }
+
+        match FoldSplit.lower admitted dialect c.Bindings with
+        | Error r -> Error(Refusal.describe r)
+        | Ok lowered ->
+            match execute lowered.Statement (PlacementLaws.physicalTables c.Model c.Tables) with
+            | Error e when PlacementLaws.reference pCase = Error e -> Ok PlacementLaws.CutVerdict.Agreed
+            | Error e -> Ok(PlacementLaws.CutVerdict.Broken(sprintf "the engine refused %A; the reference did not" e))
+            | Ok rows ->
+                let resolve (name: string) =
+                    match Map.tryFind name c.Tables with
+                    | Some t -> Ok t
+                    | None -> Error(UnresolvedSource name)
+
+                Ok(
+                    PlacementLaws.cutVerdict
+                        pCase
+                        lowered
+                        (List.length rows)
+                        (FoldSplit.answer lowered resolve c.Bindings rows)
+                )
+
+/// Every capped case through `dialect`: fails on the first `Broken` verdict, and answers how many
+/// were agreed, trimmed and refused, and how many the policy did not admit.
+let private runCapped (dialect: Dialect) (execute: FuzzCase -> PlacementLaws.Executor) (cases: FuzzCase list) =
+    let tally = System.Collections.Generic.Dictionary<string, int>()
+
+    let bump k =
+        tally[k] <-
+            (match tally.TryGetValue k with
+             | true, n -> n + 1
+             | _ -> 1)
+
+    for c in cases do
+        match cappedVerdict dialect (execute c) c with
+        | Error _ -> bump "not admitted"
+        | Ok PlacementLaws.CutVerdict.Agreed -> bump "agreed"
+        | Ok PlacementLaws.CutVerdict.Trimmed -> bump "trimmed"
+        | Ok(PlacementLaws.CutVerdict.Refused _) -> bump "refused"
+        | Ok(PlacementLaws.CutVerdict.Broken why) ->
+            failtestf
+                "capped fuzz seed %d (%s) answered over a cut set of rows (reproduce with %s=%d): %s\n  pipeline: %s"
+                c.Seed
+                dialect.Name
+                singleSeedEnvVar
+                c.Seed
+                why
+                (encodePipelineJson c.Pipeline)
+
+    [ "agreed"; "trimmed"; "refused"; "not admitted" ]
+    |> List.map (fun k ->
+        k,
+        (match tally.TryGetValue k with
+         | true, n -> n
+         | _ -> 0))
+
+/// The capped cases against a live host, each seeded before it runs.
+let private runLiveCapped (dialect: Dialect) (host: Host) (cases: FuzzCase list) =
+    let execLive (c: FuzzCase) : PlacementLaws.Executor =
+        match host.Seed(PlacementLaws.physicalTables c.Model c.Tables) with
+        | Error e -> failtestf "seed %d: %s seed failed: %s" c.Seed dialect.Name e
+        | Ok() ->
+            fun stmt _ ->
+                match host.Execute stmt with
+                | Ok rows -> Ok rows
+                | Error(HostFailure.Refused e) -> Error e
+                | Error(HostFailure.Failed detail) -> Error(EvalError.TypeError detail)
+
+    runCapped dialect execLive (cases |> List.map cappedVariant)
+
 let private hasRightSuffix (suffix: string) (pipeline: Transform list) : bool =
     let text = encodePipelineJson pipeline
     text.Contains suffix
@@ -1083,6 +1208,34 @@ let tests =
               printfn
                   "differential fuzz (offline): %d seed(s) agreed across DataFrame, ReferenceDialect, SqlServer lowering, and PostgreSql lowering"
                   cases.Length
+
+          testCase "capped differential: above its row cap, a case is answered as the reference, trimmed, or refused"
+          <| fun _ ->
+              let capped = cases |> List.map cappedVariant
+
+              let execInMem (c: FuzzCase) : PlacementLaws.Executor =
+                  fun stmt _ -> ReferenceDialect.execute stmt (PlacementLaws.physicalTables c.Model c.Tables)
+
+              for dialect in
+                  [ ReferenceDialect.dialect
+                    SqlServer.dialect
+                    PostgreSql.dialect
+                    DuckDb.dialect ] do
+                  let counts = runCapped dialect execInMem capped
+                  printfn "differential fuzz (capped, %s lowering, in memory): %A" dialect.Name counts
+
+                  if cases.Length > 1 then
+                      for k in [ "agreed"; "trimmed"; "refused" ] do
+                          Expect.isGreaterThan
+                              (List.find (fst >> (=) k) counts |> snd)
+                              0
+                              (sprintf "%s: reached %s" dialect.Name k)
+
+          testCase "capped differential against in-process DuckDB: answered as the reference, trimmed, or refused"
+          <| fun _ ->
+              DuckDbTests.withInMemoryDb (fun conn ->
+                  let counts = runLiveCapped DuckDb.dialect (DuckDbTests.duckDbHost conn) cases
+                  printfn "differential fuzz (capped, duckdb, in process): %A" counts)
 
           testCase
               "pins: upstream DataFrame 0.50.1 ordinal timestamp comparison vs Cell.compare, DateOfTimestamp absence, and diagnostic shrinker"
@@ -1188,7 +1341,9 @@ let tests =
                            version
                            collation
 
-                       runLiveDialectFuzz SqlServer.dialect host cases))
+                       runLiveDialectFuzz SqlServer.dialect host cases
+
+                       printfn "differential fuzz (capped, sqlserver): %A" (runLiveCapped SqlServer.dialect host cases)))
 
           (match Environment.GetEnvironmentVariable PostgreSqlTests.serverVariable with
            | null
@@ -1215,4 +1370,8 @@ let tests =
                            version
                            collation
 
-                       runLiveDialectFuzz PostgreSql.dialect host cases)) ]
+                       runLiveDialectFuzz PostgreSql.dialect host cases
+
+                       printfn
+                           "differential fuzz (capped, postgresql): %A"
+                           (runLiveCapped PostgreSql.dialect host cases))) ]

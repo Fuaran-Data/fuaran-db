@@ -723,6 +723,9 @@ module Session =
     /// that names another source is refused rather than resolved. A suffix that joins a grouped
     /// operand is not captured (DECISIONS.md D17): the record holds the operand's pipeline but not the
     /// rows of the table it reads, so the verdict names the operand rather than reaching anything.
+    /// Captured rows longer than the statement's recorded cap were cut, and are read as `FoldSplit.answer`
+    /// read them live: a trim reaches its digest again, and a refusal recorded as `DB-ROW-CAP-REACHED` is
+    /// `Refused` when the replay refuses again (DECISIONS.md D36).
     let replay (state: SessionState) (request: string) : ReplayVerdict =
         match Map.tryFind request state.Requests with
         | None -> ReplayVerdict.NotCaptured "no such request"

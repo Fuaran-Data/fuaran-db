@@ -25,6 +25,10 @@ what it can check.
   an ordinary pipeline the policy admits, under a row-level grant and the table's row policies, bounded, answered
   only from a statement that carries all of it, and its answer says when the bound cut the list short
   ([`DECISIONS.md`](DECISIONS.md) D37).
+- **No answer is read across rows the row ceiling cut.** A statement never returns more than one row past the
+  declared `MaxRows`; when steps are left to run locally over it, that extra row says the rows were cut. A step
+  that reads across rows (a sort, a window, a distinct, a pivot, a grouping, a join, a set operation) is then
+  refused by name, never answered over the rows kept ([`DECISIONS.md`](DECISIONS.md) D36).
 - **What passed over a connection is recorded** as its own op-stream, so a published figure can name the
   statement, the schema and the moment it came from.
 
@@ -67,6 +71,16 @@ projection carries a declaration only for a subject reading its column row by ro
 lowers the longest reducing prefix to one parameterised statement and runs the rest locally, the write's lowering to
 one `INSERT` with every value a parameter (`Write.lower`), the named
 refusals that set where the split falls, and the placement laws a dialect is certified against.
+A host reads a statement's rows through `FoldSplit.answer` (`Statement.toTable` refuses a cut result, so no reader
+hands one back). When nothing is left after the split, or the statement returned no more than the admitted `MaxRows`,
+the answer is the reference's. When it returned one row more, the rows were cut, and the caller sees one of two
+things: an answer read from the first `MaxRows` rows (`Answer.TrimmedAt`), given only when every step left works row
+by row up to a closing limit those rows fill; or `Unanswered.RowCapReached` (`DB-ROW-CAP-REACHED`), naming the cap and
+the first step that reads across rows, or the closing limit the rows kept could not fill. `FoldSplit.acrossRows` names
+that step before anything runs. The two remedies: raise the declared row limit, or reduce the rows before that step
+with steps that lower (a filter, a grouping, a page), so the statement carries them
+([`DECISIONS.md`](DECISIONS.md) D36). A session records the cap with the statement and the refusal by its code, and
+a verification bundle states a trim.
 A table outside the engine's default schema is read by stating it: the host that builds the dialect states each
 such table's schema and name, and the provider names it in two parts wherever a statement names a table, each quoted
 by the dialect (`SchemaTables.state`, [`STABILITY.md`](STABILITY.md) 0.6.1). Nothing infers a schema by splitting a

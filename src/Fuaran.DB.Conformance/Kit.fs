@@ -259,6 +259,71 @@ module Kit =
                                 )
                             )
 
+    /// Run one capped fixture (`Fixtures.capped`, DECISIONS.md D36) through `dialect` and the host's
+    /// executor, the seed already in place: admitted under `Fixtures.cappedModel`, its rows read
+    /// through `FoldSplit.answer`, and judged by the cut law against the reference over the whole seed.
+    let cutFixture
+        (dialect: Dialect)
+        (execute: Statement -> Result<Cell list list, HostFailure>)
+        (f: Fixture)
+        : FixtureReport * PlacementLaws.CutVerdict =
+        let report verdict lowered boundary statement =
+            { Fixture = f.Id
+              Verdict = verdict
+              Lowered = lowered
+              Boundary = boundary
+              Statement = statement }
+
+        let broken why =
+            report (Verdict.DifferingUnexpectedly why) 0 None None, PlacementLaws.CutVerdict.Broken why
+
+        match Policy.admitWith Fixtures.cappedModel subject f.Operands (Ref f.Source) f.Pipeline with
+        | Error r -> broken (sprintf "the policy refused the fixture: %A" r)
+        | Ok admitted ->
+            match FoldSplit.lower admitted dialect f.Bindings with
+            | Error r -> broken (sprintf "no statement was written: %A" r)
+            | Ok lowered ->
+                let c =
+                    { case Fixtures.tables f.Bindings f with
+                        Model = Fixtures.cappedModel
+                        Pipeline = admitted.Pipeline }
+
+                let resolve (name: string) =
+                    match Map.tryFind name Fixtures.tables with
+                    | Some t -> Ok t
+                    | None -> Error(UnresolvedSource name)
+
+                let verdict =
+                    match execute lowered.Statement with
+                    | Error(HostFailure.Failed detail) -> PlacementLaws.CutVerdict.Broken("the host failed: " + detail)
+                    | Error(HostFailure.Refused e) when PlacementLaws.reference c = Error e ->
+                        PlacementLaws.CutVerdict.Agreed
+                    | Error(HostFailure.Refused e) ->
+                        PlacementLaws.CutVerdict.Broken(sprintf "the engine refused %A; the reference did not" e)
+                    | Ok rows ->
+                        PlacementLaws.cutVerdict
+                            c
+                            lowered
+                            (List.length rows)
+                            (FoldSplit.answer lowered resolve f.Bindings rows)
+
+                let kit =
+                    match verdict with
+                    | PlacementLaws.CutVerdict.Broken why -> Verdict.DifferingUnexpectedly why
+                    | _ -> Verdict.Agreed
+
+                report kit lowered.Split.Lowered lowered.Split.Boundary (Some lowered.Statement.Text), verdict
+
+    /// Seed the host, then run every capped fixture through `dialect` under the cut law: a fixture
+    /// agrees when it is answered as the reference answers over the whole seed, trimmed to the cap, or
+    /// refused by name. `Error` only when the seed could not be placed.
+    let runCapped (dialect: Dialect) (host: Host) : Result<Report, string> =
+        host.Seed Fixtures.physical
+        |> Result.map (fun () ->
+            { Kit = version
+              Dialect = dialect.Name
+              Fixtures = Fixtures.capped |> List.map (cutFixture dialect host.Execute >> fst) })
+
     /// Seed the host, then run every fixture of `fixtures` through `dialect`. `Error` only when the
     /// seed could not be placed.
     let runWith (fixtures: Fixture list) (dialect: Dialect) (host: Host) : Result<Report, string> =

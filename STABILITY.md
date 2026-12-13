@@ -27,9 +27,10 @@ public feed, names one contract and is never repacked: a change after that point
 - **The public F# surface of `Fuaran.DB.Provider`**: `Construct`, `Scalar`, `Output`, `Pick`,
   `Relation`, `Parameter`, `Statement`, `Dialect`, `Refusal`, `Bindings`, `SplitReport`, `Lowered`,
   `PlacementCase`, `TableProbe`, `Probe`, `ProbeRefusal`, `SchemaTable`, `SchemaQuoting`, `ValueTypeMap`, the write's
-  `AppendForm`, `WriteStatement` and `WriteRefusal`, and the functions of
+  `AppendForm`, `WriteStatement` and `WriteRefusal`, the read's `Answer`, `Unanswered`, `RowCapReached` and
+  `PlacementLaws.CutVerdict`, and the functions of
   `Relation`, `Statement`, `Render`, `Refusal`, `Bindings`, `FoldSplit`, `PlacementLaws`, `Probe`, `SchemaTables`, `ParameterTypes`,
-  `Write` and `WriteRefusal`. Every package in the repository is cut at the one version.
+  `Write`, `WriteRefusal` and `RowCapReached`. Every package in the repository is cut at the one version.
 - **The public F# surface of `Fuaran.DB.Session`**: `ResultDigest`, `SessionHeader`, `StatementRecord`,
   `WithheldPart`, `OperandRecord`, `SessionOp`, `SchemaEntry`, `Guard`, `Verdict`, `Split`, `Recorded`, `Outcome`,
   `RequestRecord`, `SessionState`, `SessionRejection`, `StatementIdentity`, `SessionReadFault`, `Execute`,
@@ -49,7 +50,7 @@ public feed, names one contract and is never repacked: a change after that point
   `ModelRejection`, `PipelineRefusal`, `WireError`, `TableDrift`, `GrantLevel`, `PolicySite`,
   `PolicyRefusal`, `PolicyRule`, `ProjectionRefusal`, `ProjectionChange`, `FingerprintMethod`, `FingerprintKind`, `FingerprintReading`,
   `FingerprintVerdict`, `ResultDigest`, `WithheldPart`, `SessionOp`, `Verdict`, `Recorded`, `Outcome`,
-  `SessionRejection`, `SessionReadFault`, `RunFailure`, `ReplayVerdict`, `BundleReplayVerdict`, `Construct`, `Scalar`, `Relation`, `Pick`, `Refusal`, `Probe`, `ProbeRefusal`, `AppendRefusal`, `WriteRefusal` or `AppendVerdict` breaks every exhaustive match a consumer has written, so it is a breaking change,
+  `SessionRejection`, `SessionReadFault`, `RunFailure`, `ReplayVerdict`, `BundleReplayVerdict`, `Construct`, `Scalar`, `Relation`, `Pick`, `Refusal`, `Probe`, `ProbeRefusal`, `AppendRefusal`, `WriteRefusal`, `AppendVerdict`, `Unanswered` or `PlacementLaws.CutVerdict` breaks every exhaustive match a consumer has written, so it is a breaking change,
   never an additive one, whatever it looks like. A function added to the `Dialect` record breaks every
   dialect, for the same reason.
 - **A field added to a record** breaks every full-literal construction of it, and is breaking too.
@@ -59,7 +60,7 @@ public feed, names one contract and is never repacked: a change after that point
 - **The codes**: every `DB-*` rule code in `ModelRules.codes`, every policy refusal code in
   `Policy.codes`, every `DB-WIRE-*` code from `ModelWire.code`, every `DB-PROBE-*` code from `Probe.code`,
   `DB-PROJECTION-WITHHELD` from `ModelProjection.code`, every `DB-SESSION-*` code from `SessionOps.code`, `SessionWire.faultCode` and a recorded `Failed` op,
-  every `DB-WRITE-*` code from `Append.code` and `WriteRefusal.code`,
+  every `DB-WRITE-*` code from `Append.code` and `WriteRefusal.code`, `DB-ROW-CAP-REACHED` from `RowCapReached.code`,
   and the AI surface's tool names and op kinds. A host matches on these; renaming one
   is breaking.
 - **What the check admits.** Making `PipelineCheck.check` or the model rules refuse something they
@@ -100,7 +101,8 @@ public feed, names one contract and is never repacked: a change after that point
 
 Draft slot opened ahead of tagged `v0.8.0`, for the expression bounds at admission (Phase 98, DECISIONS.md D35) and
 for the one write: an append to a table the model declares append-only under a key (Phase 100, DECISIONS.md D34),
-and for the value lookup a table declares per column (Phase 39, DECISIONS.md D37).
+and for the value lookup a table declares per column (Phase 39, DECISIONS.md D37), and for a statement whose rows
+the row ceiling cut (Phase 103, DECISIONS.md D36).
 
 - **Breaking — `PolicyRefusal` gains `ExpressionTooLarge of site: ExprSite * bound: ExprBound`, and `Policy.codes` gains `"DB-EXPR-BOUND"` (Phase 98, DECISIONS.md D35).** Adding a case to the closed union `PolicyRefusal` breaks exhaustive matches written by consumers. `Policy.admit`, `Policy.admitWith`, `Policy.admitMode`, `Policy.admitWithMode`, `Policy.columns` and `TemplateRegistry.admit` now refuse, fail-closed and before any other walk reads it, every pipeline expression (a filter's predicate, a derive's expression, a definition's body, a fit's or a prediction's terms and offset, a clustering's features; a grouped operand's at the step that joins it) and every row-policy predicate nested more than 64 levels deep or reaching more than 1024 nodes, a shared sub-expression counted per path. They admitted such pipelines before; a pipeline within both ceilings is admitted exactly as before.
 - **Additive — `Fuaran.DB` gains `ExprBound` (`Depth of ceiling | Nodes of ceiling`), `ExprSite` (`Step of int | RowPolicy of table * policy`), the `ExprBounds` module (`maxDepth`, `maxNodes`, `children`, `check`) and `Reads.exprsOf` (Phase 98, DECISIONS.md D35).** `ExprBound` and `ExprSite` are closed unions, closed on purpose: a case added to either is breaking.
@@ -146,6 +148,32 @@ and for the value lookup a table declares per column (Phase 39, DECISIONS.md D37
   lookup request; the write policy puts an op adding or amending a lookup up for approval and denies a bound below
   one.
 - **Corpus (Phase 39).** `wire-fixtures/` gains one op vector and three reject vectors.
+- **Breaking — a statement with steps left after the split asks for one row past the admitted `MaxRows`, and
+  `Statement` gains `RowCap: int option` (Phase 103, DECISIONS.md D36, amending D27.1).** A field added to the record
+  breaks every full-literal construction of it. The bound limit parameter of such a statement is `MaxRows + 1` where
+  it was `MaxRows` (`Int32.MaxValue` where the cap is `Int32.MaxValue`, its `RowCap` then one less); its text is
+  unchanged, the limit being a parameter in every dialect. A statement with nothing left after the split is
+  byte-identical to `0.8.0`'s, its `RowCap` `None`.
+- **Breaking — `Statement.toTable` refuses a result longer than the statement's `RowCap`** (`ColumnError.MalformedShape`
+  naming the cap) where it read it: those rows were cut, and only `FoldSplit.answer` reads a cut result. A host that
+  read an admitted statement through `toTable` and `FoldSplit.finish` gets this refusal where it got an answer
+  computed over the cut rows, which could be wrong.
+- **Additive — `Fuaran.DB.Provider` gains `RowCapReached` (`MaxRows`, `Step`, `Verb`) and its module (`code` =
+  `"DB-ROW-CAP-REACHED"`, `describe`), `Answer` (`Table`, `TrimmedAt`), the closed union `Unanswered`
+  (`Unreadable | RowCapReached | Evaluation`), and `FoldSplit.answer`, `FoldSplit.answerWith` and
+  `FoldSplit.acrossRows`; `PlacementLaws` gains the closed union `CutVerdict`, `cutVerdict` and `cutLaws`.**
+  `Unanswered` and `CutVerdict` are closed on purpose: a case added to either is breaking.
+- **Additive — `Fuaran.DB.Conformance` gains `Fixtures.cappedCeiling`, `Fixtures.cappedModel`, `Fixtures.capped`,
+  `Kit.cutFixture` and `Kit.runCapped`.** The capped reads are not in `Fixtures.all` and are not emitted, so
+  `conformance/` does not move.
+- **Breaking — `StatementRecord` gains `RowCap: int option`, `VerificationBundle` gains `TrimmedAt: int option`,
+  `RunFailure` gains `RowCapReached of RowCapReached` and `ReplayVerdict` gains `Refused of code` (Phase 103).** Record
+  fields and closed-union cases, so breaking by the rules above. On the wire each new member is optional and written
+  only when present (the statement's `rowCap`, the bundle predicate's `trimmedAt`), so every existing session and
+  bundle vector keeps its bytes, and a reader older than `0.9.0` refuses a stream or a bundle that records one by its
+  closed member list. A run refused over a cut result is recorded as `Failed` with `DB-ROW-CAP-REACHED`.
+- **Surface-guard class: breaking**, by the rules above (record fields and closed-union cases); the surface guard runs
+  inside a pack of the shared feed and was not run for this change.
 
 ### 0.8.0
 

@@ -513,6 +513,113 @@ module PlacementLaws =
             | Error e -> Unreadable e
             | Ok result -> Answered(FoldSplit.finish lowered resolve c.Bindings result)
 
+    // ---- a read over more rows than its cap (DECISIONS.md D36) ----
+
+    /// What a read over a table larger than its admitted cap came to, against the reference over the
+    /// whole table.
+    [<RequireQualifiedAccess>]
+    type CutVerdict =
+        /// Nothing was cut, and the answer is the reference's (as a bag), or both refused.
+        | Agreed
+        /// The rows were cut and the answer read from the first `MaxRows`: as many rows as the reference
+        /// answers, up to `MaxRows`, each one a row the whole read keeps before its closing limit.
+        | Trimmed
+        /// The rows were cut, and a step after the split that reads across rows was refused by name.
+        | Refused of RowCapReached
+        /// Anything else: an answer over a cut set of rows, or a refusal where nothing was cut.
+        | Broken of string
+
+    let private bagOf (t: Table) =
+        [ for i in 0 .. Table.rowCount t - 1 -> t.Columns |> List.map (Column.cell i) ]
+        |> List.countBy (sprintf "%A")
+        |> Map.ofList
+
+    /// The law over one read (`c`, its tables whole), its lowering, how many rows its statement returned,
+    /// and what `FoldSplit.answer` made of them: the read agrees with the reference over the whole table,
+    /// is trimmed to the cap with every row one the whole read keeps, or is refused by name, and is
+    /// refused only when its rows were cut.
+    let cutVerdict (c: PlacementCase) (lowered: Lowered) (returned: int) (answered: Result<Answer, Unanswered>) =
+        let whole = reference c
+
+        let cut = lowered.Statement.RowCap |> Option.exists (fun cap -> returned > cap)
+
+        let shown (r: Result<Table, EvalError>) =
+            match r with
+            | Ok t -> sprintf "%d row(s)" (Table.rowCount t)
+            | Error e -> sprintf "refused %A" e
+
+        match answered, whole with
+        | Error(Unanswered.RowCapReached r), _ ->
+            if cut && Some r.MaxRows = lowered.Statement.RowCap then
+                CutVerdict.Refused r
+            else
+                CutVerdict.Broken(sprintf "refused with no cut: %s" (RowCapReached.describe r))
+        | Error(Unanswered.Unreadable e), _ -> CutVerdict.Broken(sprintf "the rows could not be read: %A" e)
+        | Error(Unanswered.Evaluation e), Error w when e = w || cut -> CutVerdict.Agreed
+        | Error(Unanswered.Evaluation e), _ ->
+            CutVerdict.Broken(sprintf "the suffix refused %A; the reference answered %s" e (shown whole))
+        | Ok a, Ok w when a.TrimmedAt.IsNone ->
+            if a.Table.Schema = w.Schema && bagOf a.Table = bagOf w then
+                CutVerdict.Agreed
+            else
+                CutVerdict.Broken(
+                    sprintf
+                        "answered %d row(s) with nothing cut; the reference answered %d"
+                        (Table.rowCount a.Table)
+                        (Table.rowCount w)
+                )
+        | Ok a, Ok w ->
+            let cap = a.TrimmedAt.Value
+
+            let closing =
+                lowered.Suffix
+                |> List.tryFindIndex (fun t ->
+                    match t with
+                    | Limit _ -> true
+                    | _ -> false)
+
+            let unlimited =
+                match closing with
+                | None -> Ok w
+                | Some i ->
+                    let at = lowered.Split.Lowered + i
+
+                    reference
+                        { c with
+                            Pipeline =
+                                lowered.Split.Plan.Planned
+                                |> List.indexed
+                                |> List.filter (fun (j, _) -> j <> at)
+                                |> List.map snd }
+
+            match unlimited with
+            | Ok u when
+                a.Table.Schema = w.Schema
+                && Table.rowCount a.Table = min (Table.rowCount w) cap
+                && (let kept = bagOf u in
+
+                    bagOf a.Table
+                    |> Map.forall (fun row n -> Map.tryFind row kept |> Option.exists (fun m -> n <= m)))
+                ->
+                CutVerdict.Trimmed
+            | _ ->
+                CutVerdict.Broken(
+                    sprintf
+                        "trimmed at %d to %d row(s); the reference answered %s, and %s before its closing limit"
+                        cap
+                        (Table.rowCount a.Table)
+                        (shown whole)
+                        (shown unlimited)
+                )
+        | Ok a, Error w ->
+            CutVerdict.Broken(
+                sprintf
+                    "answered %d row(s) (trimmed: %A); the reference refused %A"
+                    (Table.rowCount a.Table)
+                    a.TrimmedAt
+                    w
+            )
+
     // ---- the statement carries no request text ----
 
     let private minted = Regex(@"^c[0-9]+$")
@@ -1109,3 +1216,99 @@ module PlacementLaws =
               "refused placement"
               seed
               (counts errors [ "reference refused"; "statement refused" ]) ]
+
+    // ---- the cut law, generated ----
+
+    /// Every modelled table of `model` under a row ceiling of `cap`.
+    let private capped (cap: int) (model: ModelNode) : ModelNode =
+        { model with
+            Children =
+                model.Children
+                @ [ { Id = "l:cap"
+                      Kind =
+                        NodeKind.Limit
+                            { Name = "cap"
+                              MaxRows = cap
+                              MaxJoins = None
+                              MaxGroupKeys = None
+                              MinGroupSize = None
+                              TimeoutSeconds = Some 30 }
+                      Children = [] } ] }
+
+    /// The cut law over generated reads (DECISIONS.md D36): each sampled pipeline, closed with a limit of
+    /// one or two rows (now and then past an offset), is admitted under a ceiling of two or three rows,
+    /// over tables of up to six, so its statement's rows are often cut; the read through `execute` and
+    /// `FoldSplit.answer` must take a `CutVerdict` other than `Broken`. Reports the law and the outcomes
+    /// it reached: agreed, trimmed and refused.
+    let cutLaws (dialect: Dialect) (execute: Executor) (seed: int) (iterations: int) : LawResult list =
+        let outcomes = System.Collections.Generic.Dictionary<string, int>()
+
+        let bump (k: string) =
+            outcomes[k] <-
+                (match outcomes.TryGetValue k with
+                 | true, n -> n + 1
+                 | _ -> 1)
+
+        let mutable broken: string option = None
+
+        let subject: Subject =
+            { Principal = "law"
+              Attributes = Map.empty
+              Grants =
+                [ { Classification = "public"
+                    Level = GrantLevel.RowLevel } ] }
+
+        sample seed iterations
+        |> List.iteri (fun i c ->
+            let at = sprintf "seed=%d iter=%d" seed i
+            let model = capped (2 + i % 2) c.Model
+            let close = Limit(Slot.Lit(1 + i % 2), Slot.Lit(if i % 5 = 0 then 1 else 0))
+
+            try
+                match Policy.admitWith model subject c.Operands c.Source (c.Pipeline @ [ close ]) with
+                | Error _ -> bump "policy refused"
+                | Ok admitted ->
+                    match FoldSplit.lower admitted dialect c.Bindings with
+                    | Error _ -> bump "no statement"
+                    | Ok lowered ->
+                        let c' =
+                            { c with
+                                Model = model
+                                Pipeline = admitted.Pipeline }
+
+                        match execute lowered.Statement (physicalTables model c.Tables) with
+                        | Error _ -> bump "statement refused"
+                        | Ok rows ->
+                            let resolve (name: string) =
+                                match Map.tryFind name c.Tables with
+                                | Some t -> Ok t
+                                | None -> Error(UnresolvedSource name)
+
+                            let answered = FoldSplit.answer lowered resolve c.Bindings rows
+
+                            match cutVerdict c' lowered (List.length rows) answered with
+                            | CutVerdict.Agreed -> bump "agreed"
+                            | CutVerdict.Trimmed -> bump "trimmed"
+                            | CutVerdict.Refused _ -> bump "refused"
+                            | CutVerdict.Broken why ->
+                                if broken.IsNone then
+                                    broken <- Some(sprintf "%s: %s (pipeline %A)" at why lowered.Split.Plan.Planned)
+            with ex ->
+                if broken.IsNone then
+                    broken <- Some(sprintf "%s: threw %s" at ex.Message))
+
+        [ LawResult.subject
+              family
+              "a read over more rows than its cap agrees with the reference, is trimmed to the cap, or is refused by name"
+              iterations
+              broken
+          SampleAdequacy.reached
+              family
+              "read over more rows than its cap"
+              seed
+              ([ "agreed"; "trimmed"; "refused" ]
+               |> List.map (fun k ->
+                   k,
+                   (match outcomes.TryGetValue k with
+                    | true, n -> n
+                    | _ -> 0))) ]

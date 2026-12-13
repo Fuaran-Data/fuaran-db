@@ -459,6 +459,26 @@ let tests =
                             Expect.equal unexpected 0 "no unexpected differences against in-process DuckDB"
                             Expect.equal (agreed + pinned) (List.length Fixtures.all) "all fixtures accounted for")
 
+                testCase "the capped reads against in-process DuckDB hold the cut law (Phase 103)"
+                <| fun _ ->
+                    withInMemoryDb (fun conn ->
+                        match Kit.runCapped DuckDb.dialect (duckDbHost conn) with
+                        | Error e -> failtestf "seed failed on DuckDB: %s" e
+                        | Ok report ->
+                            Kit.describe report
+                            |> List.iter (printfn "capped reads (duckdb, in process): %s")
+
+                            for f in Fixtures.capped do
+                                printfn
+                                    "capped read (duckdb, in process): %s %A"
+                                    f.Id
+                                    (snd (Kit.cutFixture DuckDb.dialect (duckDbHost conn).Execute f))
+
+                            Expect.equal
+                                (Kit.counts report)
+                                (List.length Fixtures.capped, 0, 0)
+                                "no capped read answered over a cut set of rows")
+
                 testCase "the staged shapes against in-process DuckDB equal the reference"
                 <| fun _ ->
                     withInMemoryDb (fun conn ->

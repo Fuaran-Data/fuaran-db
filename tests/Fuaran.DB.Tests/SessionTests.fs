@@ -2671,3 +2671,176 @@ let corpusRejects () : (string * string * string * string option * string) list 
       """{"$type":"fingerprinted","at":"t","kind":"exact","method":{"$type":"fileStat","contentHash":false},"reading":{"$type":"file","modifiedUtcTicks":"007","size":"1"},"request":"q","source":"s","withheld":[]}""",
       None,
       "DB-WIRE-WRONG-SHAPE" ]
+
+// ---- a row-capped statement on the record (Phase 103, DECISIONS.md D36) ----
+
+/// The shop under a row ceiling of two, below the four orders held.
+let private cappedModel: ModelNode =
+    { model with
+        Children =
+            model.Children
+            |> List.map (fun n ->
+                match n.Kind with
+                | NodeKind.Limit l ->
+                    { n with
+                        Kind = NodeKind.Limit { l with MaxRows = 2 } }
+                | _ -> n) }
+
+/// Read by a filter the reference dialect does not lower, then a closing limit: the rows kept fill it.
+let private trimmedPipeline: Transform list =
+    [ Filter(Binary(StartsWith, Col "channel", Lit(Str "w")))
+      Limit(Slot.Lit 1, Slot.Lit 0) ]
+
+/// Read by a distinct, which the reference dialect does not lower and which reads across rows.
+let private acrossPipeline: Transform list =
+    [ Project [ "channel", "channel" ]; Distinct; Limit(Slot.Lit 2, Slot.Lit 0) ]
+
+/// A session over the capped shop: `q1` trimmed at the cap, `q2` refused over a cut result.
+let private cappedSession () : Session * Result<Table, RunFailure> * Result<Table, RunFailure> =
+    let now = clock ()
+    let resolve name = Error(EvalError.UnresolvedSource name)
+
+    let s0 =
+        Session.start
+            actor
+            cappedModel
+            ReferenceDialect.dialect
+            "1.0"
+            "session-capped"
+            "a-secret-the-host-keeps"
+            (now ())
+        |> ok "start"
+
+    let run id pipeline s =
+        let s1, _ =
+            s
+            |> Session.request id analyst "orders" pipeline (now ())
+            |> ok ("request " + id)
+
+        let s2, _ = s1 |> Session.lower id Bindings.none (now ()) |> ok ("lower " + id)
+
+        s2
+        |> Session.run id (engine cappedModel (ref 0)) now resolve Bindings.none
+        |> ok ("run " + id)
+
+    let s1, trimmed = run "q1" trimmedPipeline s0
+    let s2, across = run "q2" acrossPipeline s1
+    s2, trimmed, across
+
+[<Tests>]
+let rowCapTests =
+    testList
+        "a row-capped statement on the record (Phase 103)"
+        [ testCase "a cut result is recorded with its cap: one request trimmed at it, one refused by name"
+          <| fun _ ->
+              let s, trimmed, across = cappedSession ()
+
+              match trimmed with
+              | Ok t -> Expect.equal (Table.rowCount t) 1 "q1: the limit's one row, from the two rows kept"
+              | Error e -> failtestf "q1: %A" e
+
+              match across with
+              | Error(RunFailure.RowCapReached r) ->
+                  Expect.equal (r.MaxRows, r.Step, r.Verb) (2, 2, "distinct") "q2: the cap and the distinct"
+              | other -> failtestf "q2: %A" other
+
+              let q1 = s.State.Requests.["q1"]
+              let q2 = s.State.Requests.["q2"]
+
+              for id, r in [ "q1", q1; "q2", q2 ] do
+                  Expect.equal (r.Statement |> Option.map (fst >> _.RowCap)) (Some(Some 2)) (id + ": the cap recorded")
+
+                  Expect.equal
+                      (r.Returned |> Option.map (fun (n, _, _) -> n))
+                      (Some 3)
+                      (id + ": the sentinel row returned")
+
+              match q1.Outcome, q2.Outcome with
+              | Some(Outcome.Finished(1, _, _)), Some(Outcome.Failed(code, _)) ->
+                  Expect.equal code RowCapReached.code "q2 ends in the row-cap code"
+              | other -> failtestf "outcomes: %A" other
+
+          testCase "the record carries the cap on the wire, and a replay reaches the trim and the refusal again"
+          <| fun _ ->
+              let s, _, _ = cappedSession ()
+              let wire = Export.wire s.Records
+              Expect.stringContains wire "\"rowCap\":2" "the statement states its cap"
+
+              let _, state = SessionWire.read (Some s.Head) wire |> ok "read"
+
+              match Session.replay state "q1" with
+              | ReplayVerdict.Reached _ -> ()
+              | other -> failtestf "q1: %A" other
+
+              match Session.replay state "q2" with
+              | ReplayVerdict.Refused code -> Expect.equal code RowCapReached.code "q2 refused again"
+              | other -> failtestf "q2: %A" other
+
+              // falsifier: a record that claims q2 finished diverges, the replay refusing where it answered
+              let q2 = state.Requests.["q2"]
+
+              let forged =
+                  { state with
+                      Requests =
+                          state.Requests
+                          |> Map.add
+                              "q2"
+                              { q2 with
+                                  Outcome = Some(Outcome.Finished(2, ResultDigest.Plain(SessionHash.digest "x"), "t")) } }
+
+              match Session.replay forged "q2" with
+              | ReplayVerdict.Diverged(_, replayed) -> Expect.equal replayed RowCapReached.code "named"
+              | other -> failtestf "forged q2: %A" other
+
+              // a statement without a cap writes no member, so an older record keeps its bytes
+              let recorded = fst state.Requests.["q1"].Statement.Value
+              let uncapped = { recorded with RowCap = None }
+
+              let ran = SessionWire.encodeOp (SessionOp.Ran("q", uncapped, "t"))
+              Expect.isFalse (ran.Contains "rowCap") "absent when there is no cap"
+              Expect.equal (SessionWire.decodeOp ran |> ok "decode") (SessionOp.Ran("q", uncapped, "t")) "reads back"
+
+          testCase "a bundle states the trim, verifies by replay, and a bundle that hides it does not"
+          <| fun _ ->
+              let s, _, _ = cappedSession ()
+              let bundle = ReplayVerifier.ofSession "q1" [] None s |> ok "ofSession q1"
+              Expect.equal bundle.TrimmedAt (Some 2) "trimmed at the cap"
+
+              let encoded = ReplayVerifier.encode bundle
+              Expect.stringContains encoded "\"trimmedAt\":2" "on the wire"
+              let decoded = ReplayVerifier.decode encoded |> ok "decode"
+              Expect.equal decoded bundle "round-trips"
+
+              Expect.isError
+                  (ReplayVerifier.ofSession "q2" [] None s)
+                  "a refused request has no finished result to bundle"
+
+              let inputs: ReplayInputs =
+                  { Model = cappedModel
+                    Subject = analyst
+                    AdmitMode = AdmitMode.AdHoc
+                    Table = "orders"
+                    Operands = []
+                    Pipeline = trimmedPipeline
+                    Bindings = Bindings.none
+                    Dialect = ReferenceDialect.dialect
+                    DialectVersion = Some "1.0"
+                    Snapshot = held
+                    Execute = ReplayVerifier.ofDialectExecutor ReferenceDialect.execute
+                    CurrentFingerprint = None
+                    ReportedSchema = None
+                    Secret = None
+                    VerifySignature = None }
+
+              Expect.equal (ReplayVerifier.verify inputs bundle) BundleReplayVerdict.Verified "verified"
+
+              Expect.equal
+                  (ReplayVerifier.verify inputs { bundle with TrimmedAt = None })
+                  BundleReplayVerdict.ResultMismatch
+                  "a bundle hiding the trim does not verify"
+
+              // and a bundle without a trim writes no member
+              let plain = drive model (engine model (ref 0))
+              let untrimmed = ReplayVerifier.ofSession "q1" [] None plain |> ok "ofSession plain"
+              Expect.equal untrimmed.TrimmedAt None "nothing cut"
+              Expect.isFalse ((ReplayVerifier.encode untrimmed).Contains "trimmedAt") "absent when nothing was cut" ]

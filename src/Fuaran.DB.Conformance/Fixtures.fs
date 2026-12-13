@@ -947,3 +947,81 @@ module Fixtures =
     /// Every fixture of the kit.
     let all: Fixture list =
         subset @ differences @ refusals @ derives @ grouped @ counts @ staged @ seeded
+
+    // ---- reads above a row cap (DECISIONS.md D36) ----
+
+    /// The capped ceiling: below the eight rows of `orders`, so a read with steps left after the split
+    /// meets a statement whose rows were cut.
+    let cappedCeiling = 3
+
+    /// The seed's model under the capped ceiling. Its tables are the seed's, so a host seeded with
+    /// `physical` serves both.
+    let cappedModel: ModelNode =
+        { model with
+            Children =
+                model.Children
+                |> List.map (fun n ->
+                    match n.Kind with
+                    | NodeKind.Limit l ->
+                        { n with
+                            Kind = NodeKind.Limit { l with MaxRows = cappedCeiling } }
+                    | _ -> n) }
+
+    /// The reads over `orders` under `cappedModel`, each ending in a limit within its ceiling: run by
+    /// `Kit.runCapped` under the cut law (`PlacementLaws.cutVerdict`), never by `Kit.run`, and not
+    /// emitted. Over the reference, steps that read across rows are refused, steps that work row by row
+    /// are trimmed or refused for want of rows, and reads within the cap agree.
+    let capped: Fixture list =
+        let read (id: string) (description: string) (pipeline: Transform list) =
+            { fixture id description "orders" [] with
+                Pipeline = pipeline }
+
+        let running =
+            Window
+                { PartitionBy = []
+                  OrderBy = [ "id", Asc ]
+                  Fn = CumulSum
+                  Of = "qty"
+                  As = "run" }
+
+        let lowerChannel = fn Lower [ Col "channel" ]
+
+        [ read
+              "capped-sort-window"
+              "a sort that does not lower, then a running sum: reads across the cut rows"
+              [ Sort [ Slot.Lit "id", Asc ]; running; Limit(Slot.Lit 2, Slot.Lit 0) ]
+          read
+              "capped-distinct"
+              "a distinct left after the split: reads across the cut rows"
+              [ Project [ "channel", "channel" ]; Distinct; Limit(Slot.Lit 3, Slot.Lit 0) ]
+          read
+              "capped-pivot"
+              "a pivot left after the split: reads across the cut rows"
+              [ Pivot
+                    { Index = [ "flag" ]
+                      On = "channel"
+                      Values = "qty"
+                      Agg = Sum }
+                Limit(Slot.Lit 2, Slot.Lit 0) ]
+          read
+              "capped-row-by-row"
+              "a filter and a derive that work row by row, a closing limit the rows kept fill, and a projection"
+              [ Filter(Binary(Ne, lowerChannel, str "phone"))
+                Derive("twice", Binary(Mul, Col "qty", int 2))
+                Limit(Slot.Lit 2, Slot.Lit 0)
+                Project [ "id", "id"; "twice", "twice" ] ]
+          read
+              "capped-short"
+              "a filter that may leave the rows kept short of the closing limit"
+              [ Filter(eq lowerChannel (str "phone")); Limit(Slot.Lit 1, Slot.Lit 0) ]
+          read
+              "capped-within"
+              "a filter that lowers to the cap exactly, then a sort and a running sum: nothing cut"
+              [ Filter(Binary(Le, Col "id", int cappedCeiling))
+                Sort [ Slot.Lit "id", Asc ]
+                running
+                Limit(Slot.Lit 2, Slot.Lit 0) ]
+          read
+              "capped-page"
+              "a page that lowers whole: nothing left, nothing cut"
+              (page (Slot.Lit "id") Asc (Slot.Lit 2) (Slot.Lit 0)) ]

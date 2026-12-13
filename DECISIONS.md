@@ -63,6 +63,72 @@ Breaking in the `0.9.0` draft slot.
 *Reopen* (2) when a model-side ceiling on grant levels is decided; (6) when the SQL Server leg is armed and an
 escaped `LIKE` under a stated binary collation can be certified, or when a dialect lowers `Distinct`.
 
+## 2026-12-13 — D36: a statement with steps left asks one row past the row ceiling, and an answer is never read across a cut (Phase 103)
+
+D27.1 capped every admitted statement at `MaxRows`, wrapping a statement that stopped at an unordered limit or an
+early fold-split boundary in an unordered `Ordered(form, [], MaxRows, 0)`. The cap is right for the rows that cross
+the wire, but the steps left after the split then ran over whatever the engine returned, and nothing said whether
+that was all the rows. The policy requires a bounding `Limit` of at most `MaxRows` with only non-growing steps after
+it (D27, `Policy.Limits`), so a cut arises exactly when that limit is in the local suffix and the statement's rows
+outnumber the cap. Reproduced at `0.9.0`-draft before this change, in process over the reference engine, on a
+1,000-row table under `MaxRows = 100`: a running sum after a sort, a running sum before one (ascending and descending),
+a distinct (86 values, answered as fewer) and a pivot each answered over the first 100 rows the statement returned
+and disagreed with the reference over the whole table; only the control, a sort and limit that lower whole, agreed.
+Breaking in the `0.9.0` draft slot. D27.1 is amended in place.
+
+1. **The sentinel.** With steps left after the split, the statement asks for `MaxRows + 1` rows and states `MaxRows`
+   as its `RowCap`; a result longer than `RowCap` was cut. A statement that already ends in a page has its bound
+   limit clamped to `MaxRows + 1` (so a page within the cap is unchanged), and the wrap of D27.1 asks for
+   `MaxRows + 1`, or `max 0 n + max 0 offset` when the sole step left is a literal `Limit(n, offset)` needing fewer.
+   With nothing left after the split, the statement is byte-identical to before and states no cap: the policy's
+   bounding limit lowered, so no row is cut. The limit is a parameter in every dialect, so no text moves. At
+   `Int32.MaxValue` the sentinel cannot be asked for in an `int` parameter; the statement asks for `Int32.MaxValue`
+   and states one less as its cap, so a result of exactly `Int32.MaxValue` rows reads as cut, the conservative side.
+2. **The one reader of a cut result.** `FoldSplit.answer` reads the rows and runs the steps left. Within the cap it
+   is `Statement.toTable` then `finish`. Over it, the first `MaxRows` rows are kept, and the answer is given
+   (`Answer.TrimmedAt = Some MaxRows`) only when every step before the suffix's first `Limit` works row by row (a
+   filter, a projection, a derive, a definition), every step after it keeps every row (a projection, a derive, a
+   definition), and the rows kept leave the limit `offset + n` rows to read; with no limit left, every row kept must
+   survive. Otherwise it is `Unanswered.RowCapReached { MaxRows; Step; Verb }` (`DB-ROW-CAP-REACHED`), naming the
+   first step that reads across rows (by its planned index and the verb `FoldSplit.describe` uses), or the limit the
+   rows kept could not fill. A trimmed answer is one the whole result also gives: an unordered limit may keep any
+   `n` of the rows, and after a lowered page the rows kept are a prefix of its order. `Statement.toTable` refuses a
+   result longer than `RowCap`, so a reader that does not know of the cut cannot hand one back, and
+   `FoldSplit.acrossRows` names the offending step before anything runs. The remedies the refusal states are the two
+   there are: raise the declared row limit, or reduce the rows before that step with steps that lower.
+3. **Exact, and conservative where exactness would need the cut rows.** Every step the rule refuses reads across
+   rows or can multiply or bring in rows (a join, an unpivot, a union); a filter after the closing limit, or a sort
+   after it, is refused too, though over a full pick it would be sound, so that a trimmed answer is checkable row
+   for row (below). A trimmed answer reads only the rows kept, so a row the reference would refuse to evaluate among
+   the cut rows is never met, as an engine's own `LIMIT` never meets it either.
+4. **The law, at every engine the gate reaches.** `PlacementLaws.cutVerdict` judges a read over more rows than its
+   cap against the reference over the whole table: the same answer as a bag when nothing was cut, a trim with as
+   many rows as the reference answers (at most `MaxRows`) each one a row the whole read keeps before its closing
+   limit, or a refusal by name, and a refusal only when rows were cut. `PlacementLaws.cutLaws` runs it over the
+   sampled placement cases closed by a limit and admitted under a ceiling of two or three rows, through every
+   shipped dialect's lowering, and must reach all three outcomes; a falsifier engine that drops a row turns it red.
+   The kit's capped reads (`Fixtures.capped` under `Fixtures.cappedModel`, run by `Kit.runCapped`, neither in
+   `Fixtures.all` nor emitted) take the law against the in-memory interpreter, in-process DuckDB, and the SQL Server
+   and PostgreSQL legs when armed (Pending at this decision). The differential fuzzer moves each case above a cap of
+   two or three rows and accepts the law's verdicts, never a wrong table.
+5. **On the record.** `StatementRecord.RowCap` records the cap (wire member `rowCap`, written only when present), so
+   a `Returned` count above it records the cut; the rows recorded are the rows returned, the sentinel included. A
+   refused run is `Failed` with `DB-ROW-CAP-REACHED` (`RunFailure.RowCapReached`). `Session.replay` reads the
+   captured rows through `FoldSplit.answerWith` and reaches a trim's digest again, or `ReplayVerdict.Refused` for a
+   refusal it reproduces; a record claiming an answer the replay refuses diverges. `VerificationBundle.TrimmedAt`
+   states a trim (predicate member `trimmedAt`, written only when present), and `ReplayVerifier.verify` reads the
+   snapshot through `FoldSplit.answer` and refuses a bundle whose trim differs. Each new member follows D17.5: every
+   existing vector keeps its bytes, and an older reader refuses a stream or bundle that records one.
+
+*Not taken:* a flag on the result (answer over the cut rows and mark the table "possibly incomplete"). A flag is
+advisory: every consumer would have to read it, a figure computed from a running sum or a distinct over a cut set is
+wrong rather than incomplete, and the cost of refusing is one of two remedies the caller controls. A typed refusal,
+with the trim reserved for the case where the answer is provably one the whole result gives, keeps the rule that no
+answer is read across a cut. D37.6 reaches the same rule for the lookup from the other side: a lookup is refused
+unless the statement carries all of it, so its statement states no cap and this decision never applies to it.
+
+*Reopen* (3) if a consumer needs a post-limit sort or filter over a cut result; (1) when Core gains a 64-bit integer.
+
 ## 2026-12-13 — D35: admission holds every expression to the lowering's depth and node ceilings (Phase 98)
 
 D27 gave the SQL lowering two ceilings on an expression, 64 levels of nesting and 1024 nodes, walked so
@@ -368,13 +434,17 @@ upstream-blocked premise:
 
 Eight rulings; D4.5, D8, D11, D15.5 and D25 are amended in place.
 
-1. **`MaxRows` is enforced at the SQL boundary for every admitted statement.** `FoldSplit.lower` passes
+1. **`MaxRows` is enforced at the SQL boundary for every admitted statement** (amended by D36, Phase 103: with
+   steps left after the split, the statement asks for one row more than `MaxRows` and states `MaxRows` as its
+   `RowCap`, and `FoldSplit.answer` reads a longer result as cut). `FoldSplit.lower` passes
    `Some admitted.Limits.MaxRows` into `FoldSplit.enforceMaxRows`:
-   - If the lowered form already ends in `Relation.Ordered`, its bound limit parameter is clamped to `<= MaxRows`.
+   - If the lowered form already ends in `Relation.Ordered`, its bound limit parameter is clamped to `<= MaxRows`
+     (`<= MaxRows + 1` with steps left, D36).
    - Otherwise (`UnorderedLimit`, early `FoldSplit`, or any uncapped prefix), the form is wrapped in an unordered
      `Relation.Ordered(form, [], capOrd, zeroOrd)` so the SQL statement itself never returns more than `MaxRows`
-     rows. When the sole remaining suffix step is a literal `Limit(n, offset)`, the SQL cap tightens to
-     `min MaxRows (max 0 n + max 0 offset)`.
+     rows (`MaxRows + 1` with steps left, the extra row saying the rows were cut, D36). When the sole remaining
+     suffix step is a literal `Limit(n, offset)`, the SQL cap tightens to `min MaxRows (max 0 n + max 0 offset)`
+     (`min (MaxRows + 1) (…)`, D36).
    - `Split.Lowered` and `Split.Boundary` remain unchanged (`UnorderedLimit` / early boundary still named as before),
      and `FoldSplit.lowerUnchecked` (used by `PlacementLaws`) stays uncapped (`maxRows = None`).
 2. **Joined row-policy redaction resolves `_right` and `_right_N` suffixes.** `Recording.reads` resolves every

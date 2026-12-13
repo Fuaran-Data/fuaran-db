@@ -612,6 +612,45 @@ let tests =
 
                   Expect.equal (Kit.counts report) (List.length Fixtures.all, 0, 0) "every fixture agreed"
 
+          // Phase 103 (DECISIONS.md D36): the capped reads, over more rows than their cap.
+          testCase
+              "the capped reads take the cut law's verdicts over the in-memory interpreter, through the reference dialect"
+          <| fun _ ->
+              let verdicts =
+                  Fixtures.capped
+                  |> List.map (fun f -> f.Id, snd (Kit.cutFixture ReferenceDialect.dialect memoryHost.Execute f))
+
+              for id, v in verdicts do
+                  printfn "capped read (reference, in memory): %s %A" id v
+
+              let kind (v: PlacementLaws.CutVerdict) =
+                  match v with
+                  | PlacementLaws.CutVerdict.Agreed -> "agreed"
+                  | PlacementLaws.CutVerdict.Trimmed -> "trimmed"
+                  | PlacementLaws.CutVerdict.Refused r -> sprintf "refused at %d (%s)" r.Step r.Verb
+                  | PlacementLaws.CutVerdict.Broken why -> "BROKEN: " + why
+
+              Expect.equal
+                  (verdicts |> List.map (fun (id, v) -> id, kind v))
+                  [ "capped-sort-window", "refused at 1 (sort)"
+                    "capped-distinct", "refused at 2 (distinct)"
+                    "capped-pivot", "refused at 1 (pivot)"
+                    "capped-row-by-row", "trimmed"
+                    "capped-short", "refused at 2 (limit)"
+                    "capped-within", "agreed"
+                    "capped-page", "agreed" ]
+                  "each capped read, as the reference engine returns its rows"
+
+          testCase "the capped reads hold the cut law over the in-memory interpreter, through the SQL Server dialect"
+          <| fun _ ->
+              match Kit.runCapped SqlServer.dialect memoryHost with
+              | Error e -> failtest e
+              | Ok report ->
+                  Kit.describe report
+                  |> List.iter (printfn "capped reads (sqlserver, in memory): %s")
+
+                  Expect.equal (Kit.counts report) (List.length Fixtures.capped, 0, 0) "every capped read held"
+
           testCase "the kit agrees with the reference over the in-memory interpreter, through the SQL Server dialect"
           <| fun _ ->
               match Kit.run SqlServer.dialect memoryHost with
@@ -989,6 +1028,20 @@ let tests =
                              u
 
                          Expect.equal u 0 "no fixture differs unexpectedly"
+
+                     testCase "the capped reads against the configured SQL Server hold the cut law (Phase 103)"
+                     <| fun _ ->
+                         let report =
+                             withDatabase "fuaran_db_capped_" connectionString (fun conn ->
+                                 match Kit.runCapped SqlServer.dialect (sqlHost conn) with
+                                 | Ok report -> report
+                                 | Error e -> failtestf "the seed could not be placed: %s" e)
+
+                         Kit.describe report
+                         |> List.iter (printfn "capped reads (sqlserver, engine): %s")
+
+                         let _, _, u = Kit.counts report
+                         Expect.equal u 0 "no capped read answered over a cut set of rows"
 
                      testCase "the staged shapes against the configured SQL Server equal the reference"
                      <| fun _ ->

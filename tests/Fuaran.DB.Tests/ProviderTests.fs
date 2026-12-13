@@ -2705,17 +2705,14 @@ module private RowCap =
     let ofTag (tag: string) =
         Filter(Binary(Eq, ApplyFn(Lower, [ Col "tag" ]), Lit(Str tag)))
 
-    let bagOf (t: Table) =
-        [ for i in 0 .. Table.rowCount t - 1 -> t.Columns |> List.map (Column.cell i) ]
-        |> List.countBy id
-        |> Map.ofList
-
-    /// Every row of `a` is a row of `b`, as often or less.
-    let within (a: Table) (b: Table) =
-        let b = bagOf b
-
-        bagOf a
-        |> Map.forall (fun row n -> Map.tryFind row b |> Option.exists (fun m -> n <= m))
+    /// The read over `table` whole, as the cut law takes it.
+    let caseOf (table: Table) (pipeline: Transform list) : PlacementCase =
+        { Model = model
+          Source = Ref "events"
+          Pipeline = (admitted pipeline).Pipeline
+          Operands = []
+          Bindings = Bindings.none
+          Tables = Map.ofList [ "events", table ] }
 
 [<Tests>]
 let rowCapTests =
@@ -2732,7 +2729,49 @@ let rowCapTests =
 
     testList
         "a row-capped statement with steps left over (Phase 103)"
-        [ testCase "each pipeline whose suffix reads across a cut result is refused, naming the cap and the step"
+        [ testCase "the cut law holds over generated reads above their cap, reaching agreed, trimmed and refused"
+          <| fun _ ->
+              let results = PlacementLaws.cutLaws d ReferenceDialect.execute seed iterations
+              census "the cut law (reference dialect)" results
+              Expect.isEmpty (failed results) "the cut law holds, and reaches every outcome"
+
+          testCase "the cut law holds through every shipped dialect's lowering, over the reference engine"
+          <| fun _ ->
+              for dialect in [ SqlServer.dialect; PostgreSql.dialect; DuckDb.dialect ] do
+                  let results = PlacementLaws.cutLaws dialect ReferenceDialect.execute seed iterations
+                  census (sprintf "the cut law (%s, reference engine)" dialect.Name) results
+                  Expect.isEmpty (failed results) (dialect.Name + ": the cut law holds")
+
+          testCase "the cut law goes red over an engine that drops a row (its falsifier)"
+          <| fun _ ->
+              let dropping: PlacementLaws.Executor =
+                  fun statement tables ->
+                      ReferenceDialect.execute statement tables
+                      |> Result.map (fun rows -> if List.length rows > 1 then List.tail rows else rows)
+
+              let results = PlacementLaws.cutLaws d dropping seed iterations
+              Expect.isFalse (results |> List.head |> _.Passed) "a dropped row is caught"
+
+          testCase "the seven pipelines over 1,000 rows take the cut law's verdict"
+          <| fun _ ->
+              for id, pipeline, across in RowCap.cases do
+                  let l = RowCap.lowered d pipeline
+                  let rows = RowCap.rows l table
+
+                  let c = RowCap.caseOf table pipeline
+
+                  match
+                      PlacementLaws.cutVerdict
+                          c
+                          l
+                          (List.length rows)
+                          (FoldSplit.answer l RowCap.unresolved Bindings.none rows)
+                  with
+                  | PlacementLaws.CutVerdict.Refused _ when across -> ()
+                  | PlacementLaws.CutVerdict.Agreed when not across -> ()
+                  | other -> failtestf "%s: %A" id other
+
+          testCase "each pipeline whose suffix reads across a cut result is refused, naming the cap and the step"
           <| fun _ ->
               for id, pipeline, across in RowCap.cases do
                   let l, answered = RowCap.answer table pipeline
@@ -2847,9 +2886,14 @@ let rowCapTests =
                   Expect.equal a.TrimmedAt (Some RowCap.maxRows) "read from the first 100 rows"
                   Expect.equal (Table.rowCount a.Table) 10 "the limit, filled"
 
-                  match RowCap.reference table (List.filter (fun t -> t <> RowCap.page 10) pipeline) with
-                  | Ok whole -> Expect.isTrue (RowCap.within a.Table whole) "every row one the whole read keeps"
-                  | Error e -> failtestf "%A" e
+                  Expect.equal
+                      (PlacementLaws.cutVerdict
+                          (RowCap.caseOf table pipeline)
+                          l
+                          (List.length (RowCap.rows l table))
+                          answered)
+                      PlacementLaws.CutVerdict.Trimmed
+                      "every row one the whole read keeps, as many as it answers"
               | other -> failtestf "%A" other
 
           testCase "a closing limit the rows kept cannot fill, and a step after it that reads across rows, refuse"
