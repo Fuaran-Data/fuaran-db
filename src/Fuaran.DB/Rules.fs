@@ -100,6 +100,24 @@ module ModelRules =
     [<Literal>]
     let AppendOnlyUnkeyed = "DB-APPEND-ONLY-UNKEYED"
 
+    /// A lookup declaration names a column that is not a column of its own table (Phase 39,
+    /// DECISIONS.md D37).
+    [<Literal>]
+    let LookupColumn = "DB-LOOKUP-COLUMN"
+
+    /// A lookup declaration names a column that does not hold text: a lookup resolves a named value
+    /// to its stored spelling, and a search text matches only text.
+    [<Literal>]
+    let LookupType = "DB-LOOKUP-TYPE"
+
+    /// A lookup declaration's bound is not positive.
+    [<Literal>]
+    let LookupBound = "DB-LOOKUP-BOUND"
+
+    /// Two lookup declarations name one column.
+    [<Literal>]
+    let LookupRepeated = "DB-LOOKUP-REPEATED"
+
     /// Every code a model rule can report.
     let codes =
         [ JoinDangling
@@ -123,7 +141,11 @@ module ModelRules =
           KeyColumn
           KeyRepeated
           TableDeclaresTwice
-          AppendOnlyUnkeyed ]
+          AppendOnlyUnkeyed
+          LookupColumn
+          LookupType
+          LookupBound
+          LookupRepeated ]
 
     let private defect code (message: string) (node: string) related : Defect<string> =
         { Defect.create code Severity.Error message (Some node) with
@@ -269,6 +291,7 @@ module ModelRules =
                           [ m.Column ] ]
                 | Some _ -> []
             | NodeKind.Key _
+            | NodeKind.Lookup _
             | NodeKind.AppendOnly _
             | NodeKind.Model _
             | NodeKind.Source _
@@ -298,7 +321,8 @@ module ModelRules =
                     | NodeKind.Join _
                     | NodeKind.Measure _
                     | NodeKind.RowPolicy _
-                    | NodeKind.Limit _ -> ks, ms)
+                    | NodeKind.Limit _
+                    | NodeKind.Lookup _ -> ks, ms)
                 ([], [])
 
         let keyDefects =
@@ -360,6 +384,67 @@ module ModelRules =
         @ twice "append-only mark" marks
         @ unkeyed
 
+    /// A table's lookup declarations (Phase 39, DECISIONS.md D37): each names a text column of its own
+    /// table, states a positive bound, and no two name one column.
+    let private lookupRules (t: ModelNode) (spec: TableSpec) : Defect<string> list =
+        let own = Model.columns t
+        let lookups = Model.lookups t
+
+        let each =
+            lookups
+            |> List.collect (fun (n, l) ->
+                let column =
+                    match own |> List.tryFind (fun (c, _) -> c.Id = l.ColumnId) with
+                    | None ->
+                        [ defect
+                              LookupColumn
+                              (sprintf
+                                  "lookup '%s' names '%s', which is not a column of table '%s'; its columns are: %s"
+                                  l.Name
+                                  l.ColumnId
+                                  spec.Name
+                                  (own |> List.map (fun (c, _) -> c.Id) |> String.concat ", "))
+                              n.Id
+                              [ t.Id ] ]
+                    | Some(_, c) when c.Type <> StringType ->
+                        [ defect
+                              LookupType
+                              (sprintf
+                                  "lookup '%s' names column '%s', a %s column; a lookup matches text and needs a string column"
+                                  l.Name
+                                  c.Name
+                                  (ColumnType.tag c.Type))
+                              n.Id
+                              [ l.ColumnId ] ]
+                    | Some _ -> []
+
+                let bound =
+                    if l.MaxValues < 1 then
+                        [ defect
+                              LookupBound
+                              (sprintf "lookup '%s' declares maxValues %d; it must be positive" l.Name l.MaxValues)
+                              n.Id
+                              [] ]
+                    else
+                        []
+
+                column @ bound)
+
+        let repeated =
+            lookups
+            |> List.groupBy (fun (_, l) -> l.ColumnId)
+            |> List.collect (fun (c, ls) ->
+                match ls with
+                | _ :: (second, _) :: _ ->
+                    [ defect
+                          LookupRepeated
+                          (sprintf "table '%s' declares more than one lookup of column '%s'" spec.Name c)
+                          second.Id
+                          [ t.Id ] ]
+                | _ -> [])
+
+        each @ repeated
+
     let private tableRules (root: ModelNode) : Defect<string> list =
         Model.tables root
         |> List.collect (fun (t, spec) ->
@@ -385,6 +470,7 @@ module ModelRules =
                                 p.Id
                                 [ t.Id ])
                     | NodeKind.Key _
+                    | NodeKind.Lookup _
                     | NodeKind.AppendOnly _
                     | NodeKind.Model _
                     | NodeKind.Source _
@@ -401,7 +487,7 @@ module ModelRules =
                 |> List.map (fun (c, _) ->
                     defect NameDuplicate (sprintf "table '%s' names column '%s' more than once" spec.Name c) t.Id [])
 
-            policies @ duplicates @ writeRules t spec)
+            policies @ duplicates @ writeRules t spec @ lookupRules t spec)
 
     let private modelRules (root: ModelNode) : Defect<string> list =
         let rootDefects, declared =
@@ -453,6 +539,7 @@ module ModelRules =
                     |> Option.map (fun m -> defect LimitNonPositive m n.Id [])
                     |> Option.toList
                 | NodeKind.Key _
+                | NodeKind.Lookup _
                 | NodeKind.AppendOnly _
                 | NodeKind.Model _
                 | NodeKind.Source _
@@ -486,6 +573,7 @@ module ModelRules =
         match n.Kind with
         | NodeKind.Table _ -> true
         | NodeKind.Key _
+        | NodeKind.Lookup _
         | NodeKind.AppendOnly _
         | NodeKind.Model _
         | NodeKind.Source _
@@ -589,6 +677,7 @@ module ModelRules =
 
                 (pairs |> List.collect (pairDefects root src name own)) @ coverage
             | NodeKind.Key _
+            | NodeKind.Lookup _
             | NodeKind.AppendOnly _
             | NodeKind.Source _
             | NodeKind.Model _

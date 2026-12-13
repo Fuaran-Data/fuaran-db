@@ -41,6 +41,7 @@ module internal PolicyFloor =
             match n.Kind with
             | NodeKind.RowPolicy p -> Some p
             | NodeKind.Key _
+            | NodeKind.Lookup _
             | NodeKind.AppendOnly _
             | NodeKind.Model _
             | NodeKind.Source _

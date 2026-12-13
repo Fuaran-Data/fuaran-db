@@ -229,6 +229,7 @@ module Recording =
                         match t.Kind with
                         | NodeKind.Table spec -> Some(spec.Physical, c.Classification)
                         | NodeKind.Key _
+                        | NodeKind.Lookup _
                         | NodeKind.AppendOnly _
                         | NodeKind.Model _
                         | NodeKind.Source _

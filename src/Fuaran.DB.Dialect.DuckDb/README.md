@@ -110,6 +110,15 @@ reference evaluator. The conformance kit has a fixture that reaches each one.
 | Date truncation | Refused: `DatePart` and `DateDiffDays` run locally. | `difference-date-truncation` | agreed, boundary at the refusal |
 | Integer width of a pushed `Sum` | Decoded: `CAST(sum(x) AS BIGINT)` reaches `decodeCell`, which refuses past int32 with `OverflowError`. | `sum-int-overflow` | agreed |
 
+## The value lookup
+
+A value lookup (`ValueLookup`, `DECISIONS.md` D37) lowers whole for every comparison it offers, and reads the
+search text literally in each: an **exact** match is `=`, a **prefix** match `starts_with(column, text)` and a
+**contains** match `contains(column, text)`. None of the three reads a pattern, so no character of the text is a
+wildcard and nothing needs escaping. Each compares under the `POSIX` collation the dialect reads every string
+under: case-sensitively, by code point. The grouping and the sort that follow use the same collation. The suite
+runs the lookup in process against DuckDB and checks each answer against the reference.
+
 ## Certification
 
 `tests/Fuaran.DB.Tests/DuckDbTests.fs` executes the entire `Fuaran.DB.Conformance` kit in-process against

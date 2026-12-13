@@ -118,5 +118,23 @@
     "as": "node",
     "input": "{\"$type\":\"appendOnly\",\"children\":[],\"id\":\"a\",\"name\":\"x\"}",
     "code": "DB-WIRE-UNKNOWN-FIELD"
+  },
+  {
+    "name": "lookup-missing-bound",
+    "as": "node",
+    "input": "{\"$type\":\"lookup\",\"column\":\"c:a\",\"id\":\"u\",\"name\":\"x\"}",
+    "code": "DB-WIRE-MISSING-FIELD"
+  },
+  {
+    "name": "lookup-bound-not-an-integer",
+    "as": "node",
+    "input": "{\"$type\":\"lookup\",\"column\":\"c:a\",\"id\":\"u\",\"maxValues\":\"5\",\"name\":\"x\"}",
+    "code": "DB-WIRE-WRONG-SHAPE"
+  },
+  {
+    "name": "lookup-with-children",
+    "as": "node",
+    "input": "{\"$type\":\"lookup\",\"children\":[],\"column\":\"c:a\",\"id\":\"u\",\"maxValues\":5,\"name\":\"x\"}",
+    "code": "DB-WIRE-UNKNOWN-FIELD"
   }
 ]

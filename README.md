@@ -20,6 +20,11 @@ what it can check.
   exists, and lowers to one parameterised multi-row `INSERT`, a statement of its own type that no read path
   accepts. There is no update, no delete, no upsert and no transaction held across statements
   ([`DECISIONS.md`](DECISIONS.md) D34).
+- **A named value resolves to its stored spelling.** A column its table declares for lookup may be asked which
+  stored values a search text matches (exact, by prefix or as contained, the text read literally). The lookup is
+  an ordinary pipeline the policy admits, under a row-level grant and the table's row policies, bounded, answered
+  only from a statement that carries all of it, and its answer says when the bound cut the list short
+  ([`DECISIONS.md`](DECISIONS.md) D37).
 - **What passed over a connection is recorded** as its own op-stream, so a published figure can name the
   statement, the schema and the moment it came from.
 
@@ -53,6 +58,11 @@ The one write is checked here too (`Append.admit`): the table must be marked app
 name each of its columns once, each cell must fit its column and no key cell may be null, and the writer must hold
 a write grant for every column's classification; a refusal is named by a `DB-WRITE-*` code and refuses the whole
 append.
+The value lookup is built here too (`ValueLookup.build`, `authorise`, `admit`, `placed`, `answer`): a table's
+`lookup` declaration names a text column and a bound; the lookup is a filter, a grouping on the column, a sort and
+a `Limit` one past the bound, and is refused by a `DB-LOOKUP-*` code where the column is not declared, the subject
+does not read it row by row, or the statement would leave any step of it to run locally over capped rows. A
+projection carries a declaration only for a subject reading its column row by row.
 `Fuaran.DB.Provider` lowers an admitted pipeline and an admitted append, and nothing else: the dialect seam, the fold split that
 lowers the longest reducing prefix to one parameterised statement and runs the rest locally, the write's lowering to
 one `INSERT` with every value a parameter (`Write.lower`), the named

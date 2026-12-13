@@ -265,6 +265,7 @@ module ModelProjectionLaws =
                             Predicate = Binary(Ne, Col "k", Lit(Int 2)) }
                 | NodeKind.Limit l -> NodeKind.Limit { l with MaxRows = l.MaxRows + 1 }
                 | NodeKind.Key _
+                | NodeKind.Lookup _
                 | NodeKind.AppendOnly _
                 | NodeKind.Join _
                 | NodeKind.Measure _ -> n.Kind

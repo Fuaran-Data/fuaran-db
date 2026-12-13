@@ -12,6 +12,7 @@ module internal PolicyLimits =
             match n.Kind with
             | NodeKind.Limit l -> Some l
             | NodeKind.Key _
+            | NodeKind.Lookup _
             | NodeKind.AppendOnly _
             | NodeKind.Model _
             | NodeKind.Source _

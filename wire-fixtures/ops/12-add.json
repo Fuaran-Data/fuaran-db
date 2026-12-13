@@ -1,0 +1,1 @@
+{"$type":"add","node":{"$type":"lookup","column":"c:orders.channel","id":"u:orders.channel","maxValues":20,"name":"channel"},"parent":"t:orders"}
