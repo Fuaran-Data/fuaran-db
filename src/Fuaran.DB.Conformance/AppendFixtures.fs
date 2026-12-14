@@ -283,9 +283,11 @@ module AppendFixtures =
         |> Result.bind (Write.lower dialect >> Result.mapError Choice2Of2)
 
     let private readTable (lowered: Lowered) (rows: Cell list list) : Result<Table, EvalError> =
-        match Statement.toTable lowered.Statement rows with
-        | Error e -> Error(UnresolvedSource(sprintf "the read-back could not be read: %A" e))
-        | Ok t -> FoldSplit.finish lowered (fun name -> Error(UnresolvedSource name)) Bindings.none t
+        match FoldSplit.answer lowered (fun name -> Error(UnresolvedSource name)) Bindings.none rows with
+        | Ok answer -> Ok answer.Table
+        | Error(Unanswered.Evaluation e) -> Error e
+        | Error(Unanswered.Unreadable e) -> Error(UnresolvedSource(sprintf "the read-back could not be read: %A" e))
+        | Error(Unanswered.RowCapReached r) -> Error(UnresolvedSource(sprintf "the read-back was cut: %A" r))
 
     /// Run one fixture through `dialect` and the host.
     let runFixture (dialect: Dialect) (host: WriteHost) (f: AppendFixture) : AppendReport =
