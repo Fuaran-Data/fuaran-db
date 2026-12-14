@@ -198,6 +198,103 @@ module DuckDb =
         | RollingMean -> call ("avg(" + v + ")")
         | NTile _ -> call "ntile()"
 
+    // ---- the exact rounding (DECISIONS.md D41) ----
+
+    /// The places DuckDB holds an exact decimal at: `DECIMAL(38, 10)`.
+    let private decimalScale = 10
+
+    /// Why an exact rounding is not lowered, or `None` where the route computes the reference's answer.
+    let private roundingRefusal (scale: int) (operands: ColumnType list) (places: int) : string option =
+        if operands |> List.exists (fun t -> t <> IntType && t <> DecimalType) then
+            Some "an exact rounding reads an int or a decimal; the reference refuses any other operand"
+        elif scale > decimalScale then
+            Some(
+                sprintf
+                    "DuckDB holds an exact decimal as DECIMAL(38, 10), so a rounding to %d places would leave the type every decimal of the statement is held in"
+                    scale
+            )
+        elif places > decimalScale then
+            Some(
+                sprintf
+                    "a decimal value written to %d places reaches the rounding, and DuckDB's route reads each operand at DECIMAL(38, 10), which would round it first"
+                    places
+            )
+        else
+            None
+
+    /// An operand as an exact HUGEINT and the places it was scaled by: an int as it is; a decimal at its
+    /// ten places, its integer and fractional parts converted apart so no conversion rounds. A decimal
+    /// computed to more places, which no written value reaches (`roundingRefusal`), raises rather than
+    /// being rounded.
+    let private unscaled (ty: ColumnType) (x: string) : string * int =
+        match ty with
+        | DecimalType ->
+            let x10 = "CAST(" + x + " AS DECIMAL(38, 10))"
+
+            "(CASE WHEN "
+            + x
+            + " IS NULL OR "
+            + x10
+            + " = "
+            + x
+            + " THEN CAST(trunc("
+            + x10
+            + ") AS HUGEINT) * "
+            + ExactRounding.power decimalScale
+            + " + CAST(("
+            + x10
+            + " - trunc("
+            + x10
+            + ")) * "
+            + ExactRounding.power decimalScale
+            + " AS HUGEINT) ELSE error('an operand of an exact rounding carries more than ten places') END)",
+            decimalScale
+        | IntType
+        | FloatType
+        | BoolType
+        | StringType
+        | DateType
+        | TimestampType _ -> "CAST(" + x + " AS HUGEINT)", 0
+
+    /// The exact rounding over its rendered operands (D41): both operands as HUGEINT integers, the
+    /// dividend scaled so their quotient is the answer times `10^scale`, divided with `//` and `%`
+    /// (truncated toward zero, null over a zero divisor), rounded once by the remainder, and read back
+    /// as `DECIMAL(38, 10)`. An integer past HUGEINT, or an answer past `DECIMAL(38, 10)`, raises.
+    let private roundingCall (mode: RoundingMode) (scale: int) (operands: ColumnType list) (args: string list) =
+        let n0, sa, divisor =
+            match Seq.zip operands args |> List.ofSeq with
+            | (ta, a) :: rest ->
+                let n0, sa = unscaled ta a
+                n0, sa, rest |> List.tryHead |> Option.map (fun (tb, b) -> unscaled tb b)
+            | [] -> "NULL", 0, None
+
+        let d0, sb = divisor |> Option.defaultValue ("CAST(1 AS HUGEINT)", 0)
+        let e = sb - sa + scale
+
+        let n =
+            if e > 0 then
+                "(" + n0 + " * " + ExactRounding.power e + ")"
+            else
+                n0
+
+        let d =
+            if e < 0 then
+                "(" + d0 + " * " + ExactRounding.power -e + ")"
+            else
+                d0
+
+        let back (adjusted: string) =
+            if scale = 0 then
+                "CAST(" + adjusted + " AS DECIMAL(38, 10))"
+            else
+                "CAST(CAST("
+                + adjusted
+                + " AS DECIMAL(38, 0)) * "
+                + ExactRounding.fraction scale
+                + " AS DECIMAL(38, 10))"
+
+        ExactRounding.subquery mode n d "fq_n // fq_d" "fq_n % fq_d" back
+
     /// Why each construct the dialect does not lower is refused. `None`: it lowers.
     let rec refuses (c: Construct) : string option =
         match c with
@@ -302,8 +399,7 @@ module DuckDb =
             | DecimalType -> Some "DuckDB's CAST to DECIMAL takes the declared scale, DECIMAL(38, 10)"
             | DateType
             | TimestampType _ -> Some "DuckDB's CAST to date/timestamp parses strings and formats by its own rules"
-        | Construct.Rounding _ ->
-            Some "decimal scale on division: DuckDB scales and rounds a decimal result by its own rule"
+        | Construct.Rounding(_, scale, operands, places) -> roundingRefusal scale operands places
         | Construct.EmptyList -> Some "DuckDB cannot spell IN ()"
         // Outside the declared subset; the lowering excludes it before a dialect is asked.
         | Construct.Interpolation -> Some "an interpolation is evaluated locally"
@@ -381,9 +477,9 @@ module DuckDb =
         | Construct.Aggregate fn -> call ((sprintf "%A" fn).ToLowerInvariant()) args
         | Construct.Cast ty -> "CAST(" + one args + " AS " + mapType ty + ")"
         | Construct.DecimalOperator(op, _, _) -> render (Construct.Operator op) args
+        | Construct.Rounding(mode, scale, operands, _) -> roundingCall mode scale operands args
         | Construct.Join _
         | Construct.Parameter _
-        | Construct.Rounding _
         | Construct.EmptyList
         | Construct.Interpolation
         | Construct.Append _ -> one args

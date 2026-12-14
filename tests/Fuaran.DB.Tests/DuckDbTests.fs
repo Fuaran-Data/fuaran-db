@@ -24,7 +24,9 @@ let private mappedHereRefusedThere: Construct list =
       Construct.Operator StartsWith
       Construct.Operator EndsWith
       // a string partition, compared as bytes here and under the column's collation on SQL Server (D39)
-      Construct.Window(RowNumber, None, [ StringType ], [ IntType, Asc ]) ]
+      Construct.Window(RowNumber, None, [ StringType ], [ IntType, Asc ])
+      // an exact quotient at a scale DECIMAL(38, 10) holds: HUGEINT division here, none on SQL Server (D41)
+      Construct.Rounding(RoundingMode.HalfEven, 2, [ DecimalType; IntType ], 0) ]
 
 // ---- the in-process DuckDB host: DuckDB.NET.Data.Full, in the test suite only ----
 
@@ -569,6 +571,79 @@ let tests =
 
                             Expect.equal unexpected 0 "no unexpected differences against in-process DuckDB"
                             Expect.equal (agreed + pinned) (List.length Fixtures.all) "all fixtures accounted for")
+
+                testCase "the quotient law holds against in-process DuckDB, every mode at every scale it admits (D41)"
+                <| fun _ ->
+                    withInMemoryDb (fun conn ->
+                        let host = duckDbHost conn
+
+                        let execute: PlacementLaws.Executor =
+                            fun statement tables ->
+                                // A table with no columns has no DDL; the sample's empty ledger is never read here.
+                                match host.Seed(tables |> Map.filter (fun _ t -> not (List.isEmpty t.Schema))) with
+                                | Error e -> Error(EvalError.TypeError("seed: " + e))
+                                | Ok() ->
+                                    match host.Execute statement with
+                                    | Ok rows -> Ok rows
+                                    | Error(HostFailure.Refused e) -> Error e
+                                    | Error(HostFailure.Failed detail) -> Error(EvalError.TypeError detail)
+
+                        // Seven templates under each of the thirty-five roundings, once.
+                        let results = PlacementLaws.quotientLaws DuckDb.dialect execute 19041 245
+
+                        for r in results do
+                            printfn
+                                "the quotient law (duckdb, in process): [%s] %s%s"
+                                (if r.Passed then "held" else "FAILED")
+                                r.Law
+                                (r.Counterexample |> Option.map (fun c -> " -- " + c) |> Option.defaultValue "")
+
+                        Expect.isEmpty
+                            (results |> List.filter (fun r -> not r.Passed))
+                            "every quotient answers as the reference's")
+
+                testCase "every quotient fixture lowers whole through DuckDB but the two it refuses by name (D41)"
+                <| fun _ ->
+                    for f in Fixtures.quotients do
+                        match f.Reaches, SqlServerTests.boundaryOf DuckDb.dialect f with
+                        // The fixture's closing page is unordered, so it alone stays after the split.
+                        | None, Some(Refusal.UnorderedLimit _) -> ()
+                        | Some c, Some(Refusal.DialectRefuses(_, r, _)) when r = c -> ()
+                        | _, other -> failtestf "%s: boundary %A" f.Id other
+
+                testCase "a quotient over an operand of more than ten places raises in DuckDB, never rounds it (D41)"
+                <| fun _ ->
+                    // The operand's places come from an earlier derive, which the lowering cannot see: DuckDB
+                    // holds the sum at twelve places, and the route raises rather than read it at ten.
+                    let twelve = Cell.decimal "0.000000000001" |> Option.get
+
+                    let f =
+                        { (Fixtures.quotients |> List.head) with
+                            Id = "quotient-twelve-places"
+                            Pipeline =
+                                [ Derive("x", Binary(Add, Col "num", Lit twelve))
+                                  Derive("q", Fixtures.quotient RoundingMode.HalfEven 2 (Col "x") (Col "den"))
+                                  Limit(Slot.Lit 100, Slot.Lit 0) ] }
+
+                    match SqlServerTests.boundaryOf DuckDb.dialect f with
+                    | Some(Refusal.UnorderedLimit _) -> ()
+                    | other -> failtestf "the quotient lowers, its closing page alone left: %A" other
+
+                    withInMemoryDb (fun conn ->
+                        let host = duckDbHost conn
+
+                        match host.Seed Fixtures.physical with
+                        | Error e -> failtest e
+                        | Ok() ->
+                            match Kit.runWith [ f ] DuckDb.dialect host with
+                            | Error e -> failtest e
+                            | Ok report ->
+                                Expect.equal (Kit.counts report) (0, 0, 1) "the engine raised, which the kit reports"
+
+                                Expect.stringContains
+                                    (String.concat "\n" (Kit.describe report))
+                                    "more than ten places"
+                                    "the raise names the operand's places")
 
                 testCase "the capped reads against in-process DuckDB hold the cut law (Phase 103)"
                 <| fun _ ->

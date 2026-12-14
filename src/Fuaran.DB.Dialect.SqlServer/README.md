@@ -128,7 +128,7 @@ evaluator. The conformance kit has a fixture reaching each one.
 | `StdDev` | `STDEVP` sums in the engine's order; not measured |
 | `First`, `Last` | an aggregate over a relation reads no row order |
 | `Cast` to `nvarchar`, `decimal`, `date`, `datetime2` | `CAST` formats, scales and parses by T-SQL's own rules (D15) |
-| `Quotient`, `Rounded` | decimal scale on division: T-SQL scales and rounds a decimal result by its own rule |
+| `Quotient`, `Rounded` | decimal scale on division: T-SQL divides exactly only within `bigint`, which a `decimal(38, 10)` operand outgrows, and scales a decimal quotient by its own rule, so every mode is refused (`DECISIONS.md` D41) |
 | an empty `IN` list | T-SQL cannot spell `IN ()` |
 | an append of more than 1000 rows or 2098 parameters | the engine's ceilings: 1000 row value lists in one `INSERT`, and 2100 parameters less the two a parameterised call spends (`DECISIONS.md` D34) |
 | a window partitioned or ordered by a string | T-SQL compares, partitions and orders strings under the column's collation, which can fold case |
@@ -148,7 +148,7 @@ first.
 | Null ordering in `ORDER BY` | Spelled: every page key sorts nulls last explicitly. | `difference-null-ordering-asc`, `-desc` |
 | Integer division | Refused: `Div` and `Mod` run locally. | `difference-integer-division` |
 | Float summation order | Declared: a float `Sum` or `Mean` may add in the engine's order; the kit accepts the reference's answer under any order of the source rows. | `difference-float-summation-order` |
-| Decimal scale on division | Refused: `Div`, `Quotient` and `Rounded` run locally. | `difference-decimal-scale-on-division` |
+| Decimal scale on division | Refused: `Div`, `Quotient` and `Rounded` run locally, under every rounding mode (`DECISIONS.md` D41). | `difference-decimal-scale-on-division` |
 | Date truncation | Refused: `DatePart` and `DateDiffDays` run locally. | `difference-date-truncation` |
 | The integer width of a pushed `Sum` | Decoded: a `Sum` over `int` is widened to `bigint` in the engine and refused past int32 by `decodeCell`, with the reference's own refusal. | `sum-int-overflow` |
 

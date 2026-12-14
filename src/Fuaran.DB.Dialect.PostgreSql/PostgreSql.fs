@@ -197,6 +197,51 @@ module PostgreSql =
         | RollingMean -> call ("avg(" + v + ")")
         | NTile _ -> call "ntile()"
 
+    // ---- the exact rounding (DECISIONS.md D41) ----
+
+    /// Why an exact rounding is not lowered, or `None` where the route computes the reference's answer.
+    /// `numeric` holds 16383 places after the point and 131072 digits before it, so every scale the
+    /// reference admits fits, and an operand past those digits raises rather than rounds.
+    let private roundingRefusal (scale: int) (operands: ColumnType list) : string option =
+        if operands |> List.exists (fun t -> t <> IntType && t <> DecimalType) then
+            Some "an exact rounding reads an int or a decimal; the reference refuses any other operand"
+        elif scale > ExactRounding.maxScale then
+            Some(sprintf "a rounding to %d places is past the %d the reference admits" scale ExactRounding.maxScale)
+        else
+            None
+
+    /// The exact rounding over its rendered operands (D41): both operands as `numeric`, whose `*`,
+    /// `div` and `mod` are exact at any scale, the dividend times `10^scale`, divided with `div`
+    /// (truncated toward zero) and `mod`, the divisor `NULLIF`ed so a zero divisor answers null rather
+    /// than raising, rounded once by the remainder, and multiplied back by `10^-scale`, which is exact.
+    let private roundingCall (mode: RoundingMode) (scale: int) (args: string list) : string =
+        let num (x: string) = "CAST(" + x + " AS numeric)"
+
+        let a, divisor =
+            match args with
+            | a :: b :: _ -> a, Some b
+            | [ a ] -> a, None
+            | [] -> "NULL", None
+
+        let n =
+            if scale = 0 then
+                num a
+            else
+                "(" + num a + " * " + ExactRounding.power scale + ")"
+
+        let d =
+            divisor
+            |> Option.map (fun b -> "NULLIF(" + num b + ", 0)")
+            |> Option.defaultValue (num "1")
+
+        let back (adjusted: string) =
+            if scale = 0 then
+                adjusted
+            else
+                "(" + adjusted + " * " + ExactRounding.fraction scale + ")"
+
+        ExactRounding.subquery mode n d "div(fq_n, fq_d)" "mod(fq_n, fq_d)" back
+
     /// Why each construct the dialect does not lower is refused. `None`: it lowers.
     let rec refuses (c: Construct) : string option =
         match c with
@@ -304,8 +349,7 @@ module PostgreSql =
             | DecimalType -> Some "PostgreSQL's CAST to numeric keeps a scale the reference does not state"
             | DateType
             | TimestampType _ -> Some "PostgreSQL's CAST parses a string by the session's DateStyle"
-        | Construct.Rounding _ ->
-            Some "decimal scale on division: PostgreSQL scales and rounds a numeric result by its own rule"
+        | Construct.Rounding(_, scale, operands, _) -> roundingRefusal scale operands
         | Construct.EmptyList -> Some "PostgreSQL cannot spell IN ()"
         // Outside the declared subset; the lowering excludes it before a dialect is asked.
         | Construct.Interpolation -> Some "an interpolation is evaluated locally"
@@ -389,9 +433,9 @@ module PostgreSql =
         | Construct.Aggregate fn -> call ((sprintf "%A" fn).ToLowerInvariant()) args
         | Construct.Cast ty -> "CAST(" + one args + " AS " + mapType ty + ")"
         | Construct.DecimalOperator(op, _, _) -> render (Construct.Operator op) args
+        | Construct.Rounding(mode, scale, _, _) -> roundingCall mode scale args
         | Construct.Join _
         | Construct.Parameter _
-        | Construct.Rounding _
         | Construct.EmptyList
         | Construct.Interpolation
         | Construct.Append _ -> one args

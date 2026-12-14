@@ -296,8 +296,15 @@ module SqlServer =
             | DecimalType -> Some "T-SQL's CAST to a decimal takes the declared scale, decimal(38, 10)"
             | DateType
             | TimestampType _ -> Some "T-SQL's CAST parses a string by the session's language settings"
-        | Construct.Rounding _ ->
-            Some "decimal scale on division: T-SQL scales and rounds a decimal result by its own rule"
+        // No exact route is shown on T-SQL (DECISIONS.md D41): its integer division stops at bigint, which
+        // a decimal(38, 10) operand outgrows, and its decimal quotient is cut to as few as six places, so
+        // every mode stays refused until an armed engine run shows a route that rounds once.
+        | Construct.Rounding(mode, _, _, _) ->
+            Some(
+                sprintf
+                    "decimal scale on division: T-SQL divides exactly only within bigint, which a decimal(38, 10) operand outgrows, and scales a decimal quotient by its own rule, so no statement is shown to round once under %A"
+                    mode
+            )
         | Construct.EmptyList -> Some "T-SQL cannot spell IN ()"
         // Outside the declared subset; the lowering excludes it before a dialect is asked.
         | Construct.Interpolation -> Some "an interpolation is evaluated locally"

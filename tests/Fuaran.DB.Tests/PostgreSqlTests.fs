@@ -29,7 +29,11 @@ let private mappedHereRefusedThere: Construct list =
       Construct.Operator StartsWith
       Construct.Operator EndsWith
       // a string partition, compared as bytes here and under the column's collation on SQL Server (D39)
-      Construct.Window(RowNumber, None, [ StringType ], [ IntType, Asc ]) ]
+      Construct.Window(RowNumber, None, [ StringType ], [ IntType, Asc ])
+      // exact quotients: numeric's div and mod here, no exact route on SQL Server (D41)
+      Construct.Rounding(RoundingMode.HalfEven, 2, [ DecimalType; IntType ], 0)
+      Construct.Rounding(RoundingMode.HalfEven, 11, [ DecimalType; DecimalType ], 0)
+      Construct.Rounding(RoundingMode.HalfEven, 2, [ DecimalType; DecimalType ], 11) ]
 
 // ---- the provider's lowering core names no dialect ----
 
@@ -664,6 +668,34 @@ let tests =
 
               Expect.equal (PostgreSql.decodeCell BoolType (box DBNull.Value)) (Ok Null) "null"
               Expect.isError (PostgreSql.decodeCell IntType (box "seven")) "a shape the type does not admit"
+
+          testCase "an exact quotient is numeric's div and mod, rounded once, at every scale the reference admits (D41)"
+          <| fun _ ->
+              let modes =
+                  [ RoundingMode.HalfEven
+                    RoundingMode.HalfUp
+                    RoundingMode.HalfDown
+                    RoundingMode.Up
+                    RoundingMode.Down
+                    RoundingMode.Ceiling
+                    RoundingMode.Floor ]
+
+              for mode in modes do
+                  for scale in [ 0; 11; 1000 ] do
+                      Expect.isNone
+                          (PostgreSql.refuses (Construct.Rounding(mode, scale, [ DecimalType; IntType ], 20)))
+                          (sprintf "%A at %d places lowers" mode scale)
+
+              Expect.isSome
+                  (PostgreSql.refuses (Construct.Rounding(RoundingMode.HalfEven, 2, [ DecimalType; FloatType ], 0)))
+                  "a float operand is refused"
+
+              let text = SqlServerTests.textOf PostgreSql.dialect "quotient-half-even"
+
+              for spelled in [ "div(fq_n, fq_d)"; "mod(fq_n, fq_d)"; "NULLIF(CAST("; " * 100)"; " * 0.01)" ] do
+                  Expect.stringContains text spelled (sprintf "the route spells %s" spelled)
+
+              Expect.isFalse (text.Contains " / ") "no engine quotient, which would round at its own scale"
 
           testCase "every refusal the dialect declares is named, and a kit fixture reaches each at lowering"
           <| fun _ ->

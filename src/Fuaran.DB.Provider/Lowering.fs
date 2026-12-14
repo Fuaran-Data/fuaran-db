@@ -127,6 +127,52 @@ module internal Lowering =
             | Some BoolType, IntType -> Some CastForm.Converted
             | _ -> None
 
+    /// An exact rounding's policy and operands, the dividend first: `Quotient`'s two, `Rounded`'s one.
+    let private roundingParts (e: ColExpr) : (Rounding * ColExpr list) option =
+        match e with
+        | Quotient(a, b, r) -> Some(r, [ a; b ])
+        | Rounded(a, r) -> Some(r, [ a ])
+        | _ -> None
+
+    /// The places of a decimal value written as text: the digits after its point.
+    let private placesOf (text: string) : int =
+        match text.IndexOf '.' with
+        | -1 -> 0
+        | dot -> text.Length - dot - 1
+
+    /// An exact rounding's construct (DECISIONS.md D41) over the schema: `Ok` when it is inside the
+    /// declared subset, its scale a literal the reference admits and every operand an int or a decimal
+    /// by the schema; `Error` with the construct it reaches when it is outside. `None` for a node that is
+    /// no rounding, or one whose scale is a parameter, which the unbound-parameter check names.
+    let private rounding (schema: Schema) (e: ColExpr) : Result<Construct, Construct> option =
+        match roundingParts e with
+        | Some(r, operands) ->
+            match r.Scale with
+            | Slot.Lit scale ->
+                let types = operands |> List.choose (DataFrame.typeOf schema)
+
+                let places =
+                    operands
+                    |> List.collect nodes
+                    |> List.choose (fun n ->
+                        match n with
+                        | Lit(Decimal text) -> Some(placesOf text)
+                        | _ -> None)
+                    |> List.fold max 0
+
+                let c = Construct.Rounding(r.Mode, scale, types, places)
+
+                let exact =
+                    List.length types = List.length operands
+                    && types |> List.forall (fun t -> t = IntType || t = DecimalType)
+
+                if exact && scale >= 0 && scale <= ExactRounding.maxScale then
+                    Some(Ok c)
+                else
+                    Some(Error c)
+            | Slot.Param _ -> None
+        | None -> None
+
     /// The construct outside the provider's declared subset an expression node is, if any
     /// (DECISIONS.md D4.4, D15).
     let private excluded (schema: Schema) (e: ColExpr) : Construct option =
@@ -141,8 +187,13 @@ module internal Lowering =
         | ApplyFn(Lower, _) -> Some(Construct.Function Lower)
         | ApplyFn(Upper, _) -> Some(Construct.Function Upper)
         | ApplyFn(Length, _) -> Some(Construct.Function Length)
-        | Quotient(_, _, r)
-        | Rounded(_, r) -> Some(Construct.Rounding r.Mode)
+        // A rounding is inside the subset where its scale and its operands' types admit it (D41).
+        | Quotient _
+        | Rounded _ ->
+            match rounding schema e with
+            | Some(Error c) -> Some c
+            | Some(Ok _)
+            | None -> None
         | InList(_, []) -> Some Construct.EmptyList
         // A curve is outside the subset however its knots are given; one whose knots are a parameter
         // the binding left unformed (`InterpolateBound`) is the reference's to refuse.
@@ -199,9 +250,13 @@ module internal Lowering =
         | Now _
         | Not _
         | IsNull _
-        | Convert _
         | Rounded _
-        | Quotient _
+        | Quotient _ ->
+            match rounding schema e with
+            | Some(Ok c) -> Some c
+            | Some(Error _)
+            | None -> None
+        | Convert _
         | InParam _
         | Interpolate _
         | InterpolateParam _
@@ -289,8 +344,16 @@ module internal Lowering =
             | None -> Error(Refusal.ConstructExcluded(step, Construct.Cast ty))
         | Now g -> Error(Refusal.UnpinnedClock(step, g))
         | Convert _ -> Error(Refusal.ConstructExcluded(step, Construct.Cast FloatType))
-        | Quotient(_, _, r)
-        | Rounded(_, r) -> Error(Refusal.ConstructExcluded(step, Construct.Rounding r.Mode))
+        | Quotient _
+        | Rounded _ ->
+            match roundingParts e, rounding schema e with
+            | Some(_, operands), Some(Ok c) ->
+                traverse (fun x -> go (typeOf x) x) operands
+                |> Result.map (fun xs -> Scalar.Rounding(c, xs))
+            | _, Some(Error c) -> Error(Refusal.ConstructExcluded(step, c))
+            | Some(r, _), _ ->
+                Error(Refusal.UnboundParam(step, Slot.paramName r.Scale |> List.tryHead |> Option.defaultValue ""))
+            | None, _ -> Error(Refusal.MayRefuse(step, "a rounding without its operands"))
         | Interpolate _
         | InterpolateBound _ -> Error(Refusal.ConstructExcluded(step, Construct.Interpolation))
         | Call(name, _) -> Error(Refusal.MayRefuse(step, "the call of '" + name + "' reached the lowering unexpanded"))
@@ -343,7 +406,9 @@ module internal Lowering =
                           match n with
                           | Param name
                           | InParam(_, name)
-                          | InterpolateParam(_, name, _, _) -> Some(Refusal.UnboundParam(step, name))
+                          | InterpolateParam(_, name, _, _)
+                          | Quotient(_, _, { Scale = Slot.Param name })
+                          | Rounded(_, { Scale = Slot.Param name }) -> Some(Refusal.UnboundParam(step, name))
                           | _ -> None)
                   fun () ->
                       all
@@ -465,8 +530,9 @@ module internal Lowering =
                 Case(cases', els')
             | Cast(ty, x) -> Cast(ty, go true x)
             | Convert(x, u) -> Convert(go true x, u)
-            | Rounded(x, r) -> Rounded(go true x, r)
-            | Quotient(a, b, r) -> Quotient(go true a, go true b, r)
+            // A lowered rounding reads each operand more than once (D41): a compound one is bound first.
+            | Rounded(x, r) -> Rounded(go true x |> bindIfCompound, r)
+            | Quotient(a, b, r) -> Quotient(go true a |> bindIfCompound, go true b |> bindIfCompound, r)
             | InParam(x, n) -> InParam(go true x, n)
             | Interpolate(x, ks, k, o) -> Interpolate(go true x, ks, k, o)
             | InterpolateParam(x, n, k, o) -> InterpolateParam(go true x, n, k, o)
@@ -490,6 +556,7 @@ module internal Lowering =
         | Scalar.Case(cases, otherwise) -> Scalar.Case(cases |> List.map (fun (w, t) -> go w, go t), go otherwise)
         | Scalar.InList(x, items) -> Scalar.InList(go x, List.map go items)
         | Scalar.Cast(ty, x) -> Scalar.Cast(ty, go x)
+        | Scalar.Rounding(c, xs) -> Scalar.Rounding(c, List.map go xs)
 
     /// A relation with every parameter ordinal it references mapped through `f`.
     let rec private renumber (f: int -> int) (r: Relation) : Relation =

@@ -1,5 +1,94 @@
 # Fuaran.DB — decisions (newest first)
 
+## 2026-12-14 — D41: an exact quotient lowers where the engine's route rounds it once, at the scale and under the mode the reference names (Phase 105)
+
+D15 and D27 left `Quotient` and `Rounded` outside the declared subset: the lowering mapped each to
+`Construct.Rounding mode` and stopped the statement there, and every dialect refused it, so a pipeline with an
+exact quotient ran locally from that step. This entry lowers the quotient where a dialect has a route that rounds
+the exact quotient once, as the reference does. Breaking, in the `0.9.0` draft slot: `Construct.Rounding` gains the
+scale, the operands' types and the places written beneath it (`Rounding of mode * scale * operands * places`), and
+`Scalar` gains `Rounding of Construct * Scalar list`.
+
+1. **What the reference computes.** Read from `Fuaran.Compute` `0.51.0` (`DecimalArith`). The operands are ints or
+   decimals, an int promoted; a float operand is refused by name. A null operand answers null, and so does a zero
+   divisor. The scale is a literal or a named parameter, and must lie in `0 .. 1000`, or the step is refused. The
+   quotient is computed exactly by long division and rounded once, from the remainder, under the mode: `HalfEven`,
+   `HalfUp` (a tie away from zero), `HalfDown` (a tie toward zero), `Up` (away from zero), `Down` (toward zero),
+   `Ceiling` and `Floor`. `Rounded(x, r)` quantizes one value, which is its quotient by one. A scale given by a
+   parameter is bound before lowering (`FoldSplit.bind`); one left unbound is named, `UnboundParam(step, name)`, and
+   the step stays local.
+
+2. **What the engines compute.** No engine's own decimal division is the reference's.
+   - DuckDB `1.5.6`, measured in process: `/` over decimals answers a `DOUBLE`, and so does `//`. Over `HUGEINT`,
+     `//` truncates toward zero, `%` takes the dividend's sign, and both answer null over a zero divisor; an
+     overflow raises. `round` on a decimal rounds a tie away from zero, and `round_even` answers a `DOUBLE`.
+   - PostgreSQL, documented (no server here): `numeric` `/` answers at a scale its own rule chooses and rounds a
+     tie away from zero there. `div` truncates toward zero and `mod` takes the dividend's sign, both exact at any
+     scale.
+   - SQL Server, documented (no server here): a decimal quotient's scale follows its own rule, cut to as few as six
+     places at precision 38, and rounded. Integer division stops at `bigint`, which a `decimal(38, 10)` operand
+     scaled to an integer outgrows.
+
+   An engine quotient followed by a rounding to the named scale can therefore round twice, and is never the route.
+
+3. **The route.** Integer division over the operands scaled to integers (`ExactRounding`, in the provider, with no
+   engine spelling): the dividend `n` and the divisor `d` scaled so that `n / d` is the answer times `10^scale`;
+   `q`, the quotient truncated toward zero; `r`, the remainder. `q` moves one away from zero where the mode rounds
+   past it: never under `Down`; where `r <> 0` under `Up`; where `r <> 0` and the signs of `n` and `d` agree under
+   `Ceiling`, or differ under `Floor`; and under the half modes by comparing `|r|` with `|d| - |r|` (at least, for
+   `HalfUp`; more than, for `HalfDown`; more than, or equal with `q` odd, for `HalfEven`), so twice the remainder is
+   never computed. The integer is read back at the scale. Each quotient is one correlated scalar subquery, so each
+   operand is read once; a compound operand is bound as a derived column first, as an amplifying operand is.
+   `Rounded` takes the same route with a divisor of one.
+
+4. **Each dialect.**
+
+   | | DuckDB | PostgreSQL | SQL Server |
+   |---|---|---|---|
+   | integers | `HUGEINT` | `numeric` | refused |
+   | division | `//` and `%` | `div` and `mod` | |
+   | zero divisor | null from `//` and `%` | `NULLIF(divisor, 0)` | |
+   | modes | all seven | all seven | none |
+   | scale | `0 .. 10` | `0 .. 1000` | |
+   | read back | `CAST(.. AS DECIMAL(38, 0)) * 0.0..1`, as `DECIMAL(38, 10)` | `* 0.0..1` | |
+
+   DuckDB holds an exact decimal as `DECIMAL(38, 10)`, so it refuses by name a scale above ten and a decimal value
+   written to more than ten places anywhere beneath the quotient. `Construct.Rounding` carries those places, counted
+   before the operands are bound, so the refusal sees a literal inside a compound operand. Each decimal operand is
+   read at ten places as a `HUGEINT`, its integer and fractional parts converted apart so no conversion rounds. An
+   operand the statement computed to more places, from an earlier step the quotient cannot see, raises (`error`)
+   rather than being rounded. `HUGEINT` holds about `1.7·10^38`: a dividend whose ten-place integer times
+   `10^scale` passes it, roughly a magnitude of `1.7·10^(28 - scale)`, raises, and so does an answer past
+   `DECIMAL(38, 10)`. The engine raises where the reference answers, which the kit reports, and never answers
+   otherwise. PostgreSQL's `numeric` holds 131072 digits before the point and 16383 after, so every scale the
+   reference admits fits. SQL Server refuses every mode by name, the reason naming it, until an armed engine shows a
+   route that rounds once.
+
+5. **What shows it.** The kit gains a table, `ratios`, and fourteen fixtures. Seven, one per mode, divide decimals
+   that tie at two places, one rounding down and one up under half-even, with their negatives, a third, an exact
+   quotient, zero and null divisors, a null dividend and a quotient of seventeen integer digits; beside them, ints
+   that tie at no places. The rest cover an int over a decimal, a scale given by a parameter, a value rounded alone,
+   a compound operand, a quotient in a filter, and the two DuckDB refuses by name.
+   `difference-decimal-scale-on-division` now lowers on DuckDB and PostgreSQL and records SQL Server's refusal. The
+   quotient law (`PlacementLaws.quotientLaws`) draws seven templates under each mode at none to three places and at
+   eleven, over the placement sample: a quotient, lowered or refused, answers as the reference's over the same rows.
+   Its falsifier, an engine that rounds under another mode, goes red. The law holds through every shipped dialect's
+   lowering over the reference engine, and against DuckDB in process over 245 cases, every rounding under every
+   template. A DuckDB route forced to one mode turned that in-process law red when tried by hand. The differential
+   fuzzer gains a quotient on every other variant of its row-level profiles, each mode in turn over the boundary
+   amounts and the ids divided by the boundary rates. Only there: the SafeAggregate floors read the `agg` column
+   through an aggregate alone. D7's table gains a `Rounding` row, pinned.
+
+6. **What no live engine has confirmed.** DuckDB runs every fixture, the law and the raise above in process. The
+   PostgreSQL and SQL Server legs are Pending here (no server configured). PostgreSQL's admission rests on the
+   documented `div`, `mod` and `numeric` semantics and on the reference-engine runs of its lowering, as D34.7 and
+   D39 admitted on Pending legs; the rounding step is the same text DuckDB runs. An armed leg runs the same
+   fixtures. SQL Server admits nothing here, so nothing there is unconfirmed.
+
+7. **Not in this decision.** A SQL Server route; a DuckDB scale above ten, which needs an exact type wider than its
+   decimal. Reading a DuckDB decimal past the digits a .NET decimal holds is a separate hazard of the decoder
+   (`DuckDb.decodeCell`), not of the quotient: the fixtures keep their answers inside it.
+
 ## 2026-12-14 — D40: an append-only table is created from its model, a key violation is a typed conflict, and a stream is read by pipelines (Phase 101)
 
 D34.1 left three things to this phase: creating the table an append-only model declares, telling a key violation from
@@ -2313,6 +2402,7 @@ dialect does is still done per consuming engine. Five rulings, each with what wo
    | `Case` | `IfThen` | mapped | an untaken branch cannot raise, as in the reference |
    | `InList` | `SingularOrList` | mapped | defined as a disjunction of `equal`s, which is three-valued membership |
    | `Cast` | `Cast`, `failure_behavior: THROW_EXCEPTION` | pinned | added 2026-11-12 (D15): the int-to-fp64 cast the provider admits is exact, but the format leaves an int-to-boolean and a boolean-to-int cast's meaning to the consumer |
+   | `Rounding` | `divide` over decimals, then `round` (`functions_rounding_decimal`) | pinned | added 2026-12-14 (D41): the decimal `divide` answers at a scale the format's own rule derives, so a second rounding can follow the first, and the decimal `round` declares no rounding mode, where the reference rounds the exact quotient once, at the scale and under the mode it names |
    | `Add` | `add` | pinned | a decimal result is `DECIMAL<P,S>`, capped at 38 digits with a scale-reduction rule, where the reference is exact and unbounded; int overflow is the `overflow: ERROR` option, which the consumer does not read |
    | `Sub` | `subtract` | pinned | as `Add` |
    | `Mul` | `multiply` | pinned | as `Add` |
@@ -2390,7 +2480,9 @@ dialect does is still done per consuming engine. Five rulings, each with what wo
    forms are 7 of 7 and expression forms 5 of 6, and the subset 35 of 64 mapped (54.7%), 28 pinned and 1
    unmappable. The decision stands. *Amended 2026-12-14 (D39):* the statement gained the `Window` relation
    form, pinned, so relation forms are 7 of 8 and the subset 35 of 65 mapped, 29 pinned and 1 unmappable.
-   The decision stands. The suite holds this
+   The decision stands. *Amended 2026-12-14 (D41):* the statement gained the `Rounding` expression form, pinned,
+   so expression forms are 5 of 7 and the subset 35 of 66 mapped, 30 pinned and 1 unmappable. The decision
+   stands. The suite holds this
    table to the algebra: `SubstraitSurveyTests` goes red when the transform algebra gains a function,
    operator, aggregate, join kind or column type this table does not classify, and when the counts above no
    longer match the table's rows.
@@ -2668,7 +2760,8 @@ each with what would reopen it.
      (`probe-length-unit`).
    - **`Quotient` and `Rounded` do not lower**: the recipe's pin predates the decimal type and exact
      rounding, so decimal scale, the difference the plan's D8 names, was not reachable. *Reopen* when a
-     dialect's conformance run measures it.
+     dialect's conformance run measures it. *Reopened 2026-12-14 by D41: an exact quotient lowers where the
+     dialect's route rounds it once.*
    - **A membership test against an empty list does not lower**: SQL cannot spell `IN ()`.
    - **A predicate the totality verdict does not admit does not lower** (`MayRefuse`): an engine coerces or
      widens where the reference refuses (type affinity, 12 lines; integer width, 1 line,

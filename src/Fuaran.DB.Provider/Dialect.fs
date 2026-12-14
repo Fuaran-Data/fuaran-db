@@ -405,7 +405,8 @@ module Render =
             | Scalar.Function _
             | Scalar.Coalesce _
             | Scalar.Case _
-            | Scalar.Cast _ -> false
+            | Scalar.Cast _
+            | Scalar.Rounding _ -> false
 
         let rec value (s: Scalar) : string =
             if isCondition s then
@@ -434,7 +435,8 @@ module Render =
             | Scalar.Function _
             | Scalar.Coalesce _
             | Scalar.Case _
-            | Scalar.Cast _ -> valueForm s
+            | Scalar.Cast _
+            | Scalar.Rounding _ -> valueForm s
 
         /// A value-yielding form (and a comparison, whose operands are values), rendered as written.
         and valueForm (s: Scalar) : string =
@@ -453,6 +455,7 @@ module Render =
                 + value otherwise
                 + " END)"
             | Scalar.Cast(ty, x) -> d.RenderFunction (Construct.Cast ty) [ value x ]
+            | Scalar.Rounding(c, xs) -> d.RenderFunction c (xs |> List.map value)
             | Scalar.Not _
             | Scalar.IsNull _
             | Scalar.InList _ -> conditionForm s

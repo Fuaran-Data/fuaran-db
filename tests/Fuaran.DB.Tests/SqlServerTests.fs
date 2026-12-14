@@ -45,10 +45,11 @@ let constructs: Construct list =
     (unionCases<ScalarFn> () |> List.map Construct.Function)
     @ (unionCases<BinOp> () |> List.map Construct.Operator)
     @ (unionCases<AggFn> () |> List.map Construct.Aggregate)
-    @ [ Construct.Cast StringType
-        Construct.Rounding RoundingMode.HalfEven
-        Construct.EmptyList
-        Construct.Interpolation ]
+    @ [ Construct.Cast StringType; Construct.EmptyList; Construct.Interpolation ]
+    // The exact roundings a dialect refuses (DECISIONS.md D41), each as a kit fixture reaches it.
+    @ [ Construct.Rounding(RoundingMode.HalfEven, 2, [ DecimalType; IntType ], 0)
+        Construct.Rounding(RoundingMode.HalfEven, 11, [ DecimalType; DecimalType ], 0)
+        Construct.Rounding(RoundingMode.HalfEven, 2, [ DecimalType; DecimalType ], 11) ]
     // The windows a dialect refuses (DECISIONS.md D39), each as a kit fixture reaches it.
     @ [ Construct.Window(CumulSum, Some IntType, [ IntType ], [ IntType, Asc ])
         Construct.Window(RollingMean, Some DecimalType, [], [ IntType, Asc ])
@@ -626,6 +627,20 @@ let tests =
           <| fun _ ->
               let f = Fixtures.all |> List.find (fun f -> f.Id = "sum-int-overflow")
               Expect.equal (Kit.expected f) (Error(OverflowError "sum overflowed int32: 2500000005")) "pinned wording"
+
+          testCase "an exact quotient is refused by name under every mode: no route is shown to round once (D41)"
+          <| fun _ ->
+              for mode in
+                  [ RoundingMode.HalfEven
+                    RoundingMode.HalfUp
+                    RoundingMode.HalfDown
+                    RoundingMode.Up
+                    RoundingMode.Down
+                    RoundingMode.Ceiling
+                    RoundingMode.Floor ] do
+                  match SqlServer.refuses (Construct.Rounding(mode, 2, [ DecimalType; IntType ], 0)) with
+                  | Some why -> Expect.stringContains why (sprintf "%A" mode) "the reason names the mode"
+                  | None -> failtestf "%A lowered on SQL Server" mode
 
           testCase "every refusal the dialect declares is named, and a kit fixture reaches each at lowering"
           <| fun _ ->

@@ -124,8 +124,8 @@ let tests =
               let mapped, pinned, unmappable =
                   count "mapped" table, count "pinned" table, count "unmappable" table
 
-              Expect.equal (mapped, pinned, unmappable) (35, 29, 1) "mapped, pinned, unmappable"
-              Expect.equal (mapped + pinned + unmappable) 65 "the declared subset as counted"
+              Expect.equal (mapped, pinned, unmappable) (35, 30, 1) "mapped, pinned, unmappable"
+              Expect.equal (mapped + pinned + unmappable) 66 "the declared subset as counted"
 
           testCase "the rows outside the subset are the exclusions D4.4 names"
           <| fun _ ->

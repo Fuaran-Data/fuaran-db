@@ -174,7 +174,14 @@ module Refusal =
         | Construct.Join kind -> sprintf "a %A join" kind
         | Construct.Parameter ty -> sprintf "a parameter of type %s" (ColumnType.tag ty)
         | Construct.Cast ty -> sprintf "a cast to %s" (ColumnType.tag ty)
-        | Construct.Rounding mode -> sprintf "an exact rounding (%A)" mode
+        | Construct.Rounding(mode, scale, operands, _) ->
+            sprintf
+                "an exact rounding (%A) to %d place(s) of %s"
+                mode
+                scale
+                (match operands with
+                 | [ a; b ] -> "a " + ColumnType.tag a + " over a " + ColumnType.tag b
+                 | _ -> operands |> List.map (fun t -> "a " + ColumnType.tag t) |> String.concat ", ")
         | Construct.EmptyList -> "a membership test against an empty list"
         | Construct.Interpolation -> "an interpolation through a curve's knots"
         | Construct.DecimalOperator(op, (lp, ls), (rp, rs)) ->

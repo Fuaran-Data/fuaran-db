@@ -535,6 +535,25 @@ module PlacementLaws =
         |> List.countBy (sprintf "%A")
         |> Map.ofList
 
+    /// A tally of what a sample reached, by name.
+    type private Tally = System.Collections.Generic.Dictionary<string, int>
+
+    /// One more `k` in the tally.
+    let private bump (tally: Tally) (k: string) =
+        tally[k] <-
+            (match tally.TryGetValue k with
+             | true, n -> n + 1
+             | _ -> 1)
+
+    /// How often each of `keys` was reached.
+    let private tallied (tally: Tally) (keys: string list) : (string * int) list =
+        keys
+        |> List.map (fun k ->
+            k,
+            (match tally.TryGetValue k with
+             | true, n -> n
+             | _ -> 0))
+
     /// The law over one read (`c`, its tables whole), its lowering, how many rows its statement returned,
     /// and what `FoldSplit.answer` made of them: the read agrees with the reference over the whole table,
     /// is trimmed to the cap with every row one the whole read keeps, or is refused by name, and is
@@ -925,16 +944,10 @@ module PlacementLaws =
     /// The laws, over `iterations` cases drawn from `seed`, with `dialect` lowering and `execute`
     /// running its statements.
     let laws (dialect: Dialect) (execute: Executor) (seed: int) (iterations: int) : LawResult list =
-        let refusals = System.Collections.Generic.Dictionary<string, int>()
-        let verbs = System.Collections.Generic.Dictionary<string, int>()
-        let sides = System.Collections.Generic.Dictionary<string, int>()
-        let errors = System.Collections.Generic.Dictionary<string, int>()
-
-        let bump (d: System.Collections.Generic.Dictionary<string, int>) (k: string) =
-            d[k] <-
-                (match d.TryGetValue k with
-                 | true, n -> n + 1
-                 | _ -> 1)
+        let refusals = Tally()
+        let verbs = Tally()
+        let sides = Tally()
+        let errors = Tally()
 
         let note (slot: string option ref) (text: string) =
             if slot.Value.IsNone then
@@ -942,13 +955,13 @@ module PlacementLaws =
 
         let parityR: string option ref = ref None
         let derivedKeyR: string option ref = ref None
-        let derivedKeys = System.Collections.Generic.Dictionary<string, int>()
+        let derivedKeys = Tally()
         let operandR: string option ref = ref None
-        let operandJoins = System.Collections.Generic.Dictionary<string, int>()
+        let operandJoins = Tally()
         let leftGroupedR: string option ref = ref None
-        let leftGroupedJoins = System.Collections.Generic.Dictionary<string, int>()
+        let leftGroupedJoins = Tally()
         let countR: string option ref = ref None
-        let countSites = System.Collections.Generic.Dictionary<string, int>()
+        let countSites = Tally()
         let requestR: string option ref = ref None
         let coherentR: string option ref = ref None
         let purityR: string option ref = ref None
@@ -1144,13 +1157,6 @@ module PlacementLaws =
                                 split.Lowered
                                 split.Boundary))
 
-        let counts (d: System.Collections.Generic.Dictionary<string, int>) (keys: string list) =
-            keys
-            |> List.map (fun k ->
-                k,
-                (match d.TryGetValue k with
-                 | true, n -> n
-                 | _ -> 0))
 
         // A dialect that refuses nothing the sample draws cannot be asked to reach its own refusal.
         let drawn =
@@ -1213,12 +1219,12 @@ module PlacementLaws =
               "the provider, the executor and the reference are total (never throw)"
               iterations
               totalityR.Value
-          SampleAdequacy.reached family "refusal" seed (counts refusals refusalTags)
+          SampleAdequacy.reached family "refusal" seed (tallied refusals refusalTags)
           SampleAdequacy.reached
               family
               "lowered verb"
               seed
-              (counts
+              (tallied
                   verbs
                   [ "filter"
                     "project"
@@ -1234,12 +1240,12 @@ module PlacementLaws =
               family
               "derived grouping key"
               seed
-              (counts derivedKeys [ "groupBy over a derived key" ])
+              (tallied derivedKeys [ "groupBy over a derived key" ])
           SampleAdequacy.reached
               family
               "grouped operand join"
               seed
-              (counts
+              (tallied
                   operandJoins
                   [ "grouped operand join Inner"
                     "grouped operand join Left"
@@ -1249,7 +1255,7 @@ module PlacementLaws =
               family
               "join after a grouping or a rename"
               seed
-              (counts
+              (tallied
                   leftGroupedJoins
                   [ "join Inner after a grouping"
                     "join Left after a grouping"
@@ -1260,12 +1266,12 @@ module PlacementLaws =
               family
               "count"
               seed
-              (counts countSites [ "count lowered"; "count after a left join"; "count inside a grouped operand" ])
+              (tallied countSites [ "count lowered"; "count after a left join"; "count inside a grouped operand" ])
           SampleAdequacy.reached
               family
               "side of the split"
               seed
-              (counts
+              (tallied
                   sides
                   [ "all lowered"
                     "split"
@@ -1276,7 +1282,7 @@ module PlacementLaws =
               family
               "refused placement"
               seed
-              (counts errors [ "reference refused"; "statement refused" ]) ]
+              (tallied errors [ "reference refused"; "statement refused" ]) ]
 
     // ---- the window laws, generated (DECISIONS.md D39) ----
 
@@ -1322,13 +1328,7 @@ module PlacementLaws =
     /// on how ties fall is lowered only over rows that never tie on its partition and order; and a window
     /// the provider does not lower is refused by name and still answered as the reference answers it.
     let windowLaws (dialect: Dialect) (execute: Executor) (seed: int) (iterations: int) : LawResult list =
-        let reached = System.Collections.Generic.Dictionary<string, int>()
-
-        let bump (k: string) =
-            reached[k] <-
-                (match reached.TryGetValue k with
-                 | true, n -> n + 1
-                 | _ -> 1)
+        let reached = Tally()
 
         let note (slot: string option ref) (text: string) =
             if slot.Value.IsNone then
@@ -1336,10 +1336,6 @@ module PlacementLaws =
 
         let parityR: string option ref = ref None
         let tiedR: string option ref = ref None
-
-        let bag (t: Table) =
-            [ for i in 0 .. Table.rowCount t - 1 -> t.Columns |> List.map (Column.cell i) |> sprintf "%A" ]
-            |> List.sort
 
         sample seed iterations
         |> List.iteri (fun i c0 ->
@@ -1354,12 +1350,12 @@ module PlacementLaws =
             | Error r -> note parityR (sprintf "%s: the window case was refused whole: %s" at (Refusal.describe r))
             | Ok lowered ->
                 match lowered.Split.Boundary with
-                | Some(Refusal.WindowNotLowered _ as r) -> bump (Refusal.tag r)
-                | Some(Refusal.DialectRefuses(_, Construct.Window _, _) as r) -> bump (Refusal.tag r)
+                | Some(Refusal.WindowNotLowered _ as r) -> bump reached (Refusal.tag r)
+                | Some(Refusal.DialectRefuses(_, Construct.Window _, _) as r) -> bump reached (Refusal.tag r)
                 | _ -> ()
 
                 windowsIn lowered.Statement.Form
-                |> List.iter (fun (fn, _, _) -> bump (Refusal.windowName fn))
+                |> List.iter (fun (fn, _, _) -> bump reached (Refusal.windowName fn))
 
                 match tiedWindow dialect execute lowered.Statement (physicalTables c.Model c.Tables) with
                 | Some why -> note tiedR (sprintf "%s: %s (pipeline=%A)" at why c.Pipeline)
@@ -1367,7 +1363,7 @@ module PlacementLaws =
 
                 let agree =
                     match placed execute c lowered, reference c with
-                    | Answered(Ok a), Ok b -> a.Schema = b.Schema && bag a = bag b
+                    | Answered(Ok a), Ok b -> a.Schema = b.Schema && bagOf a = bagOf b
                     | Answered(Error a), Error b -> a = b
                     | _ -> false
 
@@ -1381,14 +1377,6 @@ module PlacementLaws =
                             (reference c)
                             c.Pipeline
                             lowered.Split.Boundary))
-
-        let counts (keys: string list) =
-            keys
-            |> List.map (fun k ->
-                k,
-                (match reached.TryGetValue k with
-                 | true, n -> n
-                 | _ -> 0))
 
         [ LawResult.subject
               family
@@ -1404,7 +1392,115 @@ module PlacementLaws =
               family
               "window"
               seed
-              (counts [ "rowNumber"; "lag"; "lead"; "competitionRank"; "windowNotLowered" ]) ]
+              (tallied reached [ "rowNumber"; "lag"; "lead"; "competitionRank"; "windowNotLowered" ]) ]
+
+    // ---- the quotient law, generated (DECISIONS.md D41) ----
+
+    /// The quotient pipelines the quotient law draws, each under a rounding the iteration picks: the
+    /// measure over a nullable int key, which ties at small scales; over a decimal value; an int over an
+    /// int past what a double adds exactly; one value rounded alone; a quotient in a filter; a quotient
+    /// of a grouping's sum over its count; and a quotient of a compound operand. The measure is drawn
+    /// as an int, a float (which the reference refuses by name) or a decimal.
+    let private quotientTemplates (r: Rounding) : Transform list list =
+        let decimal (text: string) =
+            Lit(Cell.decimal text |> Option.defaultValue Null)
+
+        [ [ Derive("q", Quotient(Col "amt", Col "fk", r)) ]
+          [ Derive("q", Quotient(Col "amt", decimal "0.3", r)) ]
+          [ Derive("q", Quotient(Col "big", Col "id", r)) ]
+          [ Derive("q", Rounded(Col "amt", r)) ]
+          [ Filter(Binary(Gt, Quotient(Col "amt", Col "fk", r), decimal "0.5")) ]
+          [ GroupBy([ "fk" ], [ agg "q_s" Sum "amt"; agg "q_n" Count "id" ])
+            Derive("q", Quotient(Col "q_s", Col "q_n", r)) ]
+          [ Derive("q", Quotient(Binary(Sub, Col "amt", Col "fk"), Col "fk", r)) ] ]
+
+    /// The roundings the quotient law cycles through: every mode, at scales from none to three places,
+    /// and at eleven, past what a decimal holds in some engines.
+    let private quotientRoundings: Rounding list =
+        [ for scale in [ 2; 0; 1; 3; 11 ] do
+              for mode in
+                  [ RoundingMode.HalfEven
+                    RoundingMode.HalfUp
+                    RoundingMode.HalfDown
+                    RoundingMode.Up
+                    RoundingMode.Down
+                    RoundingMode.Ceiling
+                    RoundingMode.Floor ] -> { Scale = Slot.Lit scale; Mode = mode } ]
+
+    /// The quotient law, over `iterations` cases drawn from `seed`, each a quotient template under one
+    /// rounding over the sampled tables, with `dialect` lowering and `execute` running its statements: an
+    /// exact quotient, lowered or refused, answers as the reference's over the same rows, compared as a
+    /// bag, so a dialect that rounds at another scale, under another mode or twice is caught. The sample
+    /// must reach a quotient the dialect lowers (or, for one that lowers none, refuses by name) and one the
+    /// provider excludes for its operand.
+    let quotientLaws (dialect: Dialect) (execute: Executor) (seed: int) (iterations: int) : LawResult list =
+        let reached = Tally()
+
+        let parityR: string option ref = ref None
+
+        let perRound =
+            List.length (
+                quotientTemplates
+                    { Scale = Slot.Lit 0
+                      Mode = RoundingMode.Down }
+            )
+
+        sample seed iterations
+        |> List.iteri (fun i c0 ->
+            let at = sprintf "seed=%d iter=%d" seed i
+            // Each rounding meets every template in turn: the rounding moves once per round of templates.
+            let r = List.item ((i / perRound) % List.length quotientRoundings) quotientRoundings
+
+            let templates = quotientTemplates r
+
+            let c =
+                { c0 with
+                    Source = Ref "orders"
+                    Pipeline = List.item (i % List.length templates) templates }
+
+            match FoldSplit.lowerUnchecked c.Model dialect c.Operands c.Source c.Pipeline c.Bindings None with
+            | Error why ->
+                if parityR.Value.IsNone then
+                    parityR.Value <-
+                        Some(sprintf "%s: the quotient case was refused whole: %s" at (Refusal.describe why))
+            | Ok lowered ->
+                match lowered.Split.Boundary with
+                | None -> bump reached "lowered"
+                | Some(Refusal.DialectRefuses(_, Construct.Rounding _, _)) -> bump reached "refused"
+                | Some(Refusal.ConstructExcluded(_, Construct.Rounding _)) -> bump reached "excluded"
+                | Some _ -> ()
+
+                let agree =
+                    match placed execute c lowered, reference c with
+                    | Answered(Ok a), Ok b -> a.Schema = b.Schema && bagOf a = bagOf b
+                    | Answered(Error a), Error b -> a = b
+                    | _ -> false
+
+                if not agree && parityR.Value.IsNone then
+                    parityR.Value <-
+                        Some(
+                            sprintf
+                                "%s: split %A, reference %A (pipeline=%A boundary=%A)"
+                                at
+                                (placed execute c lowered)
+                                (reference c)
+                                c.Pipeline
+                                lowered.Split.Boundary
+                        ))
+
+        let lowers =
+            (dialect.Refuses(Construct.Rounding(RoundingMode.HalfEven, 2, [ DecimalType; IntType ], 0))).IsNone
+
+        [ LawResult.subject
+              family
+              "an exact quotient, lowered or refused, answers as the reference's over the same rows"
+              iterations
+              parityR.Value
+          SampleAdequacy.reached
+              family
+              "quotient"
+              seed
+              (tallied reached [ (if lowers then "lowered" else "refused"); "excluded" ]) ]
 
     // ---- the cut law, generated ----
 
@@ -1430,13 +1526,7 @@ module PlacementLaws =
     /// `FoldSplit.answer` must take a `CutVerdict` other than `Broken`. Reports the law and the outcomes
     /// it reached: agreed, trimmed and refused.
     let cutLaws (dialect: Dialect) (execute: Executor) (seed: int) (iterations: int) : LawResult list =
-        let outcomes = System.Collections.Generic.Dictionary<string, int>()
-
-        let bump (k: string) =
-            outcomes[k] <-
-                (match outcomes.TryGetValue k with
-                 | true, n -> n + 1
-                 | _ -> 1)
+        let outcomes = Tally()
 
         let mutable broken: string option = None
 
@@ -1455,10 +1545,10 @@ module PlacementLaws =
 
             try
                 match Policy.admitWith model subject c.Operands c.Source (c.Pipeline @ [ close ]) with
-                | Error _ -> bump "policy refused"
+                | Error _ -> bump outcomes "policy refused"
                 | Ok admitted ->
                     match FoldSplit.lower admitted dialect c.Bindings with
-                    | Error _ -> bump "no statement"
+                    | Error _ -> bump outcomes "no statement"
                     | Ok lowered ->
                         let c' =
                             { c with
@@ -1466,7 +1556,7 @@ module PlacementLaws =
                                 Pipeline = admitted.Pipeline }
 
                         match execute lowered.Statement (physicalTables model c.Tables) with
-                        | Error _ -> bump "statement refused"
+                        | Error _ -> bump outcomes "statement refused"
                         | Ok rows ->
                             let resolve (name: string) =
                                 match Map.tryFind name c.Tables with
@@ -1476,9 +1566,9 @@ module PlacementLaws =
                             let answered = FoldSplit.answer lowered resolve c.Bindings rows
 
                             match cutVerdict c' lowered (List.length rows) answered with
-                            | CutVerdict.Agreed -> bump "agreed"
-                            | CutVerdict.Trimmed -> bump "trimmed"
-                            | CutVerdict.Refused _ -> bump "refused"
+                            | CutVerdict.Agreed -> bump outcomes "agreed"
+                            | CutVerdict.Trimmed -> bump outcomes "trimmed"
+                            | CutVerdict.Refused _ -> bump outcomes "refused"
                             | CutVerdict.Broken why ->
                                 if broken.IsNone then
                                     broken <- Some(sprintf "%s: %s (pipeline %A)" at why lowered.Split.Plan.Planned)
@@ -1495,9 +1585,4 @@ module PlacementLaws =
               family
               "read over more rows than its cap"
               seed
-              ([ "agreed"; "trimmed"; "refused" ]
-               |> List.map (fun k ->
-                   k,
-                   (match outcomes.TryGetValue k with
-                    | true, n -> n
-                    | _ -> 0))) ]
+              (tallied outcomes [ "agreed"; "trimmed"; "refused" ]) ]

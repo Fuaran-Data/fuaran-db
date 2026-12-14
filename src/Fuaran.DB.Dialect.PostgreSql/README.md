@@ -122,7 +122,6 @@ reference evaluator. The conformance kit has a fixture that reaches each one.
 | `StdDev` | `stddev_pop` sums in the engine's order; not measured |
 | `First`, `Last` | an aggregate over a relation reads no row order |
 | `Cast` to `text`, `numeric`, `date`, `timestamp` | `CAST` formats, scales and parses by PostgreSQL's own rules (D15) |
-| `Quotient`, `Rounded` | decimal scale on division: PostgreSQL scales and rounds a numeric result by its own rule |
 | an empty `IN` list | PostgreSQL cannot spell `IN ()` |
 | an append of more than 65535 parameters | the engine's ceiling on one statement's parameters (`DECISIONS.md` D34) |
 | a window ordered by a string | under `C`, PostgreSQL orders strings by code point, where the reference orders them by UTF-16 code unit |
@@ -141,7 +140,7 @@ The last column is what the recorded engine run measured (PostgreSQL 17.11, `DEC
 | Null ordering in `ORDER BY` | Spelled: every page key is `NULLS LAST`. | `difference-null-ordering-asc`, `-desc` | agreed |
 | Integer division | Refused: `Div` and `Mod` run locally. | `difference-integer-division` | agreed, boundary at the refusal |
 | Float summation order | Declared: a float `Sum` or `Mean` may add in the engine's order. | `difference-float-summation-order` | agreed |
-| Decimal scale on division | Refused: `Div`, `Quotient` and `Rounded` run locally. | `difference-decimal-scale-on-division` | agreed, boundary at the refusal |
+| Decimal scale on division | Refused: `Div` runs locally. Computed: an exact quotient is `numeric` `div` and `mod` over its operands scaled to integers, rounded once by the remainder under the named mode, at every scale the reference admits (`DECISIONS.md` D41); no live engine has run it here. | `difference-decimal-scale-on-division`, the `quotient-*` fixtures | agreed over the reference engine; the live leg is Pending |
 | Date truncation | Refused: `DatePart` and `DateDiffDays` run locally. | `difference-date-truncation` | agreed, boundary at the refusal |
 | The integer width of a pushed `Sum` | Decoded: the engine answers a `bigint`, and `decodeCell` refuses it past int32 with the reference's own refusal. | `sum-int-overflow` | agreed |
 

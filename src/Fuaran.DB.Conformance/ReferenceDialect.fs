@@ -48,6 +48,14 @@ let private render (c: Construct) (args: string list) : string =
     | Construct.Aggregate fn, _ -> call ((sprintf "%A" fn).ToUpperInvariant())
     | Construct.Function f, _ -> call ((sprintf "%A" f).ToUpperInvariant())
     | Construct.Cast ty, [ a ] -> "CAST(" + a + " AS " + ColumnType.tag ty + ")"
+    // An exact rounding (DECISIONS.md D41), named with its mode and scale; the interpreter computes it.
+    | Construct.Rounding(mode, scale, _, _), _ ->
+        let name = if List.length args = 1 then "ROUNDED" else "QUOTIENT"
+
+        name
+        + "("
+        + String.concat ", " (args @ [ (sprintf "%A" mode).ToUpperInvariant(); string scale ])
+        + ")"
     // A window (DECISIONS.md D39), in the standard's spelling: the function, then its partition, its
     // order with a null flag ahead of each key, and its frame.
     | Construct.Window(fn, reads, partition, order), _ ->
@@ -154,6 +162,15 @@ let rec private toExpr (parameters: Parameter list) (s: Scalar) : ColExpr =
     | Scalar.Case(cases, otherwise) -> Case(cases |> List.map (fun (w, t) -> go w, go t), go otherwise)
     | Scalar.InList(x, items) -> InList(go x, items |> List.map go)
     | Scalar.Cast(ty, x) -> Cast(ty, go x)
+    // An exact rounding (DECISIONS.md D41) is the reference's own, at the scale and mode it carries.
+    | Scalar.Rounding(Construct.Rounding(mode, scale, _, _), operands) ->
+        let r = { Scale = Slot.Lit scale; Mode = mode }
+
+        match operands |> List.map go with
+        | [ a; b ] -> Quotient(a, b, r)
+        | [ a ] -> Rounded(a, r)
+        | xs -> Call("rounding", xs)
+    | Scalar.Rounding(_, xs) -> Call("rounding", xs |> List.map go)
 
 let private index (schema: Schema) (alias: string) =
     schema |> List.findIndex (fun f -> f.Name = alias)

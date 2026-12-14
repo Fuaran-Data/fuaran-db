@@ -570,6 +570,43 @@ let private generateCase (seed: int) : FuzzCase =
     if profile = RegisteredTemplateFloor || profile = BoundaryAndTemporal || flip () then
         addPreDerive ()
 
+    // 2b. An exact quotient (DECISIONS.md D41) on every other variant, only where the `agg` column is granted
+    // row by row: the SafeAggregate floors read it through an aggregate alone. Each mode in turn, at two, no
+    // and four places, over the boundary amounts or the ids, divided by the boundary rates, zero and null
+    // among them. Chosen by variant, not drawn, so the rest of the case is drawn as before.
+    if
+        (profile = RowLevelMultiJoin || profile = BoundaryAndTemporal)
+        && variantIdx % 2 = 0
+    then
+        let turn = variantIdx / 2
+
+        let mode =
+            List.item
+                (turn % 7)
+                [ RoundingMode.HalfEven
+                  RoundingMode.HalfUp
+                  RoundingMode.HalfDown
+                  RoundingMode.Up
+                  RoundingMode.Down
+                  RoundingMode.Ceiling
+                  RoundingMode.Floor ]
+
+        let dividend = if turn % 2 = 0 then "amt" else "id"
+
+        steps.Add(
+            Derive(
+                "d_quot",
+                Quotient(
+                    Col dividend,
+                    Col "rate",
+                    { Scale = Slot.Lit(List.item (turn % 3) [ 2; 0; 4 ])
+                      Mode = mode }
+                )
+            )
+        )
+
+        cols <- cols @ [ "d_quot" ]
+
     // 3. Multi-way Join chain (strongly exercises _right, _right_2, _right_3 collisions).
     // Tables carrying a RowPolicy (customers, segments when withRowPolicies = true) require Inner joins.
     let joinCount =
@@ -1188,7 +1225,7 @@ let tests =
     testList
         "differential fuzzing"
         [ testCase
-              "seeded cases reach multi-way _right_2/_right_3 collisions, MinGroupSize, boundary decimals, temporal ops, Cast, Derive, GroupBy, Window, Sort and Limit"
+              "seeded cases reach multi-way _right_2/_right_3 collisions, MinGroupSize, boundary decimals, temporal ops, Cast, Quotient, Derive, GroupBy, Window, Sort and Limit"
           <| fun _ ->
               if cases.Length > 1 then
                   let hasMultiJoin2 =
@@ -1257,6 +1294,7 @@ let tests =
                   Expect.stringContains jsonAll "datePart" "generator exercises DatePart"
                   Expect.stringContains jsonAll "dateDiffDays" "generator exercises DateDiffDays"
                   Expect.stringContains jsonAll "\"$type\":\"cast\"" "generator exercises Cast"
+                  Expect.stringContains jsonAll "\"$type\":\"quotient\"" "generator exercises Quotient (D41)"
 
           testCase
               "offline differential parity: DataFrame.evalPipeline == ReferenceDialect == SqlServer/PostgreSql lowering"

@@ -148,7 +148,18 @@ module Fixtures =
                               column "c:s:v" "v" "SR_VALUE" IntType
                               column "c:s:amt" "amt" "SR_AMOUNT" DecimalType
                               column "c:s:day" "day" "SR_DAY" DateType
-                              column "c:s:label" "label" "SR_LABEL" StringType ]) ] }
+                              column "c:s:label" "label" "SR_LABEL" StringType ])
+                    // The quotients' table (DECISIONS.md D41): decimal and int operands whose quotients
+                    // sit on ties at the fixtures' scales, with negatives, zero and null divisors.
+                    table
+                        "t:ratios"
+                        "ratios"
+                        "CK_RATIO"
+                        [ column "c:q:id" "id" "RT_ID" IntType
+                          column "c:q:num" "num" "RT_NUM" DecimalType
+                          column "c:q:den" "den" "RT_DEN" DecimalType
+                          column "c:q:k" "k" "RT_K" IntType
+                          column "c:q:j" "j" "RT_J" IntType ] ] }
               { Id = "j:order-customer"
                 Kind =
                   NodeKind.Join
@@ -335,13 +346,40 @@ module Fixtures =
                   [ Int 8; Int 2; Null; Int 2; Null; Date "2026-06-05"; Str "A" ]
                   [ Int 9; Int 3; Int 1; Int 4; dec "3.10"; Date "2026-06-06"; Str "a" ] ]
 
+        // The quotients' rows (DECISIONS.md D41). At two places `num / den` is a tie that rounds down
+        // under the half-even mode (0.125) and one that rounds up (0.175), each also negative; a third
+        // and two thirds, which no mode ties; a quotient that is exact; zero and null divisors and a null
+        // dividend; and a quotient of seventeen integer digits, past what a double holds exactly, yet
+        // inside the digits every engine's decimal decodes through. `k / j` ties at no places: 3.5, 2.5
+        // and their negatives.
+        let ratios =
+            tableOf
+                [ "id", IntType
+                  "num", DecimalType
+                  "den", DecimalType
+                  "k", IntType
+                  "j", IntType ]
+                [ [ Int 1; dec "0.25"; dec "2"; Int 7; Int 2 ]
+                  [ Int 2; dec "0.35"; dec "2"; Int 5; Int 2 ]
+                  [ Int 3; dec "-0.25"; dec "2"; Int -7; Int 2 ]
+                  [ Int 4; dec "-0.35"; dec "2"; Int -5; Int 2 ]
+                  [ Int 5; dec "1"; dec "3"; Int 1; Int 3 ]
+                  [ Int 6; dec "2"; dec "-3"; Int 2; Int -3 ]
+                  [ Int 7; dec "1.5"; dec "-0.5"; Int 9; Int 4 ]
+                  [ Int 8; dec "5"; dec "0"; Int 4; Int 0 ]
+                  [ Int 9; Null; dec "2"; Null; Int 2 ]
+                  [ Int 10; dec "7"; Null; Int 7; Null ]
+                  [ Int 11; dec "0"; dec "-7"; Int 0; Int -7 ]
+                  [ Int 12; dec "1234567890123.4567890123"; dec "0.0001"; Int 2147483647; Int 7 ] ]
+
         Map.ofList
             [ "orders", orders
               "customers", customers
               "points", points
               "readings", readings
               "words", words
-              "series", series ]
+              "series", series
+              "ratios", ratios ]
 
     /// The seed as an executor reads it: keyed and named by physical identifier.
     let physical: Map<string, Table> = PlacementLaws.physicalTables model tables
@@ -560,9 +598,11 @@ module Fixtures =
                 "readings"
                 [ GroupBy([], [ agg "total" Sum "w"; agg "mean" Mean "w" ]) ] with
               Pins = [ Pin.FloatSummationOrder ] }
+          // Since D41 the exact quotient lowers where a dialect's route computes it to the named scale
+          // (DuckDB, PostgreSQL); SQL Server still refuses it, so the difference is recorded there.
           { fixture
                 "difference-decimal-scale-on-division"
-                "decimal scale on division: an exact quotient compared"
+                "decimal scale on division: an exact quotient compared, which a dialect with no exact route refuses"
                 "orders"
                 (filter (
                     gt
@@ -574,7 +614,7 @@ module Fixtures =
                         ))
                         (Lit(dec "2"))
                 )) with
-              Reaches = Some(Construct.Rounding RoundingMode.HalfEven) }
+              Reaches = Some(Construct.Rounding(RoundingMode.HalfEven, 2, [ DecimalType; IntType ], 0)) }
           { fixture
                 "difference-date-truncation"
                 "date truncation: the month read from a timestamp"
@@ -1097,6 +1137,88 @@ module Fixtures =
               "reach-window-string-partition"
               [ win [ "label" ] [ "id", Asc ] RowNumber "id" "n" ] ]
 
+    // ---- exact quotients (DECISIONS.md D41) ----
+
+    /// A quotient of `a` over `b` to `scale` places under `mode`.
+    let quotient (mode: RoundingMode) (scale: int) (a: ColExpr) (b: ColExpr) : ColExpr =
+        Quotient(a, b, { Scale = Slot.Lit scale; Mode = mode })
+
+    /// The decimal operand of more places than DuckDB reads a decimal at: eleven.
+    let elevenPlaces = "0.00000000005"
+
+    /// The quotients over `ratios`: each rounding mode over decimal ties at two places that round down
+    /// and up, their negatives, a third, an exact quotient and zero and null divisors and a null
+    /// dividend, beside int ties at no places; an int over a decimal; a scale given by a parameter; a
+    /// rounding of one operand; a compound operand; a quotient compared in a filter; and the two a dialect
+    /// with a narrower route refuses by name, a scale and a written value past its places.
+    let quotients: Fixture list =
+        let ratios (id: string) (description: string) (steps: Transform list) = fixture id description "ratios" steps
+
+        let modes =
+            [ RoundingMode.HalfEven, "half-even"
+              RoundingMode.HalfUp, "half-up"
+              RoundingMode.HalfDown, "half-down"
+              RoundingMode.Up, "up"
+              RoundingMode.Down, "down"
+              RoundingMode.Ceiling, "ceiling"
+              RoundingMode.Floor, "floor" ]
+
+        let byMode =
+            modes
+            |> List.map (fun (mode, name) ->
+                ratios
+                    ("quotient-" + name)
+                    (sprintf "an exact quotient rounded %s: decimal ties at two places, int ties at none" name)
+                    [ Derive("q", quotient mode 2 (Col "num") (Col "den"))
+                      Derive("qi", quotient mode 0 (Col "k") (Col "j")) ])
+
+        let scaleParameter =
+            let r =
+                { Scale = Slot.Param "p_scale"
+                  Mode = RoundingMode.HalfEven }
+
+            { ratios
+                  "quotient-scale-parameter"
+                  "an exact quotient whose scale is a bound parameter"
+                  [ Derive("q", Quotient(Col "num", Col "den", r)) ] with
+                Bindings =
+                    { bindings with
+                        Params = Map.add "p_scale" (Int 3) bindings.Params } }
+
+        let rounded (mode: RoundingMode) (scale: int) (x: ColExpr) =
+            Rounded(x, { Scale = Slot.Lit scale; Mode = mode })
+
+        byMode
+        @ [ ratios
+                "quotient-int-over-decimal"
+                "an int dividend over a decimal divisor, to three places"
+                [ Derive("q", quotient RoundingMode.HalfUp 3 (Col "k") (Col "den")) ]
+            scaleParameter
+            ratios
+                "rounded-half-even"
+                "one decimal rounded to one place, half to even, and an int to none, half up"
+                [ Derive("r", rounded RoundingMode.HalfEven 1 (Col "num"))
+                  Derive("ri", rounded RoundingMode.HalfUp 0 (Col "k")) ]
+            ratios
+                "quotient-compound-operand"
+                "an exact quotient of a sum, which the statement binds once before it divides"
+                [ Derive("q", quotient RoundingMode.HalfEven 2 (Binary(Add, Col "num", Col "den")) (Col "den")) ]
+            ratios
+                "quotient-in-filter"
+                "rows whose exact quotient passes a decimal bound"
+                (filter (gt (quotient RoundingMode.HalfEven 2 (Col "num") (Col "den")) (Lit(dec "0.12"))))
+            reaching
+                (Construct.Rounding(RoundingMode.HalfEven, 11, [ DecimalType; DecimalType ], 0))
+                "reach-quotient-eleven-places"
+                "ratios"
+                [ Derive("q", quotient RoundingMode.HalfEven 11 (Col "num") (Col "den")) ]
+            reaching
+                (Construct.Rounding(RoundingMode.HalfEven, 2, [ DecimalType; DecimalType ], 11))
+                "reach-quotient-long-literal"
+                "ratios"
+                [ Derive("q", quotient RoundingMode.HalfEven 2 (Col "num") (Lit(dec elevenPlaces))) ] ]
+
+
     /// Every fixture of the kit.
     let all: Fixture list =
         subset
@@ -1108,6 +1230,7 @@ module Fixtures =
         @ staged
         @ seeded
         @ windows
+        @ quotients
 
     // ---- reads above a row cap (DECISIONS.md D36) ----
 

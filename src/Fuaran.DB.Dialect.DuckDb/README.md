@@ -106,7 +106,7 @@ reference evaluator. The conformance kit has a fixture that reaches each one.
 | `First`, `Last` | an aggregate over a relation reads no row order |
 | `Cast` to `VARCHAR`, `DECIMAL`, `DATE`, `TIMESTAMP` | formats, scales, and parses by DuckDB's own rules (`Cast(DateType, Timestamp _)` is also refused by the reference evaluator; see `DECISIONS.md` D27.8, D31, D33) |
 | `DecimalOperator(Mul, ...)` when `lp + rp > 38` | DuckDB caps `DECIMAL` at 38 digits |
-| `Quotient`, `Rounded` | decimal scale on division |
+| `Quotient`, `Rounded` to more than ten places, or over a decimal value written to more than ten | DuckDB holds an exact decimal as `DECIMAL(38, 10)`; at ten places or fewer every mode lowers (`DECISIONS.md` D41) |
 | an empty `IN` list | DuckDB cannot spell `IN ()` |
 | a window ordered by a string | DuckDB orders strings by code point, where the reference orders them by UTF-16 code unit |
 | `CumulSum`, `RollingSum` over an integer or a float | the reference totals them in floating point, row by row, where DuckDB sums a frame exactly or in its own order |
@@ -120,7 +120,7 @@ reference evaluator. The conformance kit has a fixture that reaches each one.
 | Collation and case | Spelled: strings are read under `POSIX`, overriding even `SET default_collation = 'nocase'`. | `difference-collation-case`, `difference-collation-order` | agreed |
 | Code point order | Declared (`CodePointOrder`): under `POSIX`, strings order by UTF-8 code point, where the reference orders by UTF-16 code unit. | `difference-code-point-order` | differing as pinned (`CodePointOrder`), the one fixture that does |
 | Null ordering in `ORDER BY` | Spelled: every page key is `NULLS LAST`. | `difference-null-ordering-asc`, `-desc` | agreed |
-| Integer division / decimal scale | Refused: `Div`, `Mod`, `Quotient`, `Rounded`, and overflowing decimal `Mul` run locally. | `difference-integer-division`, `difference-decimal-scale-on-division` | agreed, boundary at the refusal |
+| Integer division / decimal scale | Refused: `Div`, `Mod` and overflowing decimal `Mul` run locally. Computed: an exact quotient is `HUGEINT` `//` and `%` over its operands scaled to integers, rounded once by the remainder under the named mode (`DECISIONS.md` D41). | `difference-integer-division`, `difference-decimal-scale-on-division`, the `quotient-*` fixtures | agreed; boundary at the refusal for `Div` and `Mod` |
 | Float summation order | Declared (`FloatSummationOrder`). | `difference-float-summation-order` | agreed |
 | Date truncation | Refused: `DatePart` and `DateDiffDays` run locally. | `difference-date-truncation` | agreed, boundary at the refusal |
 | Integer width of a pushed `Sum` | Decoded: `CAST(sum(x) AS BIGINT)` reaches `decodeCell`, which refuses past int32 with `OverflowError`. | `sum-int-overflow` | agreed |

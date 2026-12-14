@@ -36,6 +36,25 @@ let private census (title: string) (results: LawResult list) =
             r.Law
             (r.Counterexample |> Option.map (fun c -> " -- " + c) |> Option.defaultValue "")
 
+/// The relation with `f` applied at every node, its inputs rewritten first: how a falsifier's engine changes
+/// a statement in one place.
+let rec private rewrite (f: Relation -> Relation) (r: Relation) : Relation =
+    let go = rewrite f
+
+    f (
+        match r with
+        | Relation.Where(input, p) -> Relation.Where(go input, p)
+        | Relation.Select(input, columns) -> Relation.Select(go input, columns)
+        | Relation.Derive(input, columns) -> Relation.Derive(go input, columns)
+        | Relation.Aggregate(input, keys, aggregates, nonEmpty) ->
+            Relation.Aggregate(go input, keys, aggregates, nonEmpty)
+        | Relation.Ordered(input, keys, limit, offset) -> Relation.Ordered(go input, keys, limit, offset)
+        | Relation.Window(input, fn, reads, partition, order, o) ->
+            Relation.Window(go input, fn, reads, partition, order, o)
+        | Relation.Join(left, right, kind, on, columns) -> Relation.Join(go left, go right, kind, on, columns)
+        | Relation.Scan _ -> r
+    )
+
 /// Every identifier the reference dialect quoted in a text.
 let private quoted = Regex("\"((?:[^\"]|\"\")*)\"")
 let private minted = Regex(@"^[ct][0-9]+$")
@@ -192,7 +211,8 @@ let private fingerprinted: ModelNode =
                                                   "t:points", "c:p:id"
                                                   "t:readings", "c:r:id"
                                                   "t:words", "c:w:id"
-                                                  "t:series", "c:s:id" ]
+                                                  "t:series", "c:s:id"
+                                                  "t:ratios", "c:q:id" ]
                                         ) } }
                 | _ -> n) }
 
@@ -315,32 +335,66 @@ let tests =
                   census (sprintf "the window laws (%s, reference engine)" dialect.Name) results
                   Expect.isEmpty (failed results) (dialect.Name + ": every window law holds")
 
+          testCase "the quotient law holds over the reference dialect and every shipped dialect's lowering (D41)"
+          <| fun _ ->
+              for dialect in [ d; SqlServer.dialect; PostgreSql.dialect; DuckDb.dialect ] do
+                  let results =
+                      PlacementLaws.quotientLaws dialect ReferenceDialect.execute seed iterations
+
+                  census (sprintf "the quotient law (%s, reference engine)" dialect.Name) results
+                  Expect.isEmpty (failed results) (dialect.Name + ": the quotient law holds")
+
+          testCase "the quotient law goes red over an engine that rounds under another mode (its falsifier)"
+          <| fun _ ->
+              let other (mode: RoundingMode) =
+                  match mode with
+                  | RoundingMode.HalfUp -> RoundingMode.HalfDown
+                  | _ -> RoundingMode.HalfUp
+
+              let rec scalar (x: Scalar) =
+                  match x with
+                  | Scalar.Rounding(Construct.Rounding(mode, scale, operands, places), xs) ->
+                      Scalar.Rounding(Construct.Rounding(other mode, scale, operands, places), List.map scalar xs)
+                  | Scalar.Operator(op, a, b) -> Scalar.Operator(op, scalar a, scalar b)
+                  | _ -> x
+
+              let reround =
+                  rewrite (fun r ->
+                      match r with
+                      | Relation.Derive(input, columns) ->
+                          Relation.Derive(input, columns |> List.map (fun (x, o) -> scalar x, o))
+                      | Relation.Where(input, p) -> Relation.Where(input, scalar p)
+                      | other -> other)
+
+              let rounder: PlacementLaws.Executor =
+                  fun statement tables ->
+                      ReferenceDialect.execute
+                          { statement with
+                              Form = reround statement.Form }
+                          tables
+
+              let results = PlacementLaws.quotientLaws d rounder seed iterations
+              Expect.isFalse (results |> List.head |> _.Passed) "a quotient rounded under another mode is caught"
+
           testCase
               "the window parity law goes red over an engine that orders a window's keys the other way (its falsifier)"
           <| fun _ ->
               let flip (s: Statement) =
-                  let rec go (r: Relation) =
-                      match r with
-                      | Relation.Window(input, fn, reads, partition, order, o) ->
-                          let other (dir: SortDir) = if dir = Asc then Desc else Asc
+                  let other (dir: SortDir) = if dir = Asc then Desc else Asc
 
-                          Relation.Window(
-                              go input,
-                              fn,
-                              reads,
-                              partition,
-                              order |> List.map (fun (k, dir) -> k, other dir),
-                              o
-                          )
-                      | Relation.Where(input, p) -> Relation.Where(go input, p)
-                      | Relation.Select(input, columns) -> Relation.Select(go input, columns)
-                      | Relation.Derive(input, columns) -> Relation.Derive(go input, columns)
-                      | Relation.Aggregate(input, keys, aggregates, nonEmpty) ->
-                          Relation.Aggregate(go input, keys, aggregates, nonEmpty)
-                      | Relation.Ordered(input, keys, limit, offset) -> Relation.Ordered(go input, keys, limit, offset)
-                      | Relation.Join(left, right, kind, on, columns) ->
-                          Relation.Join(go left, go right, kind, on, columns)
-                      | Relation.Scan _ -> r
+                  let go =
+                      rewrite (fun r ->
+                          match r with
+                          | Relation.Window(input, fn, reads, partition, order, o) ->
+                              Relation.Window(
+                                  input,
+                                  fn,
+                                  reads,
+                                  partition,
+                                  order |> List.map (fun (k, dir) -> k, other dir),
+                                  o
+                              )
+                          | r -> r)
 
                   { s with Form = go s.Form }
 
@@ -579,20 +633,12 @@ let tests =
                   | Scalar.Coalesce xs -> Scalar.Coalesce(List.rev xs)
                   | other -> other
 
-              let rec skew (r: Relation) : Relation =
-                  match r with
-                  | Relation.Derive(input, columns) ->
-                      Relation.Derive(skew input, columns |> List.map (fun (s, o) -> wrong s, o))
-                  | Relation.Where(input, p) -> Relation.Where(skew input, p)
-                  | Relation.Select(input, columns) -> Relation.Select(skew input, columns)
-                  | Relation.Aggregate(input, keys, aggregates, nonEmpty) ->
-                      Relation.Aggregate(skew input, keys, aggregates, nonEmpty)
-                  | Relation.Ordered(input, keys, limit, offset) -> Relation.Ordered(skew input, keys, limit, offset)
-                  | Relation.Window(input, fn, reads, partition, order, o) ->
-                      Relation.Window(skew input, fn, reads, partition, order, o)
-                  | Relation.Join(left, right, kind, on, columns) ->
-                      Relation.Join(skew left, skew right, kind, on, columns)
-                  | Relation.Scan _ -> r
+              let skew =
+                  rewrite (fun r ->
+                      match r with
+                      | Relation.Derive(input, columns) ->
+                          Relation.Derive(input, columns |> List.map (fun (s, o) -> wrong s, o))
+                      | other -> other)
 
               let skewed: PlacementLaws.Executor =
                   fun statement tables ->
@@ -914,6 +960,113 @@ let tests =
                   (l.Statement.Columns |> List.map _.Name)
                   [ "id"; "fk"; "amt"; "s"; "b"; "d"; "big" ]
                   "a derive over a carried name replaces it in place"
+
+          testCase
+              "an exact quotient lowers to the rounding it names, and stays local where the reference refuses it (D41)"
+          <| fun _ ->
+              let r scale =
+                  { Scale = scale
+                    Mode = RoundingMode.HalfDown }
+
+              let boundary (e: ColExpr) (bindings: Bindings) =
+                  (lower [ Derive("x", e) ] bindings).Split.Boundary
+
+              let twelve = Lit(Cell.decimal "0.000000000125" |> Option.get)
+
+              Expect.isNone
+                  (boundary (Quotient(Col "amt", Col "fk", r (Slot.Lit 2))) Bindings.none)
+                  "a decimal over an int"
+
+              Expect.isNone (boundary (Rounded(Col "big", r (Slot.Lit 0))) Bindings.none) "an int rounded alone"
+
+              Expect.isNone
+                  (boundary
+                      (Quotient(Col "amt", Col "fk", r (Slot.Param "p_s")))
+                      { Bindings.none with
+                          Params = Map.ofList [ "p_s", Int 3 ] })
+                  "a scale bound before lowering"
+
+              Expect.equal
+                  (boundary (Quotient(Col "amt", Col "fk", r (Slot.Param "p_s"))) Bindings.none)
+                  (Some(Refusal.UnboundParam(1, "p_s")))
+                  "an unbound scale is named"
+
+              Expect.equal
+                  (boundary (Quotient(Col "amt", Col "s", r (Slot.Lit 2))) Bindings.none)
+                  (Some(
+                      Refusal.ConstructExcluded(
+                          1,
+                          Construct.Rounding(RoundingMode.HalfDown, 2, [ DecimalType; StringType ], 0)
+                      )
+                  ))
+                  "an operand the reference refuses by type stays local"
+
+              Expect.equal
+                  (boundary (Quotient(Col "amt", Col "fk", r (Slot.Lit 1001))) Bindings.none)
+                  (Some(
+                      Refusal.ConstructExcluded(
+                          1,
+                          Construct.Rounding(RoundingMode.HalfDown, 1001, [ DecimalType; IntType ], 0)
+                      )
+                  ))
+                  "a scale past the reference's thousand stays local"
+
+              let l =
+                  lower
+                      [ Derive("x", Quotient(Binary(Add, Col "amt", twelve), Col "fk", r (Slot.Lit 2))) ]
+                      Bindings.none
+
+              Expect.isNone l.Split.Boundary "a compound operand lowers"
+
+              let rec roundings (x: Scalar) =
+                  match x with
+                  | Scalar.Rounding(c, xs) -> c :: List.collect roundings xs
+                  | _ -> []
+
+              let rec derived (r: Relation) =
+                  match r with
+                  | Relation.Derive(input, columns) -> (columns |> List.map (fun (x, o) -> x, o.Name)) @ derived input
+                  | Relation.Select(input, _)
+                  | Relation.Where(input, _) -> derived input
+                  | _ -> []
+
+              let columns = derived l.Statement.Form
+
+              Expect.equal
+                  (columns |> List.collect (fst >> roundings) |> List.length)
+                  1
+                  "one quotient, over the bound operand"
+
+              // The dialect is asked before the operand is bound, so the places written anywhere beneath the
+              // quotient reach it: DuckDB, which reads a decimal at ten, refuses twelve by name.
+              match
+                  FoldSplit.lowerUnchecked
+                      model
+                      DuckDb.dialect
+                      []
+                      (Ref "orders")
+                      [ Derive("x", Quotient(Binary(Add, Col "amt", twelve), Col "fk", r (Slot.Lit 2))) ]
+                      Bindings.none
+                      None
+              with
+              | Ok duck ->
+                  match duck.Split.Boundary with
+                  | Some(Refusal.DialectRefuses(1, c, _)) ->
+                      Expect.equal
+                          c
+                          (Construct.Rounding(RoundingMode.HalfDown, 2, [ DecimalType; IntType ], 12))
+                          "the construct carries the mode, the scale, the operands' types and the written places"
+                  | other -> failtestf "DuckDB lowered a twelve-place operand: %A" other
+              | Error why -> failtestf "refused whole: %s" (Refusal.describe why)
+
+              Expect.isTrue
+                  (columns
+                   |> List.exists (fun (x, name) ->
+                       name.StartsWith "__cse"
+                       && (match x with
+                           | Scalar.Operator(Add, _, _) -> true
+                           | _ -> false)))
+                  "the compound dividend is computed once, before the quotient reads it"
 
           testCase "a curve whose knots are a parameter stays local: unbound by its name, bound or not as a curve"
           <| fun _ ->

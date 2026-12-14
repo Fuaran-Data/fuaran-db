@@ -40,8 +40,12 @@ type Construct =
     /// decides, along a pair whose meaning no engine reinterprets (DECISIONS.md D15.2): the dialect is
     /// asked about each cast it would emit.
     | Cast of ColumnType
-    /// An exact rounding (`Quotient`, `Rounded`) under this mode. Outside the declared subset.
-    | Rounding of RoundingMode
+    /// An exact rounding (DECISIONS.md D41): `Quotient`'s dividend over its divisor, or `Rounded`'s one
+    /// operand, brought to `scale` places under `mode` with one rounding of the exact value. `operands`
+    /// is each operand's type, an int or a decimal, the dividend first; `places` is the most places any
+    /// decimal value written in the operands carries, so a dialect that reads an operand at a fixed
+    /// scale can refuse one it would round. Rendered through `RenderFunction` over the rendered operands.
+    | Rounding of mode: RoundingMode * scale: int * operands: ColumnType list * places: int
     /// A membership test against an empty list, which SQL cannot spell. Outside the declared subset.
     | EmptyList
     /// A read through a curve given as knots (`Interpolate`). Outside the declared subset.
@@ -88,6 +92,9 @@ type Scalar =
     | InList of Scalar * Scalar list
     /// A conversion of a value to this type, along a pair the declared subset admits (DECISIONS.md D15.2).
     | Cast of ColumnType * Scalar
+    /// An exact rounding (DECISIONS.md D41): the `Construct.Rounding` it renders through, and its
+    /// operands, the dividend first.
+    | Rounding of Construct * Scalar list
 
 /// One column a relation produces: the alias the statement knows it by, and its field: the name the
 /// pipeline knows it by, its type, and the unit, label and description it carries (DECISIONS.md D12).
@@ -290,6 +297,7 @@ module Relation =
         | Scalar.Column a -> [ a ]
         | Scalar.Parameter _ -> []
         | Scalar.Function(_, args)
+        | Scalar.Rounding(_, args)
         | Scalar.Coalesce args -> args |> List.collect scalarAliases
         | Scalar.Operator(_, a, b) -> scalarAliases a @ scalarAliases b
         | Scalar.Not x
@@ -334,6 +342,7 @@ module Relation =
         | Scalar.Column _ -> []
         | Scalar.Parameter i -> [ i ]
         | Scalar.Function(_, args)
+        | Scalar.Rounding(_, args)
         | Scalar.Coalesce args -> args |> List.collect scalarParameters
         | Scalar.Operator(_, a, b) -> scalarParameters a @ scalarParameters b
         | Scalar.Not x
@@ -357,6 +366,95 @@ module Relation =
         | Relation.Derive(input, columns) -> (columns |> List.collect (fst >> scalarParameters)) @ parameters input
         | Relation.Join(left, right, _, _, _) -> parameters left @ parameters right
         | Relation.Ordered(input, _, limit, offset) -> parameters input @ [ limit; offset ]
+
+/// The exact route a dialect spells an exact rounding with (DECISIONS.md D41): integer division over the
+/// operands scaled to integers, truncated toward zero, then ONE rounding of the exact quotient read from
+/// its remainder, as the reference rounds. Never the engine's own decimal quotient, which would round
+/// first at a scale of its own choosing and could round a tie a second time.
+[<RequireQualifiedAccess>]
+module ExactRounding =
+
+    /// The largest scale an exact rounding may name: the reference refuses a scale outside `0 .. 1000` by
+    /// name (compute's `DecimalArith.maxScale`), so a rounding past it stays where that refusal is.
+    let maxScale = 1000
+
+    /// `q` moved one away from zero where `mode` rounds the exact quotient `n / d` past it: `q` is the
+    /// quotient truncated toward zero and `r` the remainder `n - q * d`, every one an expression over the
+    /// engine's exact integers with `%` and `abs`. The half-way modes compare the remainder with what
+    /// is left of the divisor, `|r|` against `|d| - |r|`, so twice the remainder is never computed and
+    /// cannot overflow.
+    let adjusted (mode: RoundingMode) (n: string) (d: string) (q: string) (r: string) : string =
+        let absR = "abs(" + r + ")"
+        let rest = "(abs(" + d + ") - " + absR + ")"
+        let negative = "((" + n + " < 0) <> (" + d + " < 0))"
+
+        let away =
+            match mode with
+            | RoundingMode.Down -> None
+            | RoundingMode.Up -> Some("(" + r + " <> 0)")
+            | RoundingMode.Ceiling -> Some("(" + r + " <> 0 AND NOT " + negative + ")")
+            | RoundingMode.Floor -> Some("(" + r + " <> 0 AND " + negative + ")")
+            | RoundingMode.HalfUp -> Some("(" + absR + " >= " + rest + ")")
+            | RoundingMode.HalfDown -> Some("(" + absR + " > " + rest + ")")
+            | RoundingMode.HalfEven ->
+                Some(
+                    "("
+                    + absR
+                    + " > "
+                    + rest
+                    + " OR ("
+                    + absR
+                    + " = "
+                    + rest
+                    + " AND "
+                    + q
+                    + " % 2 <> 0))"
+                )
+
+        match away with
+        | None -> q
+        | Some cond ->
+            "("
+            + q
+            + " + CASE WHEN "
+            + cond
+            + " THEN CASE WHEN "
+            + negative
+            + " THEN -1 ELSE 1 END ELSE 0 END)"
+
+    /// The route as one correlated scalar subquery, so each operand is read once: `n` and `d` are the
+    /// scaled dividend and divisor as the engine's exact integers (`d` null, or answering a null
+    /// quotient, where the divisor is zero), `quotient` and `remainder` spell the truncated division over
+    /// the names `fq_n` and `fq_d`, and `scaled` brings the adjusted integer back to the rounding's scale.
+    let subquery
+        (mode: RoundingMode)
+        (n: string)
+        (d: string)
+        (quotient: string)
+        (remainder: string)
+        (scaled: string -> string)
+        : string =
+        "(SELECT "
+        + scaled (adjusted mode "fq_n" "fq_d" "fq_q" "fq_r")
+        + " FROM (SELECT "
+        + quotient
+        + " AS fq_q, "
+        + remainder
+        + " AS fq_r, fq_n, fq_d FROM (SELECT "
+        + n
+        + " AS fq_n, "
+        + d
+        + " AS fq_d) AS fq_0) AS fq_1)"
+
+    /// `10^k` as integer digits, for an engine to read as an exact integer.
+    let power (k: int) : string = "1" + System.String('0', k)
+
+    /// `10^-k` as decimal digits, for an engine to read as an exact decimal of `k` places.
+    let fraction (k: int) : string =
+        if k <= 0 then
+            "1"
+        else
+            "0." + System.String('0', k - 1) + "1"
 
 /// Reading a statement's result.
 [<RequireQualifiedAccess>]

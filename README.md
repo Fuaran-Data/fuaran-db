@@ -86,6 +86,10 @@ always, and a row number, a lag or lead, or a running or rolling total, maximum 
 or a grouping's keys lie among its partition and order columns, so no two rows tie; and only where the dialect
 computes the function as the reference does. Any other window is refused by function and reason
 (`windowNotLowered`) and runs locally, as every window did before.
+An exact quotient (`Quotient`, `Rounded`) lowers where the dialect divides the operands as integers and rounds the
+exact quotient once, at the scale and under the mode the pipeline names ([`DECISIONS.md`](DECISIONS.md) D41):
+every mode on DuckDB at up to ten places and on PostgreSQL at every scale the reference admits. SQL Server refuses
+each by name, and the quotient runs locally there, as every quotient did before.
 A table outside the engine's default schema is read by stating it: the host that builds the dialect states each
 such table's schema and name, and the provider names it in two parts wherever a statement names a table, each quoted
 by the dialect (`SchemaTables.state`, [`STABILITY.md`](STABILITY.md) 0.6.1). Nothing infers a schema by splitting a

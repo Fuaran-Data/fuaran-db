@@ -108,7 +108,8 @@ for the one write: an append to a table the model declares append-only under a k
 and for the value lookup a table declares per column (Phase 39, DECISIONS.md D37), and for a statement whose rows
 the row ceiling cut (Phase 103, DECISIONS.md D36), and for an append-only table's creation, the typed key conflict
 and the stream reads (Phase 101, DECISIONS.md D40), and for a window lowered where its order is shown total (Phase
-104, DECISIONS.md D39).
+104, DECISIONS.md D39), and for an exact quotient lowered where the engine rounds it once (Phase 105, DECISIONS.md
+D41).
 
 - **Breaking — `PolicyRefusal` gains `ExpressionTooLarge of site: ExprSite * bound: ExprBound`, and `Policy.codes` gains `"DB-EXPR-BOUND"` (Phase 98, DECISIONS.md D35).** Adding a case to the closed union `PolicyRefusal` breaks exhaustive matches written by consumers. `Policy.admit`, `Policy.admitWith`, `Policy.admitMode`, `Policy.admitWithMode`, `Policy.columns` and `TemplateRegistry.admit` now refuse, fail-closed and before any other walk reads it, every pipeline expression (a filter's predicate, a derive's expression, a definition's body, a fit's or a prediction's terms and offset, a clustering's features; a grouped operand's at the step that joins it) and every row-policy predicate nested more than 64 levels deep or reaching more than 1024 nodes, a shared sub-expression counted per path. They admitted such pipelines before; a pipeline within both ceilings is admitted exactly as before.
 - **Additive — `Fuaran.DB` gains `ExprBound` (`Depth of ceiling | Nodes of ceiling`), `ExprSite` (`Step of int | RowPolicy of table * policy`), the `ExprBounds` module (`maxDepth`, `maxNodes`, `children`, `check`) and `Reads.exprsOf` (Phase 98, DECISIONS.md D35).** `ExprBound` and `ExprSite` are closed unions, closed on purpose: a case added to either is breaking.
@@ -225,6 +226,25 @@ and the stream reads (Phase 101, DECISIONS.md D40), and for a window lowered whe
   the eighteen window fixtures, and `conformance/fixtures/` gains one file each; no existing fixture moves.
 - **Surface-guard class: breaking (Phase 104)**, by the rule a closed union gaining a case follows; the surface guard
   runs inside a pack of the shared feed and was not run for this change.
+
+- **Breaking — `Construct.Rounding` becomes `Rounding of mode * scale * operands * places`, and `Scalar` gains
+  `Rounding of Construct * Scalar list` (Phase 105, DECISIONS.md D41).** A changed case and a case added to a closed
+  union break every match and construction a consumer has written. An exact quotient (`Quotient`) or rounding
+  (`Rounded`) whose scale is a literal in `0 .. 1000` and whose operands are ints or decimals is now asked of the
+  dialect, where it was excluded: DuckDB lowers every mode at a scale up to ten, PostgreSQL every mode at every scale
+  the reference admits, and SQL Server refuses each by name. A statement whose pipeline carries such a quotient now
+  computes it, where it ran locally from that step before. A scale left as an unbound parameter is refused as
+  `UnboundParam`, where it was `ConstructExcluded`.
+- **Additive — `Fuaran.DB.Provider` gains `ExactRounding` (`maxScale`, `adjusted`, `subquery`, `power`, `fraction`),
+  and `PlacementLaws` gains `quotientLaws` (Phase 105).**
+- **Additive — `Fuaran.DB.Conformance` gains the `ratios` table in the seed and `Fixtures.quotients`, fourteen fixtures
+  in `Fixtures.all`, with `Fixtures.quotient` and `Fixtures.elevenPlaces` (Phase 105).** `ReferenceDialect` computes
+  a lowered quotient as the reference does.
+- **Corpus (Phase 105).** `conformance/` is re-emitted: `seed.json` gains `ratios`, `manifest.json` names the fourteen
+  quotient fixtures, `conformance/fixtures/` gains one file each, and `difference-decimal-scale-on-division.json`
+  names the construct with its scale and operands and its new description.
+- **Surface-guard class: breaking (Phase 105)**, by the rule a closed union gaining or changing a case follows; the
+  surface guard runs inside a pack of the shared feed and was not run for this change.
 
 ### 0.8.0
 
