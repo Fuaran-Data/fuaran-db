@@ -76,11 +76,17 @@ let private emittedDir () =
 let pinnedDialects: Dialect list =
     [ PostgreSql.dialect; SqlServer.dialect; DuckDb.dialect ]
 
+/// The emitted fixture set: the read kit, the one write (Phase 100) and the stream scenario (Phase 101).
+let emittedSet () : (string * string) list =
+    Kit.emit ()
+    @ AppendFixtures.emit pinnedDialects
+    @ StreamFixtures.emit pinnedDialects
+
 /// Write the emitted fixture set under `conformance/` (`--write-conformance`).
 let writeConformance () =
     let utf8 = UTF8Encoding(false)
 
-    for path, text in Kit.emit () @ AppendFixtures.emit pinnedDialects do
+    for path, text in emittedSet () do
         let full = Path.Combine(emittedDir (), path)
         Directory.CreateDirectory(Path.GetDirectoryName full) |> ignore
         File.WriteAllText(full, text + "\n", utf8)
@@ -213,6 +219,69 @@ let sqlWriteHost (conn: SqlConnection) : WriteHost =
                 Ok(cmd.ExecuteNonQuery())
             with e ->
                 Error(HostFailure.Failed e.Message) }
+
+/// The catalogue query a scenario host reads a table's primary key with (Phase 101): the key's columns in
+/// key order, from the standard `information_schema` views, the table named by the first parameter.
+let primaryKeyQuery (marker: string) =
+    "SELECT kcu.column_name FROM information_schema.table_constraints tc "
+    + "JOIN information_schema.key_column_usage kcu ON kcu.constraint_name = tc.constraint_name "
+    + "AND kcu.table_name = tc.table_name AND kcu.table_schema = tc.table_schema "
+    + "WHERE tc.constraint_type = 'PRIMARY KEY' AND tc.table_name = "
+    + marker
+    + " ORDER BY kcu.ordinal_position"
+
+/// A scenario host over one open connection (Phase 101, DECISIONS.md D40): the read host, the table's
+/// creation and the append run as commands, an engine error read as SQL Server's error number and its
+/// message, and the key read from the engine's catalogue.
+let sqlStreamHost (conn: SqlConnection) : StreamHost =
+    let engineError (e: exn) : EngineError =
+        match e with
+        | :? SqlException as s ->
+            { Code = string s.Number
+              Message = s.Message }
+        | e -> { Code = ""; Message = e.Message }
+
+    { Host = sqlHost conn
+      Drop =
+        fun table ->
+            try
+                nonQuery conn (SqlServer.dropTable table)
+                Ok()
+            with e ->
+                Error e.Message
+      Create =
+        fun c ->
+            try
+                nonQuery conn c.Text
+                Ok()
+            with e ->
+                Error(engineError e)
+      Append =
+        fun w ->
+            try
+                use cmd = new SqlCommand(w.Text, conn)
+                cmd.CommandTimeout <- defaultArg w.TimeoutSeconds 30
+
+                for p in w.Parameters do
+                    addParameter cmd p.Marker p.Type p.Value
+
+                Ok(cmd.ExecuteNonQuery())
+            with e ->
+                Error(engineError e)
+      Key =
+        fun table ->
+            try
+                use cmd = new SqlCommand(primaryKeyQuery "@p0", conn)
+                addParameter cmd "@p0" StringType (Str table)
+                use r = cmd.ExecuteReader()
+                let key = ResizeArray<string>()
+
+                while r.Read() do
+                    key.Add(r.GetString 0)
+
+                Ok(List.ofSeq key)
+            with e ->
+                Error e.Message }
 
 /// The engine's version and the database's collation.
 let describeEngine (conn: SqlConnection) : string * string =
@@ -723,7 +792,7 @@ let tests =
           testCase "the emitted fixture set under conformance/ is what the kit emits, stamped with the kit version"
           <| fun _ ->
               let utf8 = UTF8Encoding(false)
-              let emitted = Kit.emit () @ AppendFixtures.emit pinnedDialects
+              let emitted = emittedSet ()
 
               for path, text in emitted do
                   let full = Path.Combine(emittedDir (), path)
@@ -1007,6 +1076,22 @@ let tests =
                              | AppendVerdict.Agreed
                              | AppendVerdict.RefusedAsExpected _
                              | AppendVerdict.DialectRefused _ -> ()
+
+                     // An append-only table's life (Phase 101, DECISIONS.md D40): created twice, its key read
+                     // from the engine's catalogue, appended to, appended to again at a taken key as a typed
+                     // conflict that writes nothing, and both stream reads answered as the reference answers them.
+                     testCase
+                         "the stream scenario against the configured SQL Server: create, key, append, conflict and both reads"
+                     <| fun _ ->
+                         let steps =
+                             withDatabase "fuaran_db_stream_" connectionString (fun conn ->
+                                 StreamFixtures.run SqlServer.dialect (sqlStreamHost conn))
+
+                         for name, verdict in steps do
+                             printfn "stream scenario (sqlserver, engine): %s %A" name verdict
+                             Expect.isOk verdict name
+
+                         Expect.equal (List.length steps) 6 "every step ran"
 
                      // A timestamp keeps its unit through the engine: a column created at each unit reports
                      // that unit back, and an instant bound at it reads back whole.

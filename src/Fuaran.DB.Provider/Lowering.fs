@@ -1365,3 +1365,42 @@ module Write =
                   TimeoutSeconds = admitted.TimeoutSeconds }
 
             Ok statement
+
+    /// The statement that creates an append-only table (DECISIONS.md D40): every column of the table in
+    /// model order, the declared key as the primary key, through the dialect's own spelling. Only a table
+    /// `Append.table` answers is created, so a table the model does not mark append-only, or marks with
+    /// no key, is never created here. Pure.
+    let create (d: Dialect) (table: AppendTable) : Result<CreateStatement, WriteRefusal> =
+        let key = table.Key |> List.map _.Physical
+
+        let form: CreateForm =
+            { Table = table.Table.Physical
+              Columns =
+                table.Columns
+                |> List.map (fun c ->
+                    { Name = c.Physical
+                      Type = c.Type
+                      InKey = List.contains c.Physical key })
+              Key = key }
+
+        d.RenderCreate (SchemaTables.quoteTable d form.Table) form
+        |> Result.map (fun text -> { Text = text; Form = form })
+        |> Result.mapError (fun why -> WriteRefusal.CreateRefused(form.Table, why))
+
+    /// Read an engine's error for a write statement (DECISIONS.md D40): a conflict when its code is one
+    /// the dialect names for a key violation, and the engine's failure as it is otherwise. A host reads
+    /// the code and the message off its driver's error and applies this; its `Execute` is unchanged.
+    let classify (d: Dialect) (statement: WriteStatement) (error: EngineError) : WriteFailure =
+        if List.contains error.Code d.KeyConflictCodes then
+            WriteFailure.Conflict(statement.Form.Table, error.Code)
+        else
+            WriteFailure.Failed error
+
+    /// Run a write statement through a host's write executor, its error classified (`classify`): the rows
+    /// written, a conflict, or the engine's failure.
+    let run
+        (d: Dialect)
+        (execute: WriteStatement -> Result<int, EngineError>)
+        (statement: WriteStatement)
+        : Result<int, WriteFailure> =
+        execute statement |> Result.mapError (classify d statement)

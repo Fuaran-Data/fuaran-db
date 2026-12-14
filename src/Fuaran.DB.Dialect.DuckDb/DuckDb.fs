@@ -379,6 +379,38 @@ module DuckDb =
 
         order + "LIMIT " + limit + " OFFSET " + offset
 
+    /// The first column of these no engine type holds exactly (`typeRefusal`), as the refusal that names it.
+    let private refusedColumn (columns: (string * ColumnType) list) : string option =
+        columns
+        |> List.tryPick (fun (c, t) ->
+            typeRefusal t
+            |> Option.map (fun why -> sprintf "the column '%s' cannot be created: %s" c why))
+
+    /// The statement that creates an append-only table (DECISIONS.md D40): `CREATE TABLE IF NOT EXISTS`,
+    /// each column in its engine type, the key's columns `NOT NULL` and the declared key as the primary
+    /// key. DuckDB compares a key by its bytes, whatever the session's default collation.
+    let renderCreate (table: string) (form: CreateForm) : Result<string, string> =
+        match refusedColumn (form.Columns |> List.map (fun c -> c.Name, c.Type)) with
+        | Some why -> Error why
+        | None ->
+            Ok(
+                "CREATE TABLE IF NOT EXISTS "
+                + table
+                + " ("
+                + (form.Columns
+                   |> List.map (fun c ->
+                       quote c.Name + " " + mapType c.Type + (if c.InKey then " NOT NULL" else " NULL"))
+                   |> String.concat ", ")
+                + ", PRIMARY KEY ("
+                + (form.Key |> List.map quote |> String.concat ", ")
+                + "))"
+            )
+
+    /// DuckDB's error type `Constraint`, as its driver names it. It covers every constraint the engine
+    /// keeps; a table `renderCreate` makes declares only its key and its key's `NOT NULL`, and the check
+    /// refuses a null key before any statement exists, so on such a table it is the key violation.
+    let keyConflictCodes = [ "Constraint" ]
+
     /// The dialect.
     let dialect: Dialect =
         { Name = "duckdb"
@@ -395,7 +427,9 @@ module DuckDb =
           Refuses = refuses
           // DuckDB tables and local CSV/Parquet files have no engine-wide monotonic change counter;
           // a host fingerprints local files by content hash / mtime or by row count.
-          ChangeCounter = None }
+          ChangeCounter = None
+          RenderCreate = renderCreate
+          KeyConflictCodes = keyConflictCodes }
 
     // ---- what a host needs to bind and to read ----
 
@@ -554,11 +588,8 @@ module DuckDb =
     /// The statement that creates a table of these columns, each nullable. A column no engine type
     /// holds exactly (`typeRefusal`) refuses the whole statement, naming it.
     let createTable (table: string) (columns: (string * ColumnType) list) : Result<string, string> =
-        match
-            columns
-            |> List.tryPick (fun (c, t) -> typeRefusal t |> Option.map (fun why -> c, why))
-        with
-        | Some(c, why) -> Error(sprintf "the column '%s' cannot be created: %s" c why)
+        match refusedColumn columns with
+        | Some why -> Error why
         | None ->
             Ok(
                 "CREATE TABLE "

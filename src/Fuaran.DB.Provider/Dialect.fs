@@ -55,6 +55,15 @@ type Dialect =
         /// one column, or `None` where the engine keeps none. A source fingerprinted by
         /// `ChangeCounter` is probed through it (`Probe`, DECISIONS.md D6).
         ChangeCounter: string option
+        /// The statement that creates an append-only table of this form (DECISIONS.md D40), its name
+        /// already rendered as a statement names it (`SchemaTables.quoteTable`): each column in the
+        /// engine type that holds its column type, the key's columns `NOT NULL`, and the declared key as
+        /// the primary key. Idempotent where the engine allows it. `Error reason` refuses the creation
+        /// by name: a column no engine type holds exactly, or a key past the engine's ceiling.
+        RenderCreate: string -> CreateForm -> Result<string, string>
+        /// The codes the engine reports a key violation by, as a host's driver gives them (DECISIONS.md
+        /// D40): `Write.classify` reads an engine error carrying one of them as a conflict.
+        KeyConflictCodes: string list
     }
 
 /// A table a host states sits in a named schema (DECISIONS.md D25): the model's physical identifier for

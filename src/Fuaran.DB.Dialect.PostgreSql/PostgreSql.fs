@@ -388,6 +388,37 @@ module PostgreSql =
 
         order + "LIMIT " + limit + " OFFSET " + offset
 
+    /// The first column of these no engine type holds exactly (`typeRefusal`), as the refusal that names it.
+    let private refusedColumn (columns: (string * ColumnType) list) : string option =
+        columns
+        |> List.tryPick (fun (c, t) ->
+            typeRefusal t
+            |> Option.map (fun why -> sprintf "the column '%s' cannot be created: %s" c why))
+
+    /// The statement that creates an append-only table (DECISIONS.md D40): `CREATE TABLE IF NOT EXISTS`,
+    /// each column in its engine type, the key's columns `NOT NULL` and the declared key as the primary
+    /// key. A key's equality is the engine's byte equality under any deterministic collation, so no
+    /// collation is declared.
+    let renderCreate (table: string) (form: CreateForm) : Result<string, string> =
+        match refusedColumn (form.Columns |> List.map (fun c -> c.Name, c.Type)) with
+        | Some why -> Error why
+        | None ->
+            Ok(
+                "CREATE TABLE IF NOT EXISTS "
+                + table
+                + " ("
+                + (form.Columns
+                   |> List.map (fun c ->
+                       quote c.Name + " " + mapType c.Type + (if c.InKey then " NOT NULL" else " NULL"))
+                   |> String.concat ", ")
+                + ", PRIMARY KEY ("
+                + (form.Key |> List.map quote |> String.concat ", ")
+                + "))"
+            )
+
+    /// SQLSTATE `23505`, `unique_violation`: the code PostgreSQL reports a primary key violation by.
+    let keyConflictCodes = [ "23505" ]
+
     /// The dialect.
     let dialect: Dialect =
         { Name = "postgresql"
@@ -405,7 +436,9 @@ module PostgreSql =
           // The write-ahead log position moves for every database of the cluster and misses an unlogged
           // table: no exact counter. A source over it is fingerprinted by row count until a model
           // declares otherwise.
-          ChangeCounter = None }
+          ChangeCounter = None
+          RenderCreate = renderCreate
+          KeyConflictCodes = keyConflictCodes }
 
     // ---- what a host needs to bind and to read ----
 
@@ -560,11 +593,8 @@ module PostgreSql =
     /// collation: the dialect reads strings under the C collation whatever a column declares.
     /// A column no engine type holds exactly (`typeRefusal`) refuses the whole statement, naming it.
     let createTable (table: string) (columns: (string * ColumnType) list) : Result<string, string> =
-        match
-            columns
-            |> List.tryPick (fun (c, t) -> typeRefusal t |> Option.map (fun why -> c, why))
-        with
-        | Some(c, why) -> Error(sprintf "the column '%s' cannot be created: %s" c why)
+        match refusedColumn columns with
+        | Some why -> Error why
         | None ->
             Ok(
                 "CREATE TABLE "

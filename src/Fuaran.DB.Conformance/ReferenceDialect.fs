@@ -89,7 +89,27 @@ let dialect: Dialect =
                 Some "an engine's pattern matching folds case and reads wildcards (recipe 07)"
             | _ -> None
       // The reference engine keeps no change counter; a source over it is fingerprinted by row count.
-      ChangeCounter = None }
+      ChangeCounter = None
+      // The reference's text of a creation (DECISIONS.md D40), emitted beside each engine's; the
+      // in-memory engine keeps no key, so it names no conflict code.
+      RenderCreate =
+        fun table form ->
+            Ok(
+                "CREATE TABLE IF NOT EXISTS "
+                + table
+                + " ("
+                + (form.Columns
+                   |> List.map (fun c ->
+                       quote c.Name
+                       + " "
+                       + ColumnType.tag c.Type
+                       + (if c.InKey then " NOT NULL" else " NULL"))
+                   |> String.concat ", ")
+                + ", PRIMARY KEY ("
+                + (form.Key |> List.map quote |> String.concat ", ")
+                + "))"
+            )
+      KeyConflictCodes = [] }
 
 // ---- the interpreter ----
 

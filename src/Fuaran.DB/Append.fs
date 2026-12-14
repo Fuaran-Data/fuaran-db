@@ -97,6 +97,24 @@ type AppendAdmitted =
     /// The principal it was admitted for.
     member a.Principal = a.principal
 
+/// A table the model declares append-only under a key that resolves (DECISIONS.md D40): what an append is
+/// written to and what a table's creation creates. Constructed by `Append.table` alone.
+type AppendTable =
+    private
+        { tableNode: ModelNode
+          spec: TableSpec
+          columnSpecs: ColumnSpec list
+          keyColumns: ColumnSpec list }
+
+    /// The table's model node.
+    member t.Node = t.tableNode
+    /// The table.
+    member t.Table = t.spec
+    /// Every column of the table, in model order.
+    member t.Columns = t.columnSpecs
+    /// The declared key's columns, in key order.
+    member t.Key = t.keyColumns
+
 /// The one write's check (`validator:Fuaran.DB.Append`). Pure; writes nothing.
 [<RequireQualifiedAccess>]
 module Append =
@@ -173,6 +191,32 @@ module Append =
             | cs -> Error(sprintf "Core read %d cells from one" (List.length cs))
         | Error e -> Error(sprintf "%A" e)
 
+    /// The table `name` names, when the model holds it, marks it append-only and declares a key whose
+    /// every column resolves (DECISIONS.md D40): the first of `DB-WRITE-TABLE-UNKNOWN`,
+    /// `DB-WRITE-NOT-APPEND-ONLY` and `DB-WRITE-UNKEYED` otherwise. Pure.
+    let table (model: ModelNode) (name: string) : Result<AppendTable, AppendRefusal> =
+        match Model.tryTable name model with
+        | None -> Error(AppendRefusal.UnknownTable(name, Model.tables model |> List.map (fun (_, t) -> t.Name)))
+        | Some(node, _) when not (Model.isAppendOnly node) -> Error(AppendRefusal.NotAppendOnly name)
+        | Some(node, spec) ->
+            let columns = Model.columns node
+
+            let key =
+                Model.keyOf node
+                |> Option.map (fun (_, k) ->
+                    k.ColumnIds
+                    |> List.map (fun id -> columns |> List.tryPick (fun (n, c) -> if n.Id = id then Some c else None)))
+
+            match key with
+            | Some(_ :: _ as resolved) when List.forall Option.isSome resolved ->
+                Ok
+                    { tableNode = node
+                      spec = spec
+                      columnSpecs = columns |> List.map snd
+                      keyColumns = List.choose id resolved }
+            | Some _
+            | None -> Error(AppendRefusal.Unkeyed name)
+
     /// Check one append for one writer against a model: the table is known, marked append-only and
     /// keyed; the append names every column of the table once and nothing else; the writer may write
     /// each column's classification; and every row carries one cell of its column's type per column,
@@ -180,43 +224,20 @@ module Append =
     let admit (writer: Writer) (model: ModelNode) (request: AppendRequest) : Result<AppendAdmitted, AppendRefusal> =
         let name = request.Table
 
-        match Model.tryTable name model with
+        match table model name with
         | _ when List.isEmpty writer.Writable -> Error(AppendRefusal.NoWrites writer.Principal)
-        | None -> Error(AppendRefusal.UnknownTable(name, Model.tables model |> List.map (fun (_, t) -> t.Name)))
-        | Some(node, table) ->
-            let columns = Model.columns node
-            let names = columns |> List.map (fun (_, c) -> c.Name)
-
-            let keyColumns =
-                Model.keyOf node
-                |> Option.map (fun (_, k) ->
-                    k.ColumnIds
-                    |> List.map (fun id ->
-                        columns |> List.tryPick (fun (n, c) -> if n.Id = id then Some c.Name else None)))
-
-            let keyNames =
-                match keyColumns with
-                | Some(_ :: _ as resolved) when List.forall Option.isSome resolved -> List.choose id resolved
-                | Some _
-                | None -> []
+        | Error r -> Error r
+        | Ok target ->
+            let columns = target.Columns
+            let names = columns |> List.map _.Name
+            let keyNames = target.Key |> List.map _.Name
 
             let byName (c: string) =
-                columns
-                |> List.tryPick (fun (_, spec) -> if spec.Name = c then Some spec else None)
+                columns |> List.tryFind (fun spec -> spec.Name = c)
 
             let refusal =
                 firstError
                     [ fun () ->
-                          if Model.isAppendOnly node then
-                              None
-                          else
-                              Some(AppendRefusal.NotAppendOnly name)
-                      fun () ->
-                          if List.isEmpty keyNames then
-                              Some(AppendRefusal.Unkeyed name)
-                          else
-                              None
-                      fun () ->
                           request.Columns
                           |> List.tryFind (byName >> Option.isNone)
                           |> Option.map (fun c -> AppendRefusal.UnknownColumn(name, c, names))
@@ -280,11 +301,11 @@ module Append =
                     (Ok [])
                 |> Result.map (fun rows ->
                     let timeouts =
-                        PolicyLimits.limitsOf model @ PolicyLimits.limitsOf node
+                        PolicyLimits.limitsOf model @ PolicyLimits.limitsOf target.Node
                         |> List.choose _.TimeoutSeconds
 
                     { model = model
-                      table = table
+                      table = target.Table
                       columns = specs
                       rows = rows
                       timeout = PolicyLimits.tightestUpper timeouts

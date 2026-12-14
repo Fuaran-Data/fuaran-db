@@ -18,6 +18,7 @@
     <Compile Include="Kit.fs" />
     <Compile Include="ReferenceDialect.fs" />
     <Compile Include="AppendFixtures.fs" />
+    <Compile Include="StreamFixtures.fs" />
     <Compile Include="ModelProjectionLaws.fs" />
   </ItemGroup>
 

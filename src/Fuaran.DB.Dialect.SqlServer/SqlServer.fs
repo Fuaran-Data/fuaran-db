@@ -422,6 +422,79 @@ module SqlServer =
         | StringType -> Some(stringBindingSize declaredWidth value)
         | _ -> None
 
+    /// The first column of these no engine type holds exactly (`typeRefusal`), as the refusal that names it.
+    let private refusedColumn (columns: (string * ColumnType) list) : string option =
+        columns
+        |> List.tryPick (fun (c, t) ->
+            typeRefusal t
+            |> Option.map (fun why -> sprintf "the column '%s' cannot be created: %s" c why))
+
+    /// The collation every string column of a created table declares (DECISIONS.md D40): binary, so the
+    /// key's equality is the model's, whatever the database's default collation folds.
+    let keyCollation = "Latin1_General_100_BIN2"
+
+    /// The engine type of a string column the key holds: `nvarchar(max)` cannot be a key column, so a
+    /// key string is held to 256 characters.
+    let keyStringType = "nvarchar(256)"
+
+    /// The most bytes a clustered primary key's columns may hold together.
+    let maxKeyBytes = 900
+
+    /// The bytes a key column of this type holds at most.
+    let private keyBytes (t: ColumnType) : int =
+        match t with
+        | IntType -> 4
+        | FloatType -> 8
+        | BoolType -> 1
+        | StringType -> 512
+        | DateType -> 3
+        | TimestampType _ -> 8
+        | DecimalType -> 17
+
+    /// The statement that creates an append-only table (DECISIONS.md D40): T-SQL has no `CREATE TABLE IF
+    /// NOT EXISTS`, so the creation runs when `OBJECT_ID` finds no table of the name. Each column in its
+    /// engine type, a key string as `keyStringType`, every string under `keyCollation`, the key's columns
+    /// `NOT NULL`, and the declared key as the primary key. Refused by name for a column no engine type
+    /// holds exactly, or a key whose columns can hold more than `maxKeyBytes`.
+    let renderCreate (table: string) (form: CreateForm) : Result<string, string> =
+        let width =
+            form.Columns |> List.filter _.InKey |> List.sumBy (fun c -> keyBytes c.Type)
+
+        match refusedColumn (form.Columns |> List.map (fun c -> c.Name, c.Type)) with
+        | Some why -> Error why
+        | None when width > maxKeyBytes ->
+            Error(
+                sprintf
+                    "the key's columns can hold %d bytes, past SQL Server's %d-byte limit on a primary key"
+                    width
+                    maxKeyBytes
+            )
+        | None ->
+            let spell (c: CreateColumn) =
+                let engineType =
+                    match c.Type with
+                    | StringType when c.InKey -> keyStringType + " COLLATE " + keyCollation
+                    | StringType -> mapType c.Type + " COLLATE " + keyCollation
+                    | t -> mapType t
+
+                quote c.Name + " " + engineType + (if c.InKey then " NOT NULL" else " NULL")
+
+            Ok(
+                "IF OBJECT_ID(N'"
+                + table.Replace("'", "''")
+                + "', N'U') IS NULL CREATE TABLE "
+                + table
+                + " ("
+                + (form.Columns |> List.map spell |> String.concat ", ")
+                + ", PRIMARY KEY ("
+                + (form.Key |> List.map quote |> String.concat ", ")
+                + "))"
+            )
+
+    /// Error numbers 2627 (a primary key or unique constraint violated) and 2601 (a duplicate key in a
+    /// unique index): the numbers SQL Server reports a key violation by.
+    let keyConflictCodes = [ "2627"; "2601" ]
+
     /// The dialect.
     let dialect: Dialect =
         { Name = "sqlserver"
@@ -446,7 +519,9 @@ module SqlServer =
           Refuses = refuses
           // The engine's change tracking is per database and needs enabling; a source over it is
           // fingerprinted by row count until a model declares otherwise.
-          ChangeCounter = None }
+          ChangeCounter = None
+          RenderCreate = renderCreate
+          KeyConflictCodes = keyConflictCodes }
         |> ParameterTypes.withValue parameterType
 
     // ---- what a host needs to bind and to read ----
@@ -600,11 +675,8 @@ module SqlServer =
     /// The statement that creates a table of these columns, each nullable, or the refusal of the
     /// first column no engine type holds exactly (`typeRefusal`).
     let createTable (table: string) (columns: (string * ColumnType) list) : Result<string, string> =
-        match
-            columns
-            |> List.tryPick (fun (c, t) -> typeRefusal t |> Option.map (fun why -> c, why))
-        with
-        | Some(c, why) -> Error(sprintf "the column '%s' cannot be created: %s" c why)
+        match refusedColumn columns with
+        | Some why -> Error why
         | None ->
             Ok(
                 "CREATE TABLE "

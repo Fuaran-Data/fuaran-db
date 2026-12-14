@@ -178,6 +178,41 @@ type WriteStatement =
         TimeoutSeconds: int option
     }
 
+/// One column of a table's creation (DECISIONS.md D40): its PHYSICAL identifier, its column type, and
+/// whether the declared key holds it.
+type CreateColumn =
+    {
+        /// The column's PHYSICAL identifier.
+        Name: string
+        /// Its column type.
+        Type: ColumnType
+        /// Whether the table's declared key holds it. A key column is created `NOT NULL`.
+        InKey: bool
+    }
+
+/// The abstract form of an append-only table's creation (DECISIONS.md D40): the table and its columns by
+/// PHYSICAL identifier, in model order, and the declared key in key order. No identifier comes from a
+/// request and no value appears: the statement binds no parameter.
+type CreateForm =
+    {
+        /// The table's PHYSICAL identifier.
+        Table: string
+        /// Every column of the table, in model order.
+        Columns: CreateColumn list
+        /// The declared key's columns, by PHYSICAL identifier, in key order.
+        Key: string list
+    }
+
+/// The statement that creates an append-only table (DECISIONS.md D40): a dialect's text and the form it
+/// renders. A type apart from a read and from a write: it carries no parameters and no result columns.
+type CreateStatement =
+    {
+        /// The statement text, idempotent where the engine allows it.
+        Text: string
+        /// The abstract form `Text` renders.
+        Form: CreateForm
+    }
+
 /// A statement: the text a dialect rendered, its parameters in marker order, the result schema in
 /// the pipeline's names (read positionally), and the form the text was rendered from.
 type Statement =

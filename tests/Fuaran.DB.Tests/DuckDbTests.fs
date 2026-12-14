@@ -121,6 +121,58 @@ let duckDbWriteHost (conn: DuckDBConnection) : WriteHost =
             with e ->
                 Error(HostFailure.Failed e.Message) }
 
+/// A scenario host over one open connection (Phase 101, DECISIONS.md D40): the read host, the table's
+/// creation and the append run as commands, an engine error read as DuckDB's error type and its message,
+/// and the key read from the engine's catalogue.
+let duckDbStreamHost (conn: DuckDBConnection) : StreamHost =
+    let engineError (e: exn) : EngineError =
+        match e with
+        | :? DuckDBException as d ->
+            { Code = string d.ErrorType
+              Message = d.Message }
+        | e -> { Code = ""; Message = e.Message }
+
+    { Host = duckDbHost conn
+      Drop =
+        fun table ->
+            try
+                nonQuery conn (DuckDb.dropTable table)
+                Ok()
+            with e ->
+                Error e.Message
+      Create =
+        fun c ->
+            try
+                nonQuery conn c.Text
+                Ok()
+            with e ->
+                Error(engineError e)
+      Append =
+        fun w ->
+            try
+                use cmd = new DuckDBCommand(w.Text, conn)
+
+                for p in w.Parameters do
+                    addParameter cmd p.Value
+
+                Ok(cmd.ExecuteNonQuery())
+            with e ->
+                Error(engineError e)
+      Key =
+        fun table ->
+            try
+                use cmd = new DuckDBCommand(SqlServerTests.primaryKeyQuery "$1", conn)
+                addParameter cmd (Str table)
+                use r = cmd.ExecuteReader()
+                let key = ResizeArray<string>()
+
+                while r.Read() do
+                    key.Add(r.GetString 0)
+
+                Ok(List.ofSeq key)
+            with e ->
+                Error e.Message }
+
 /// Run `f` over a fresh in-memory DuckDB connection.
 let withInMemoryDb (f: DuckDBConnection -> 'a) : 'a =
     use conn = new DuckDBConnection("DataSource=:memory:")
@@ -181,6 +233,43 @@ let tests =
                    |> List.length)
                   4
                   "the four admitted appends, the 700-row one among them"
+
+          // An append-only table's life (Phase 101, DECISIONS.md D40), in process: created twice, its key
+          // read back from the engine's catalogue, appended to, appended to again at a taken key as a typed
+          // conflict that writes nothing, and both stream reads answered as the reference answers them.
+          testCase "the stream scenario runs in process: create, key, append, conflict and both reads"
+          <| fun _ ->
+              let steps =
+                  withInMemoryDb (fun conn -> StreamFixtures.run DuckDb.dialect (duckDbStreamHost conn))
+
+              for name, verdict in steps do
+                  printfn "stream scenario (duckdb, engine): %s %A" name verdict
+                  Expect.isOk verdict name
+
+              Expect.equal
+                  (steps |> List.map fst)
+                  [ "create"
+                    "key"
+                    "append"
+                    "conflict"
+                    "read stream-range"
+                    "read feed-after" ]
+                  "every step ran"
+
+          // The falsifier: a dialect that names no conflict code reads the same key violation as a failure.
+          testCase "a dialect naming no conflict code reads the key violation as a failure, and the scenario goes red"
+          <| fun _ ->
+              let broken =
+                  { DuckDb.dialect with
+                      Name = "duckdb-no-conflict"
+                      KeyConflictCodes = [] }
+
+              let steps =
+                  withInMemoryDb (fun conn -> StreamFixtures.run broken (duckDbStreamHost conn))
+
+              match List.last steps with
+              | "conflict", Error why -> Expect.stringContains why "not a conflict" "named as a failure"
+              | other -> failtestf "the conflict step should fail: %A" other
 
           testCase "identifiers are double-quoted with a quote doubled, parameters are positional from $1"
           <| fun _ ->
