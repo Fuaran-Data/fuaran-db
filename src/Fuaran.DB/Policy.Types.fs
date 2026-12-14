@@ -444,10 +444,7 @@ module internal PolicyVocab =
                 | ExprSite.Step s -> sprintf "an expression of step %d" s
                 | ExprSite.RowPolicy(t, p) -> sprintf "row policy '%s' on table '%s'" p t
 
-            match b with
-            | ExprBound.Depth c -> sprintf "%s is nested deeper than %d levels" where c
-            | ExprBound.Nodes c ->
-                sprintf "%s reaches more than %d nodes, shared sub-expressions counted per path" where c
+            sprintf "%s is %s" where (ExprBounds.past b)
 
     /// A refusal as one sentence: the rule, what it found, the subject attribute it read, and what
     /// would satisfy it.

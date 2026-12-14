@@ -37,8 +37,16 @@ module Recording =
             else
                 None
 
+    /// The columns an expression reads, once it is shown to be within the bounds.
+    let private readsHeld (e: ColExpr) : string list =
+        ExprBounds.require "Recording.reads" e
+        Reads.ofExpr e
+
     /// The classifications a request reads, sorted and distinct: from the columns the policy granted
     /// and the columns every applied row policy names (including joined `_right` / `_right_N` columns).
+    /// A predicate past `ExprBounds` raises `ExprBoundsException`: its columns cannot be read without
+    /// walking it, and a partial answer would under-state what the request reads (DECISIONS.md D44). A
+    /// request the policy admitted carries none.
     let reads (model: ModelNode) (applied: PolicyRule list) : string list =
         applied
         |> List.collect (fun rule ->
@@ -56,13 +64,13 @@ module Recording =
                         node.Children
                         |> List.collect (fun ch ->
                             match ch.Kind with
-                            | NodeKind.RowPolicy rp when rp.Name = policy -> Reads.ofExpr rp.Predicate
+                            | NodeKind.RowPolicy rp when rp.Name = policy -> readsHeld rp.Predicate
                             | _ -> [])
 
                     // Columns named by the applied (possibly join-renamed) predicate, resolved back through
                     // `_right` / `_right_N` suffixes when no exact column name exists or after a join rename.
                     let predicateNamed =
-                        Reads.ofExpr predicate
+                        readsHeld predicate
                         |> List.collect (fun n ->
                             match stripJoinRightSuffix n with
                             | Some baseName when Set.contains baseName colNames ->
@@ -121,11 +129,23 @@ module Recording =
         | Call(name, args) -> Call(name, List.map go args)
         | Arg _ -> e
 
+    /// One expression redacted, once it is shown to be within `ExprBounds`. An expression past them is
+    /// withheld whole, as one `withheld:N` slot: the walk that would redact it recurses once per path
+    /// through it, and a request refused for its size is recorded all the same (DECISIONS.md D44), so
+    /// nothing of it is kept, and no literal can survive.
+    let private redactHeld (count: int ref) (e: ColExpr) : ColExpr =
+        match ExprBounds.check e with
+        | Ok() -> redactExprLoop count e
+        | Error _ ->
+            count.Value <- count.Value + 1
+            Param(withheldSlot count.Value)
+
     /// Redact literal values and runtime-bound interpolation cells inside one `ColExpr`, returning
-    /// the redacted expression and how many values were replaced by `withheld:N` slots.
+    /// the redacted expression and how many values were replaced by `withheld:N` slots. An expression
+    /// past `ExprBounds` is replaced whole by one slot (counted once).
     let redactExpr (expr: ColExpr) : ColExpr * int =
         let count = ref 0
-        let redacted = redactExprLoop count expr
+        let redacted = redactHeld count expr
         redacted, count.Value
 
     let private redactSource (count: int ref) (s: DataSource) : DataSource =
@@ -137,8 +157,8 @@ module Recording =
 
     let private redactStep (count: int ref) (t: Transform) : Transform =
         match t with
-        | Filter p -> Filter(redactExprLoop count p)
-        | Derive(n, e) -> Derive(n, redactExprLoop count e)
+        | Filter p -> Filter(redactHeld count p)
+        | Derive(n, e) -> Derive(n, redactHeld count e)
         | Join(s, on, kind) -> Join(redactSource count s, on, kind)
         | Union s -> Union(redactSource count s)
         | Intersect s -> Intersect(redactSource count s)
@@ -159,12 +179,12 @@ module Recording =
                                     Default = Some(Slot.Param(withheldSlot count.Value)) }
                             | Some(Slot.Param _)
                             | None -> p)
-                    Body = redactExprLoop count fd.Body }
+                    Body = redactHeld count fd.Body }
         // A fit's and a prediction's terms and offset are redacted like a derive's expression; their
         // control slots stay, as a `Limit`'s do. A prediction's embedded model source is withheld.
-        | Fit spec -> Fit(FitSpec.mapExprs (redactExprLoop count) spec)
+        | Fit spec -> Fit(FitSpec.mapExprs (redactHeld count) spec)
         | Predict spec ->
-            let spec = PredictSpec.mapExprs (redactExprLoop count) spec
+            let spec = PredictSpec.mapExprs (redactHeld count) spec
 
             Predict
                 { spec with
@@ -174,7 +194,7 @@ module Recording =
                         | PredictModel.Coefficients s -> PredictModel.Coefficients(redactSource count s) }
         // A clustering's features are redacted like a fit's terms; its count and seed stay, as a fit's
         // control slots do. A resampling carries no expression: its aggregates name columns only.
-        | KMeans spec -> KMeans(KMeansSpec.mapExprs (redactExprLoop count) spec)
+        | KMeans spec -> KMeans(KMeansSpec.mapExprs (redactHeld count) spec)
         | Bootstrap _
         | Project _
         | GroupBy _
@@ -202,7 +222,7 @@ module Recording =
             |> List.map (fun rule ->
                 match rule with
                 | PolicyRule.RowPolicyApplied(table, policy, at, predicate) ->
-                    PolicyRule.RowPolicyApplied(table, policy, at, redactExprLoop count predicate)
+                    PolicyRule.RowPolicyApplied(table, policy, at, redactHeld count predicate)
                 | PolicyRule.ColumnsGranted _
                 | PolicyRule.GroupFloorApplied _
                 | PolicyRule.CostAdmitted _ -> rule)

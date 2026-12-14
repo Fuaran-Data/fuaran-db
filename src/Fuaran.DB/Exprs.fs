@@ -11,6 +11,15 @@ type ExprBound =
     /// More than `ceiling` nodes, a shared sub-expression counted every time it is reached.
     | Nodes of ceiling: int
 
+/// Raised by an entry whose signature has no error channel when it is handed an expression past
+/// `ExprBounds` (DECISIONS.md D44): an encoder, a substitution. The entries that can answer in a typed
+/// value do so instead.
+type ExprBoundsException(bound: ExprBound, message: string) =
+    inherit System.Exception(message)
+
+    /// The ceiling the expression crossed.
+    member _.Bound = bound
+
 /// The bounded walk every expression passes before anything recurses through it whole (DECISIONS.md
 /// D35). An expression is a tree to the algebra, but a host building one in code can share a
 /// sub-expression, and a walk that does not stop reads each shared node once per path to it: forty
@@ -85,6 +94,88 @@ module ExprBounds =
 
         go 1 [ e ]
 
+    /// What a wire refusal for size says of `what`: "<what> is past the expression bounds: at most 64 levels
+    /// deep, reaching at most 1024 nodes". Every codec that holds a document or a decoded expression says it.
+    let pastBoundsDetail (what: string) : string =
+        sprintf
+            "%s is past the expression bounds: at most %d levels deep, reaching at most %d nodes"
+            what
+            maxDepth
+            maxNodes
+
+    /// `Ok` when every expression of `es` is within both ceilings, each held on its own, as the lowering
+    /// holds them; otherwise the first ceiling one crossed.
+    let checkAll (es: ColExpr list) : Result<unit, ExprBound> =
+        es
+        |> List.tryPick (fun e ->
+            match check e with
+            | Error bound -> Some bound
+            | Ok() -> None)
+        |> function
+            | Some bound -> Error bound
+            | None -> Ok()
+
+    /// Nothing when `e` is within both ceilings; otherwise `ExprBoundsException` naming `entry`, for an
+    /// entry that has no error channel to answer in (DECISIONS.md D44). It walks as `check` does, so it
+    /// holds at most 65 frames whatever it is given.
+    let require (entry: string) (e: ColExpr) : unit =
+        match check e with
+        | Ok() -> ()
+        | Error bound -> raise (ExprBoundsException(bound, sprintf "%s: an expression %s" entry (past bound)))
+
+    /// The JSON levels the document of one expression may open. An expression opens at most three per
+    /// level of its own (an object, a `cases` array, a pair), so a document within `maxDepth` levels of
+    /// expression sits within this; Compute's decoder recurses once per level of the document, and a
+    /// `JVal` reaches it with no cap of the text reader's.
+    let maxDocumentLevels = 3 * maxDepth + 4
+
+    /// The JSON values the document of one expression may hold, counted per path: sixteen for each node
+    /// an expression may reach, so a document sharing one sub-document at every level is stopped in a
+    /// bounded number of visits, as `check` stops an expression.
+    let maxDocumentValues = 16 * maxNodes
+
+    /// How many more levels the document of a pipeline step opens around its expressions: the step
+    /// object, a list of terms, a term, a nested specification.
+    let private stepWrapperLevels = 8
+
+    /// How many expressions' worth of values the document of a pipeline step may hold. A step carries
+    /// any number of expressions, each within `maxNodes`, so the ceiling bounds the visits, not the count.
+    let private stepExpressions = 64
+
+    /// Whether `doc` opens no more than `levels` levels and holds no more than `values` values, a value
+    /// reached twice counted twice. It makes at most `values` visits and holds at most `levels` frames,
+    /// whatever it is given.
+    let withinDocument (levels: int) (values: int) (doc: JVal) : bool =
+        let visited = ref 0
+
+        let rec go (depth: int) (v: JVal) : bool =
+            if depth > levels then
+                false
+            else
+                visited.Value <- visited.Value + 1
+
+                if visited.Value > values then
+                    false
+                else
+                    match v with
+                    | JObj members -> members |> List.forall (fun (_, m) -> go (depth + 1) m)
+                    | JArr items -> items |> List.forall (go (depth + 1))
+                    | JStr _
+                    | JInt _
+                    | JBool _
+                    | JFloat _ -> true
+
+        go 1 doc
+
+    /// Whether the document of one expression is within `maxDocumentLevels` and `maxDocumentValues`.
+    let expressionDocumentWithin (doc: JVal) : bool =
+        withinDocument maxDocumentLevels maxDocumentValues doc
+
+    /// Whether the document of one pipeline step is within the levels of an expression's document plus
+    /// the wrapper levels a step adds, and the values of `stepExpressions` expressions.
+    let stepDocumentWithin (doc: JVal) : bool =
+        withinDocument (maxDocumentLevels + stepWrapperLevels) (stepExpressions * maxDocumentValues) doc
+
 /// What a step of the transform algebra READS, by column name. Written here as closed matches over
 /// `Transform`, and over `ColExpr` through `ExprBounds.children`, with no catch-all, so a verb or
 /// expression form the algebra gains stops this build until it is decided what the new form reads —
@@ -125,6 +216,32 @@ module Reads =
         | Intersect _
         | Except _
         | Bootstrap _ -> []
+
+    /// The first step of `pipeline`, counted from 1, that carries an expression past `ExprBounds`, and the
+    /// ceiling it crossed; `None` when every expression of every step is within them. Each expression is
+    /// held on its own (`ExprBounds.checkAll`), so it makes at most 1025 visits per expression whatever
+    /// it is given. It reads no operand: a grouped operand's pipeline is its own.
+    let pastBounds (pipeline: Transform list) : (int * ExprBound) option =
+        pipeline
+        |> List.indexed
+        |> List.tryPick (fun (i, step) ->
+            match ExprBounds.checkAll (exprsOf step) with
+            | Error bound -> Some(i + 1, bound)
+            | Ok() -> None)
+
+    /// Nothing when every expression of every step of `pipeline` is within `ExprBounds`; otherwise
+    /// `ExprBoundsException` naming `entry`, the step and the ceiling (`pastBounds`), for an entry that has no
+    /// error channel to answer in (DECISIONS.md D44).
+    let require (entry: string) (pipeline: Transform list) : unit =
+        match pastBounds pipeline with
+        | Some(step, bound) ->
+            raise (
+                ExprBoundsException(
+                    bound,
+                    sprintf "%s: step %d carries an expression %s" entry step (ExprBounds.past bound)
+                )
+            )
+        | None -> ()
 
     /// What one step reads from the rows flowing INTO it. A sort key bound at run time is `Error`
     /// with the param's name: its column is chosen by the request, and a request never chooses an
