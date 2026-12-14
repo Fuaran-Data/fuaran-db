@@ -65,12 +65,21 @@ module Fixtures =
           Kind = NodeKind.Table { Name = name; Physical = physical }
           Children = columns }
 
+    /// `t` with a key named `name` declared over its columns `columnIds` (DECISIONS.md D34).
+    let private keyed (name: string) (columnIds: string list) (t: ModelNode) : ModelNode =
+        { t with
+            Children =
+                t.Children
+                @ [ { Id = "k:" + name
+                      Kind = NodeKind.Key({ Name = name; ColumnIds = columnIds }: KeySpec)
+                      Children = [] } ] }
+
     /// The seed's row ceiling, and the bound every fixture that does not end in a page ends with.
     let ceiling = 100
 
-    /// The seed schema: five tables whose physical identifiers differ from their model names, one
+    /// The seed schema: six tables whose physical identifiers differ from their model names, one
     /// column of every type the columnar model has, one physical identifier carrying a closing
-    /// bracket, one declared relation, and a limit that admits every fixture.
+    /// bracket, one declared relation, one declared key, and a limit that admits every fixture.
     let model: ModelNode =
         { Id = "m:conformance"
           Kind =
@@ -123,7 +132,23 @@ module Fixtures =
                         "words"
                         "CK_WORD"
                         [ column "c:w:id" "id" "WD_ID" IntType
-                          column "c:w:text" "text" "WD_TEXT" StringType ] ] }
+                          column "c:w:text" "text" "WD_TEXT" StringType ]
+                    // The windows' table (DECISIONS.md D39): keyed by `id`, so a window ordered by it
+                    // within any partition is total.
+                    keyed
+                        "series"
+                        [ "c:s:id" ]
+                        (table
+                            "t:series"
+                            "series"
+                            "CK_SERIES"
+                            [ column "c:s:id" "id" "SR_ID" IntType
+                              column "c:s:grp" "grp" "SR_GROUP" IntType
+                              column "c:s:k" "k" "SR_RANK_KEY" IntType
+                              column "c:s:v" "v" "SR_VALUE" IntType
+                              column "c:s:amt" "amt" "SR_AMOUNT" DecimalType
+                              column "c:s:day" "day" "SR_DAY" DateType
+                              column "c:s:label" "label" "SR_LABEL" StringType ]) ] }
               { Id = "j:order-customer"
                 Kind =
                   NodeKind.Join
@@ -288,12 +313,35 @@ module Fixtures =
                   [ Int 3; Str "a" ]
                   [ Int 4; Str "B" ] ]
 
+        // The windows' rows (DECISIONS.md D39): a partition of four, one of two, one keyed by null, and
+        // one of a single row; ties and nulls in the order key `k`; nulls leading a partition's values;
+        // and labels apart only in case, which a case-folding collation would partition together.
+        let series =
+            tableOf
+                [ "id", IntType
+                  "grp", IntType
+                  "k", IntType
+                  "v", IntType
+                  "amt", DecimalType
+                  "day", DateType
+                  "label", StringType ]
+                [ [ Int 1; Int 1; Int 10; Null; Null; Date "2026-06-02"; Str "a" ]
+                  [ Int 2; Int 1; Int 10; Int 5; dec "2.25"; Date "2026-06-01"; Str "A" ]
+                  [ Int 3; Int 1; Null; Int 7; dec "1.50"; Null; Str "b" ]
+                  [ Int 4; Int 1; Int 20; Int 3; dec "-0.75"; Date "2026-06-01"; Str "a" ]
+                  [ Int 5; Int 2; Int 5; Int 9; dec "10"; Date "2026-06-04"; Str "B" ]
+                  [ Int 6; Null; Int 30; Int 1; dec "0.5"; Null; Null ]
+                  [ Int 7; Null; Int 30; Null; dec "4"; Date "2026-06-02"; Str "b" ]
+                  [ Int 8; Int 2; Null; Int 2; Null; Date "2026-06-05"; Str "A" ]
+                  [ Int 9; Int 3; Int 1; Int 4; dec "3.10"; Date "2026-06-06"; Str "a" ] ]
+
         Map.ofList
             [ "orders", orders
               "customers", customers
               "points", points
               "readings", readings
-              "words", words ]
+              "words", words
+              "series", series ]
 
     /// The seed as an executor reads it: keyed and named by physical identifier.
     let physical: Map<string, Table> = PlacementLaws.physicalTables model tables
@@ -944,9 +992,122 @@ module Fixtures =
               "orders"
               (over (bootstrap BootstrapOutput.Summary)) ]
 
+    /// The windows (DECISIONS.md D39), over `series`: each function a dialect computes, over ties and
+    /// nulls in the order key, nulls leading a partition, a partition keyed by null and one of a single
+    /// row; a window over a grouping, one filtered after, and one over no rows; the bucket number, which
+    /// runs locally; and one fixture per window a dialect refuses, reaching it.
+    let windows: Fixture list =
+        let win partition order fn over name =
+            Window
+                { PartitionBy = partition
+                  OrderBy = order
+                  Fn = fn
+                  Of = over
+                  As = name }
+
+        let w (id: string) (description: string) (steps: Transform list) = fixture id description "series" steps
+
+        let reachingWindow fn reads partition order id steps =
+            reaching (Construct.Window(fn, reads, partition, order)) id "series" steps
+
+        [ w
+              "window-row-number"
+              "a row number per group, ordered by a key with ties and nulls and then by the table's key"
+              [ win [ "grp" ] [ "k", Asc; "id", Asc ] RowNumber "id" "n" ]
+          w
+              "window-row-number-desc"
+              "a row number over the whole table, by the key descending: nulls still last"
+              [ win [] [ "k", Desc; "id", Desc ] RowNumber "id" "n" ]
+          w
+              "window-dense-rank"
+              "a dense rank per group over a key with ties and nulls: no tie-break needed"
+              [ win [ "grp" ] [ "k", Desc ] DenseRank "id" "r" ]
+          w
+              "window-competition-rank"
+              "a competition rank over the whole table: tied rows share a rank and leave a gap"
+              [ win [] [ "k", Asc ] CompetitionRank "id" "r" ]
+          w
+              "window-lag"
+              "the previous value per group: null at each group's first row"
+              [ win [ "grp" ] [ "id", Asc ] Lag "v" "prev" ]
+          w
+              "window-lead"
+              "the next amount per group, ordered by the key then the table's key: null at each group's last row"
+              [ win [ "grp" ] [ "k", Asc; "id", Asc ] Lead "amt" "next" ]
+          w
+              "window-cumul-sum"
+              "a running decimal total per group: zero where only nulls have been read"
+              [ win [ "grp" ] [ "id", Asc ] CumulSum "amt" "run" ]
+          w
+              "window-rolling-sum"
+              "a decimal total over each row and the two before it, ordered by a date with nulls"
+              [ win [] [ "day", Asc; "id", Asc ] RollingSum "amt" "trail" ]
+          w
+              "window-cumul-max"
+              "a running integer maximum per group: null until a value is read"
+              [ win [ "grp" ] [ "id", Asc ] CumulMax "v" "hi" ]
+          w
+              "window-cumul-min"
+              "a running earliest date, by the key descending then the table's key"
+              [ win [] [ "k", Desc; "id", Asc ] CumulMin "day" "lo" ]
+          w
+              "window-after-group"
+              "a grouping's totals, each with the one before it in group order: the grouping's keys make the order total"
+              [ GroupBy([ "grp" ], [ agg "total" Sum "amt" ])
+                win [] [ "grp", Asc ] Lag "total" "prev" ]
+          w
+              "window-top-per-group"
+              "the largest amount per group: a row number filtered after the window"
+              [ win [ "grp" ] [ "amt", Desc; "id", Asc ] RowNumber "id" "n"
+                Filter(Binary(Eq, Col "n", int 1)) ]
+          w
+              "window-empty"
+              "a row number over no rows"
+              [ Filter(gt (Col "id") (int 100)); win [] [ "id", Asc ] RowNumber "id" "n" ]
+          w
+              "window-ntile"
+              "the bucket number, which no dialect is asked for: it runs locally over the statement's rows"
+              [ win [ "grp" ] [ "id", Asc ] (NTile 2) "id" "bucket" ]
+          reachingWindow
+              CumulSum
+              (Some IntType)
+              [ IntType ]
+              [ IntType, Asc ]
+              "reach-window-cumul-sum-int"
+              [ win [ "grp" ] [ "id", Asc ] CumulSum "v" "run" ]
+          reachingWindow
+              RollingMean
+              (Some DecimalType)
+              []
+              [ IntType, Asc ]
+              "reach-window-rolling-mean"
+              [ win [] [ "id", Asc ] RollingMean "amt" "avg" ]
+          reachingWindow
+              RowNumber
+              None
+              []
+              [ StringType, Asc; IntType, Asc ]
+              "reach-window-string-order"
+              [ win [] [ "label", Asc; "id", Asc ] RowNumber "id" "n" ]
+          reachingWindow
+              RowNumber
+              None
+              [ StringType ]
+              [ IntType, Asc ]
+              "reach-window-string-partition"
+              [ win [ "label" ] [ "id", Asc ] RowNumber "id" "n" ] ]
+
     /// Every fixture of the kit.
     let all: Fixture list =
-        subset @ differences @ refusals @ derives @ grouped @ counts @ staged @ seeded
+        subset
+        @ differences
+        @ refusals
+        @ derives
+        @ grouped
+        @ counts
+        @ staged
+        @ seeded
+        @ windows
 
     // ---- reads above a row cap (DECISIONS.md D36) ----
 

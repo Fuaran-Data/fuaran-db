@@ -107,7 +107,8 @@ Draft slot opened ahead of tagged `v0.8.0`, for the expression bounds at admissi
 for the one write: an append to a table the model declares append-only under a key (Phase 100, DECISIONS.md D34),
 and for the value lookup a table declares per column (Phase 39, DECISIONS.md D37), and for a statement whose rows
 the row ceiling cut (Phase 103, DECISIONS.md D36), and for an append-only table's creation, the typed key conflict
-and the stream reads (Phase 101, DECISIONS.md D40).
+and the stream reads (Phase 101, DECISIONS.md D40), and for a window lowered where its order is shown total (Phase
+104, DECISIONS.md D39).
 
 - **Breaking — `PolicyRefusal` gains `ExpressionTooLarge of site: ExprSite * bound: ExprBound`, and `Policy.codes` gains `"DB-EXPR-BOUND"` (Phase 98, DECISIONS.md D35).** Adding a case to the closed union `PolicyRefusal` breaks exhaustive matches written by consumers. `Policy.admit`, `Policy.admitWith`, `Policy.admitMode`, `Policy.admitWithMode`, `Policy.columns` and `TemplateRegistry.admit` now refuse, fail-closed and before any other walk reads it, every pipeline expression (a filter's predicate, a derive's expression, a definition's body, a fit's or a prediction's terms and offset, a clustering's features; a grouped operand's at the step that joins it) and every row-policy predicate nested more than 64 levels deep or reaching more than 1024 nodes, a shared sub-expression counted per path. They admitted such pipelines before; a pipeline within both ceilings is admitted exactly as before.
 - **Additive — `Fuaran.DB` gains `ExprBound` (`Depth of ceiling | Nodes of ceiling`), `ExprSite` (`Step of int | RowPolicy of table * policy`), the `ExprBounds` module (`maxDepth`, `maxNodes`, `children`, `check`) and `Reads.exprsOf` (Phase 98, DECISIONS.md D35).** `ExprBound` and `ExprSite` are closed unions, closed on purpose: a case added to either is breaking.
@@ -202,6 +203,28 @@ and the stream reads (Phase 101, DECISIONS.md D40).
   the write fixtures through the shipped `SqlServer.dialect` and `PostgreSql.dialect` values. No package's surface
   moves and no dialect value is added. None of the legs has been run, so nothing here certifies a dialect against a
   warehouse.
+
+- **Breaking — `Construct` gains `Window of fn * reads * partition * order` and `Relation` gains `Window of input * fn *
+  reads * partition * order * output` (Phase 104, DECISIONS.md D39).** Cases added to closed unions break every
+  exhaustive match a consumer has written; every dialect's `refuses` and `render` decide the new construct. A window
+  lowers where some set of its input's columns that no two rows share (a declared key, a grouping's keys, a keyless
+  grouping's one row) lies among its partition and order columns, or where its function is a rank; and where the
+  dialect computes the function as the reference does: the row number, the ranks, `Lag` and `Lead` everywhere; a
+  decimal running or rolling total; a running maximum or minimum over an integer, a decimal or a date. String order
+  keys, integer and float running totals, the rolling mean and the bucket number stay local, and SQL Server keeps a
+  window over a string partition key local. A statement whose pipeline carries such a window now ends in it, where
+  the window ran locally before.
+- **Breaking — `Refusal` gains `WindowNotLowered of step * fn * reason` (`windowNotLowered`), and `Refusal.windowName`
+  names a window function (Phase 104).** A window the provider does not lower is refused by it, by function and
+  reason, where it was `VerbNotLowered(step, "window")`.
+- **Additive — `Fuaran.DB.Provider` gains `WindowOperands` (`split`, `frame`) for a dialect's window spelling, and
+  `PlacementLaws` gains `windowLaws` and `tiedWindow` (Phase 104).**
+- **Additive — `Fuaran.DB.Conformance` gains the keyed `series` table in the seed and `Fixtures.windows`, eighteen
+  fixtures in `Fixtures.all` (Phase 104).** `ReferenceDialect` computes a window over its input's rows in reverse.
+- **Corpus (Phase 104).** `conformance/` is re-emitted: `seed.json` gains `series` and its key, `manifest.json` names
+  the eighteen window fixtures, and `conformance/fixtures/` gains one file each; no existing fixture moves.
+- **Surface-guard class: breaking (Phase 104)**, by the rule a closed union gaining a case follows; the surface guard
+  runs inside a pack of the shared feed and was not run for this change.
 
 ### 0.8.0
 

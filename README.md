@@ -81,6 +81,11 @@ that step before anything runs. The two remedies: raise the declared row limit, 
 with steps that lower (a filter, a grouping, a page), so the statement carries them
 ([`DECISIONS.md`](DECISIONS.md) D36). A session records the cap with the statement and the refusal by its code, and
 a verification bundle states a trim.
+A window lowers where the engine's answer equals the reference's ([`DECISIONS.md`](DECISIONS.md) D39): a rank
+always, and a row number, a lag or lead, or a running or rolling total, maximum or minimum only when a declared key
+or a grouping's keys lie among its partition and order columns, so no two rows tie; and only where the dialect
+computes the function as the reference does. Any other window is refused by function and reason
+(`windowNotLowered`) and runs locally, as every window did before.
 A table outside the engine's default schema is read by stating it: the host that builds the dialect states each
 such table's schema and name, and the provider names it in two parts wherever a statement names a table, each quoted
 by the dialect (`SchemaTables.state`, [`STABILITY.md`](STABILITY.md) 0.6.1). Nothing infers a schema by splitting a

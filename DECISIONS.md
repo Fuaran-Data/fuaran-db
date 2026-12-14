@@ -61,6 +61,88 @@ seam. Matching an engine's message text, which is not a contract of any engine.
 distinguishes a key violation from other constraints by code; (1) for altering or dropping a table, which is a new
 decision.
 
+## 2026-12-14 — D39: a window lowers where its order is shown total and the engine computes the function as the reference does (Phase 104)
+
+D4 left `Window` unlowered: the recipe did not lower it, and its frame is order-sensitive. A window therefore ran
+locally over every row its statement returned, and since D36 a window left after the split over a capped statement is
+refused with `DB-ROW-CAP-REACHED`. This entry reopens D4's `Window` line for the windows below. Breaking, in the
+`0.9.0` draft slot: `Construct` gains `Window`, `Relation` gains `Window`, and `Refusal` gains `WindowNotLowered`.
+
+1. **What the reference computes.** Read from `Fuaran.Compute` `0.51.0` (`DataFrame.windowStep`). Rows are partitioned
+   by the partition keys, nulls included as one key, and sorted stably by the order keys, nulls last in either
+   direction, so rows that tie on every order key stay in the order they reached the step. `RowNumber`, `NTile`,
+   `Lag`, `Lead`, `CumulSum`, `CumulMax`, `CumulMin`, `RollingSum` and `RollingMean` read the rows in that order, so
+   their answer depends on how ties fall. `Rank` (the dense rank, kept for compatibility), `DenseRank` and
+   `CompetitionRank` read only the order keys' values: a tied block shares one rank wherever its rows fall. `CumulSum`
+   over an integer or float column is a float added row by row from `0.0`, present at every row, so a prefix of
+   nulls answers `0.0`, not null; over a decimal column it is an exact decimal from zero. `RollingSum` and
+   `RollingMean` read the row and the two before it, present values only, and answer null when there are none.
+   `CumulMax` and `CumulMin` answer null until a value is read.
+
+2. **The order rule.** SQL leaves the order of tied rows to the engine, so a function whose answer depends on how
+   ties fall lowers only when no two rows of its input share its partition and order values. The lowering shows
+   that from the statement, never from the data: some set of the input's columns that no two rows share must lie
+   among the partition and order columns. Such sets come from a table's declared key (D34), followed through
+   filters, pages, earlier windows, renames, pass-through derives, semi and anti joins, and inner and left joins
+   whose right side is unique on its join keys; from a grouping's keys; and, for a keyless grouping, the empty
+   set, since it answers one row at most. A float column never shows rows apart. The three ranks need no such set.
+   A window outside the rule is refused before the dialect is asked: `WindowNotLowered(step, fn, reason)`
+   (`windowNotLowered`) names the function and the reason, and the window runs locally as before. `NTile` is refused
+   the same way: its bucket count is a value, and a window's form binds no parameter for one. A window that lowers
+   leaves no step after the split, so D36's refusal does not arise for it; a refused one is in the suffix and meets
+   D36 as before.
+
+3. **The seam.** `Construct.Window(fn, reads, partition, order)` carries the function, the type of the column it
+   reads (none for the row number, the ranks and the bucket number), the partition keys' types and the order keys'
+   types with their directions; `Dialect.Refuses` answers it and `Dialect.RenderFunction` spells the call from its
+   operands (the column read, then the partition, then the order keys). `WindowOperands.split` takes the operands
+   apart, and `WindowOperands.frame` is the reference's frame: `ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW` for
+   the running functions, `ROWS BETWEEN 2 PRECEDING AND CURRENT ROW` for the rolling ones. `Relation.Window` is one
+   `SELECT` over its input, adding one column, so a window over a grouping, a filter after a window and a window over
+   an earlier window each nest. No semi join is pushed beneath a window.
+
+4. **Each dialect, each function.** The three shipped dialects answer alike, except where SQL Server's collation
+   enters.
+
+   | Function | DuckDB | PostgreSQL | SQL Server | Reason when refused |
+   |---|---|---|---|---|
+   | `RowNumber` | `row_number()` | `row_number()` | `ROW_NUMBER()` | |
+   | `Rank`, `DenseRank` | `dense_rank()` | `dense_rank()` | `DENSE_RANK()` | |
+   | `CompetitionRank` | `rank()` | `rank()` | `RANK()` | |
+   | `Lag`, `Lead` | `lag`, `lead` | `lag`, `lead` | `LAG`, `LEAD` | |
+   | `CumulSum` over a decimal | `COALESCE(sum(..) OVER (..), 0)` | as DuckDB | `COALESCE(SUM(..) OVER (..), 0)` | |
+   | `RollingSum` over a decimal | `sum` over the rolling frame | as DuckDB | `SUM` over the rolling frame | |
+   | `CumulSum`, `RollingSum` over an integer or a float | refused | refused | refused | the reference totals them in floating point, row by row, where the engine sums a frame exactly or in its own order |
+   | `CumulMax`, `CumulMin` over an integer, a decimal or a date | `max`, `min` over the running frame | as DuckDB | `MAX`, `MIN` | |
+   | `CumulMax`, `CumulMin` over another type | refused | refused | refused | not measured |
+   | `RollingMean` | refused | refused | refused | the reference averages in floating point, summed in its own order; not measured |
+   | `NTile` | refused by the provider (2) | | | |
+   | any function, a string order key | refused | refused | refused | the engine orders strings by code point (DuckDB, PostgreSQL under `C`) or under the column's collation (SQL Server), where the reference orders them by UTF-16 code unit (D11.3) |
+   | any function, a string partition key | lowers | lowers | refused | SQL Server compares strings under the column's collation, which can fold case |
+
+   Order keys are written nulls last: `NULLS LAST` in DuckDB and PostgreSQL, and a null flag ahead of each key in
+   SQL Server, which sorts nulls first. A window with no order key is written `OVER ()`, or with `ORDER BY (SELECT
+   NULL)` in SQL Server, whose ranking and offset functions require an order; the order rule admits it only over a
+   keyless grouping's one row, or for a rank, under which every row is a peer.
+
+5. **What shows it.** The reference dialect computes a window over its input's rows taken in reverse, so it breaks
+   every tie the other way from the reference: a window lowered over an order that is not total answers differently
+   there. The window laws (`PlacementLaws.windowLaws`) draw windows over the placement sample: a lowered or refused
+   window answers as the reference does, and a window whose answer depends on ties is lowered only over input rows
+   that never tie on its partition and order, read from the rows its input statement returns. Each has a falsifier.
+   The kit gains a keyed table, `series`, and eighteen fixtures: each admitted function over ties and nulls in the
+   order key, nulls leading a partition, a partition keyed by null and one of a single row; a window over a grouping,
+   one filtered after, and one over no rows; the bucket number, run locally; and one fixture reaching each window a
+   dialect refuses. The differential fuzzer gains windows under row-level grants (the SafeAggregate normal form
+   admits none): after a keyed grouping, ordered by its keys; after a keyless one; and ranks over ties and nulls.
+   DuckDB runs every fixture in process. The PostgreSQL and SQL Server legs are Pending here (no server configured):
+   their admissions rest on each engine's documented window semantics and on the reference-engine runs of their
+   lowerings, as D34.7 admitted appends on Pending legs, and an armed leg runs the same fixtures.
+
+6. **Not in this decision.** `Pivot`, `Unpivot`, `Distinct` and the set operations still do not lower (D4). A
+   whole-partition total, a frame other than the reference's, and a rolling mean wait for a fixture that shows an
+   engine agreeing.
+
 ## 2026-12-13 — D38: the warehouse legs, through the shipped dialect values, and none of them run (Phase 38)
 
 Azure Synapse and a Microsoft Fabric warehouse speak T-SQL, and Amazon Redshift descends from PostgreSQL, so the two
@@ -2224,6 +2306,7 @@ dialect does is still done per consuming engine. Five rulings, each with what wo
    | `Aggregate` (form) | `AggregateRel`; `NonEmpty` as a `count()` measure, a filter on it, then a projection | mapped | the D4.5 pin, spelled as relations |
    | `Ordered` | `SortRel` with `*_NULLS_LAST`, then `FetchRel` | mapped | nulls last is native to the format |
    | `Derive` | `ProjectRel` whose expressions are the computed columns | mapped | added 2026-11-12 (D15): the expressions are the rows below |
+   | `Window` | `ConsistentPartitionWindowRel`, its functions from the catalogue's window functions (`row_number`, `rank`, `dense_rank`, `lag`, `lead`) and aggregates over a frame | pinned | added 2026-12-14 (D39): the format leaves the order of rows that tie to the consumer, and a frame's `sum` carries the `Sum` row's difference |
    | `Not` | `not` | mapped | Kleene |
    | `IsNull` | `is_null` | mapped | |
    | `Coalesce` | `coalesce` | mapped | the format wants at least two arguments; one argument is itself |
@@ -2305,7 +2388,9 @@ dialect does is still done per consuming engine. Five rulings, each with what wo
    shows an engine agrees. No parameter reaches that consumer as a parameter. *Amended 2026-11-12 (D15):* the
    statement gained the `Derive` relation form, mapped, and the `Cast` expression form, pinned, so relation
    forms are 7 of 7 and expression forms 5 of 6, and the subset 35 of 64 mapped (54.7%), 28 pinned and 1
-   unmappable. The decision stands. The suite holds this
+   unmappable. The decision stands. *Amended 2026-12-14 (D39):* the statement gained the `Window` relation
+   form, pinned, so relation forms are 7 of 8 and the subset 35 of 65 mapped, 29 pinned and 1 unmappable.
+   The decision stands. The suite holds this
    table to the algebra: `SubstraitSurveyTests` goes red when the transform algebra gains a function,
    operator, aggregate, join kind or column type this table does not classify, and when the counts above no
    longer match the table's rows.
@@ -2560,7 +2645,9 @@ each with what would reopen it.
      F2); compute's D5 (0.38.1) now types a decided derive statically, which removes most of that class.
      *Reopen* for `Derive` on that evidence (*reopened 2026-11-12 by D15: a derive whose type the schema
      decides lowers*). `Window`: the recipe did not lower it (`top-lines-per-category`
-     stops before it, section 8), and its frame is order-sensitive. `Distinct`: its identity is the
+     stops before it, section 8), and its frame is order-sensitive. *Reopened 2026-12-14 by D39: a window whose
+     order is shown total, or a rank, lowers where the dialect computes its function as the reference does.*
+     `Distinct`: its identity is the
      canonical token (`Int 1` is not `Float 1.0`, NaN is one value), which SQL's does not share; not
      measured. `Unpivot` and the set operations grow or combine rows and were not lowered by the recipe.
    - **A `Limit` with no `Sort` before it, a `Sort` with no `Limit` after it, and any step after a page do

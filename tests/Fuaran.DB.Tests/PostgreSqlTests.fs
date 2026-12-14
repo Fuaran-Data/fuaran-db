@@ -27,7 +27,9 @@ let private mappedHereRefusedThere: Construct list =
     [ Construct.Function Replace
       Construct.Operator Contains
       Construct.Operator StartsWith
-      Construct.Operator EndsWith ]
+      Construct.Operator EndsWith
+      // a string partition, compared as bytes here and under the column's collation on SQL Server (D39)
+      Construct.Window(RowNumber, None, [ StringType ], [ IntType, Asc ]) ]
 
 // ---- the provider's lowering core names no dialect ----
 

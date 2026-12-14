@@ -734,6 +734,62 @@ let private generateCase (seed: int) : FuzzCase =
         steps.Add(Project distinctPairs)
         cols <- distinctPairs |> List.map snd
 
+    // 5b. Optional window (DECISIONS.md D39). After a keyed grouping, ordered by the grouping's keys (total,
+    // so it lowers where the dialect computes the function); after a keyless one, over its one row; with no
+    // grouping, a rank over ties and nulls, which reads no tie. A window whose order is not total never runs
+    // here: left to the suffix, it would read the statement's rows in the engine's order. Only under row-level
+    // grants: the SafeAggregate normal form admits no window.
+    if (profile = RowLevelMultiJoin || profile = BoundaryAndTemporal) && below 3 = 0 then
+        let win partition order fn over name =
+            Window
+                { PartitionBy = partition
+                  OrderBy = order
+                  Fn = fn
+                  Of = over
+                  As = name }
+
+        let dir () = if flip () then Asc else Desc
+
+        let step =
+            if doGroupBy && List.contains "g_cnt" cols then
+                let keys = cols |> List.filter (fun c -> List.contains c tieCols)
+
+                match keys with
+                | [] -> win [] [] RowNumber "g_cnt" "w_fn"
+                | _ ->
+                    let fn, over =
+                        pick
+                            [ RowNumber, "g_cnt"
+                              Lag, "g_cnt"
+                              Lead, "g_sum"
+                              CumulSum, "g_sum"
+                              RollingSum, "g_sum"
+                              CumulMax, "g_cnt"
+                              CumulMin, "g_sum" ]
+
+                    if List.length keys > 1 && flip () then
+                        win [ List.head keys ] (List.tail keys |> List.map (fun k -> k, dir ())) fn over "w_fn"
+                    else
+                        win [] (keys |> List.map (fun k -> k, dir ())) fn over "w_fn"
+            else
+                let fn = pick [ DenseRank; CompetitionRank ]
+
+                let key =
+                    match [ "amt"; "day"; "flag"; "fk" ] |> List.filter (fun c -> List.contains c cols) with
+                    | [] -> "id"
+                    | present -> pick present
+
+                let partition =
+                    if List.contains "tag" cols && flip () then
+                        [ "tag" ]
+                    else
+                        []
+
+                win partition [ key, dir () ] fn "id" "w_fn"
+
+        steps.Add step
+        cols <- cols @ [ "w_fn" ]
+
     // 6. Sort + Limit (or intentional UnorderedLimit with Limit >= 1000 so bag equality holds).
     let unorderedOnly = (profile = BoundaryAndTemporal && below 5 = 0)
 
@@ -1132,7 +1188,7 @@ let tests =
     testList
         "differential fuzzing"
         [ testCase
-              "seeded cases reach multi-way _right_2/_right_3 collisions, MinGroupSize, boundary decimals, temporal ops, Cast, Derive, GroupBy, Sort and Limit"
+              "seeded cases reach multi-way _right_2/_right_3 collisions, MinGroupSize, boundary decimals, temporal ops, Cast, Derive, GroupBy, Window, Sort and Limit"
           <| fun _ ->
               if cases.Length > 1 then
                   let hasMultiJoin2 =
@@ -1177,6 +1233,14 @@ let tests =
                               | _ -> false)
                       )
 
+                  let hasWindow =
+                      cases
+                      |> List.exists (
+                          hasStep (function
+                              | Window _ -> true
+                              | _ -> false)
+                      )
+
                   let jsonAll =
                       cases |> List.map (fun c -> encodePipelineJson c.Pipeline) |> String.concat "\n"
 
@@ -1189,6 +1253,7 @@ let tests =
                   Expect.isTrue hasGroupBy "generator exercises GroupBy"
                   Expect.isTrue hasSort "generator exercises Sort"
                   Expect.isTrue hasLimit "generator exercises Limit"
+                  Expect.isTrue hasWindow "generator exercises Window"
                   Expect.stringContains jsonAll "datePart" "generator exercises DatePart"
                   Expect.stringContains jsonAll "dateDiffDays" "generator exercises DateDiffDays"
                   Expect.stringContains jsonAll "\"$type\":\"cast\"" "generator exercises Cast"

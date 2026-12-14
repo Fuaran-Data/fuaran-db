@@ -49,6 +49,11 @@ let constructs: Construct list =
         Construct.Rounding RoundingMode.HalfEven
         Construct.EmptyList
         Construct.Interpolation ]
+    // The windows a dialect refuses (DECISIONS.md D39), each as a kit fixture reaches it.
+    @ [ Construct.Window(CumulSum, Some IntType, [ IntType ], [ IntType, Asc ])
+        Construct.Window(RollingMean, Some DecimalType, [], [ IntType, Asc ])
+        Construct.Window(RowNumber, None, [], [ StringType, Asc; IntType, Asc ])
+        Construct.Window(RowNumber, None, [ StringType ], [ IntType, Asc ]) ]
 
 /// Where the boundary falls for a fixture through a dialect.
 let boundaryOf (dialect: Dialect) (f: Fixture) : Refusal option =

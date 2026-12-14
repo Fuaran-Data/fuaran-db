@@ -52,6 +52,15 @@ argument, as the reference answers, where `SQRT` would raise). Operators `+`, `-
 (`AVG` over a `float` cast), `Min` and `Max` (over `bit` through `tinyint`). Every join kind the provider
 lowers.
 
+Windows (`DECISIONS.md` D39), where the provider shows the order total or the function is a rank:
+`ROW_NUMBER()`, `DENSE_RANK()` (`Rank`, `DenseRank`), `RANK()` (`CompetitionRank`), `LAG` and `LEAD`; a running
+total over a `decimal` as `COALESCE(SUM(x) OVER (… ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW), 0)`, since the
+reference's starts from zero; a `decimal` total over the row and the two before it; and a running `MAX` or `MIN` over
+an `int`, a `decimal` or a `date`. T-SQL sorts nulls first, so each order key is preceded by a null flag,
+`CASE WHEN k IS NULL THEN 1 ELSE 0 END`; a window with no order key is ordered by `(SELECT NULL)`, which the order
+rule admits only where every row is a peer. The live leg runs the kit's `window-*` fixtures when armed; it is Pending
+at this decision, so these rest on T-SQL's documented window semantics and the reference-engine run.
+
 ### Derived columns
 
 A `Derive` the provider lowers (its column's type decided by the schema, its expression in the declared
@@ -121,6 +130,11 @@ evaluator. The conformance kit has a fixture reaching each one.
 | `Cast` to `nvarchar`, `decimal`, `date`, `datetime2` | `CAST` formats, scales and parses by T-SQL's own rules (D15) |
 | `Quotient`, `Rounded` | decimal scale on division: T-SQL scales and rounds a decimal result by its own rule |
 | an empty `IN` list | T-SQL cannot spell `IN ()` |
+| an append of more than 1000 rows or 2098 parameters | the engine's ceilings: 1000 row value lists in one `INSERT`, and 2100 parameters less the two a parameterised call spends (`DECISIONS.md` D34) |
+| a window partitioned or ordered by a string | T-SQL compares, partitions and orders strings under the column's collation, which can fold case |
+| `CumulSum`, `RollingSum` over an `int` or a `float` | the reference totals them in floating point, row by row, where T-SQL sums a frame exactly or in its own order |
+| `CumulMax`, `CumulMin` over a `float`, a string, a `bit` or a `datetime2` | not measured |
+| `RollingMean` | the reference averages a trailing frame in floating point, summed in its own order; not measured |
 
 `Lower`, `Upper`, `Length`, `Median`, `StdDev`, `First`, `Last`, every cast but the three it admits, the
 exact roundings and the empty list are also outside the provider's own declared subset, which refuses them

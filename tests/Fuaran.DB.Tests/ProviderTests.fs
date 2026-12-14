@@ -191,7 +191,8 @@ let private fingerprinted: ModelNode =
                                                   "t:customers", "c:c:id"
                                                   "t:points", "c:p:id"
                                                   "t:readings", "c:r:id"
-                                                  "t:words", "c:w:id" ]
+                                                  "t:words", "c:w:id"
+                                                  "t:series", "c:s:id" ]
                                         ) } }
                 | _ -> n) }
 

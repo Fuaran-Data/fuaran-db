@@ -22,7 +22,9 @@ let private mappedHereRefusedThere: Construct list =
     [ Construct.Function Replace
       Construct.Operator Contains
       Construct.Operator StartsWith
-      Construct.Operator EndsWith ]
+      Construct.Operator EndsWith
+      // a string partition, compared as bytes here and under the column's collation on SQL Server (D39)
+      Construct.Window(RowNumber, None, [ StringType ], [ IntType, Asc ]) ]
 
 // ---- the in-process DuckDB host: DuckDB.NET.Data.Full, in the test suite only ----
 
@@ -464,6 +466,26 @@ let tests =
                   match SqlServerTests.boundaryOf DuckDb.dialect f with
                   | Some(Refusal.DialectRefuses _ as r) -> failtestf "%s stopped at %A" f.Id r
                   | _ -> ()
+
+          testCase
+              "the window fixtures lower whole through each dialect, but for the bucket number and what it refuses (D39)"
+          <| fun _ ->
+              for dialect in [ DuckDb.dialect; PostgreSql.dialect; SqlServer.dialect ] do
+                  for f in Fixtures.windows do
+                      // A fixture's closing bound is an unordered limit, which stays local (D27): a window
+                      // that lowers leaves the boundary there.
+                      let lowered =
+                          function
+                          | None
+                          | Some(Refusal.UnorderedLimit _) -> true
+                          | Some _ -> false
+
+                      match f.Reaches, SqlServerTests.boundaryOf dialect f with
+                      | _, Some(Refusal.WindowNotLowered(_, NTile _, _)) when f.Id = "window-ntile" -> ()
+                      | Some c, Some(Refusal.DialectRefuses(_, r, _)) when r = c -> ()
+                      | Some c, b when lowered b && dialect.Refuses c = None -> ()
+                      | None, b when lowered b && f.Id <> "window-ntile" -> ()
+                      | _, other -> failtestf "%s through %s: %A" f.Id dialect.Name other
 
           testCase "the kit agrees with the reference over the in-memory interpreter, through the DuckDB dialect"
           <| fun _ ->

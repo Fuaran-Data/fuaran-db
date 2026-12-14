@@ -93,6 +93,14 @@ A date binds as a `DateOnly`, and a timestamp as a `DateTime` of unspecified kin
   | `Not`, `IsNull`, `InList`, a comparison | a condition, which is a boolean value here | matches |
   | the functions and operators above | as in a predicate | matches |
 
+- **Windows** (`DECISIONS.md` D39), where the provider shows the order total or the function is a rank:
+  `row_number()`, `dense_rank()` (`Rank`, `DenseRank`), `rank()` (`CompetitionRank`), `lag` and `lead`; a running
+  total over a `numeric` as `COALESCE(sum(x) OVER (… ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW), 0)`, since
+  the reference's starts from zero; a `numeric` total over the row and the two before it; and a running `max` or
+  `min` over an integer, a `numeric` or a date. Order keys are written `NULLS LAST`. A string partition key lowers:
+  read under `C`, strings partition by their bytes. The live leg runs the kit's `window-*` fixtures when armed; it is
+  Pending at this decision, so these rest on PostgreSQL's documented window semantics and the reference-engine run.
+
 ## Every refusal it declares
 
 Each refusal places the fold boundary at the step that uses the construct, and that step runs locally in the
@@ -116,6 +124,11 @@ reference evaluator. The conformance kit has a fixture that reaches each one.
 | `Cast` to `text`, `numeric`, `date`, `timestamp` | `CAST` formats, scales and parses by PostgreSQL's own rules (D15) |
 | `Quotient`, `Rounded` | decimal scale on division: PostgreSQL scales and rounds a numeric result by its own rule |
 | an empty `IN` list | PostgreSQL cannot spell `IN ()` |
+| an append of more than 65535 parameters | the engine's ceiling on one statement's parameters (`DECISIONS.md` D34) |
+| a window ordered by a string | under `C`, PostgreSQL orders strings by code point, where the reference orders them by UTF-16 code unit |
+| `CumulSum`, `RollingSum` over an integer or a float | the reference totals them in floating point, row by row, where PostgreSQL sums a frame exactly or in its own order |
+| `CumulMax`, `CumulMin` over a float, a string, a boolean or a timestamp | not measured |
+| `RollingMean` | the reference averages a trailing frame in floating point, summed in its own order; not measured |
 
 ## Every difference it pins
 

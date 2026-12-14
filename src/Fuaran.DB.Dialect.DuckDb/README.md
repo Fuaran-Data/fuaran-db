@@ -77,6 +77,13 @@ server infrastructure.
   `Constraint`, the dialect's one `KeyConflictCodes` entry: on a table it creates, the key is the only constraint an
   append can break.
 
+- **Windows** (`DECISIONS.md` D39), where the provider shows the order total or the function is a rank:
+  `row_number()`, `dense_rank()` (`Rank`, `DenseRank`), `rank()` (`CompetitionRank`), `lag` and `lead`; a running
+  total over a decimal as `COALESCE(sum(x) OVER (… ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW), 0)`, since
+  the reference's starts from zero; a decimal total over the row and the two before it; and a running `max` or `min`
+  over an integer, a decimal or a date. Order keys are written `NULLS LAST`. Each runs in process against its kit
+  fixture (`window-*`).
+
 ## Every refusal it declares
 
 Each refusal places the fold boundary at the step that uses the construct, and that step runs locally in the
@@ -101,6 +108,10 @@ reference evaluator. The conformance kit has a fixture that reaches each one.
 | `DecimalOperator(Mul, ...)` when `lp + rp > 38` | DuckDB caps `DECIMAL` at 38 digits |
 | `Quotient`, `Rounded` | decimal scale on division |
 | an empty `IN` list | DuckDB cannot spell `IN ()` |
+| a window ordered by a string | DuckDB orders strings by code point, where the reference orders them by UTF-16 code unit |
+| `CumulSum`, `RollingSum` over an integer or a float | the reference totals them in floating point, row by row, where DuckDB sums a frame exactly or in its own order |
+| `CumulMax`, `CumulMin` over a float, a string, a boolean or a timestamp | not measured |
+| `RollingMean` | the reference averages a trailing frame in floating point, summed in its own order; not measured |
 
 ## Every difference it pins
 
