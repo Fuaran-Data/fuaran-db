@@ -212,7 +212,8 @@ let private fingerprinted: ModelNode =
                                                   "t:readings", "c:r:id"
                                                   "t:words", "c:w:id"
                                                   "t:series", "c:s:id"
-                                                  "t:ratios", "c:q:id" ]
+                                                  "t:ratios", "c:q:id"
+                                                  "t:calendar", "c:k:id" ]
                                         ) } }
                 | _ -> n) }
 
@@ -2117,45 +2118,139 @@ let tests =
                                   (sprintf "%s/%s matches reference evaluator" label dialect.Name)
 
           testCase
-              "Phase 57 (F12 premise pin): Cast(DateType, Timestamp _) is refused by Fuaran.Compute and stays excluded in Lowering"
+              "an instant's day and a truncation lower whole through every dialect and answer as the reference (D42)"
           <| fun _ ->
-              // Premise check finding (DECISIONS.md D27): Fuaran.Compute.DataFrame 0.50.1 has no
-              // DateOfTimestamp/TruncDate scalar function and refuses Cast(DateType, Timestamp _) with
-              // TypeError "cannot cast to date". Lowering MUST keep it excluded to preserve parity.
+              let calendar =
+                  Fixtures.calendar |> List.filter (fun f -> f.Id <> "date-trunc-week-local")
+
+              Expect.isNonEmpty calendar "the kit holds the calendar's fixtures"
+
+              for dialect in
+                  [ ReferenceDialect.dialect
+                    SqlServer.dialect
+                    PostgreSql.dialect
+                    DuckDb.dialect ] do
+                  for f in calendar do
+                      match Policy.admitWith Fixtures.model Kit.subject f.Operands (Ref f.Source) f.Pipeline with
+                      | Error r -> failtestf "%s admit: %s" f.Id (Policy.describe r)
+                      | Ok a ->
+                          match FoldSplit.lower a dialect f.Bindings with
+                          | Error r -> failtestf "%s/%s lower: %s" f.Id dialect.Name (Refusal.describe r)
+                          | Ok l ->
+                              // The kit's closing bound is an unordered limit, which runs locally (D36).
+                              match l.Split.Boundary with
+                              | None
+                              | Some(Refusal.UnorderedLimit _) -> ()
+                              | Some r -> failtestf "%s/%s does not lower: %s" f.Id dialect.Name (Refusal.describe r)
+
+                              // The unit rides as a parameter, and no dialect spells it in the text.
+                              Expect.equal
+                                  (PlacementLaws.requestTextIn dialect Fixtures.model l.Statement)
+                                  None
+                                  (sprintf "%s/%s passes the request-text law" f.Id dialect.Name)
+
+                              let case: PlacementCase =
+                                  { Model = Fixtures.model
+                                    Source = Ref f.Source
+                                    Pipeline = a.Pipeline
+                                    Operands = a.Operands
+                                    Bindings = f.Bindings
+                                    Tables = Fixtures.tables }
+
+                              Expect.equal
+                                  (PlacementLaws.placed ReferenceDialect.execute case l)
+                                  (PlacementLaws.Answered(PlacementLaws.reference case))
+                                  (sprintf "%s/%s answers as the reference" f.Id dialect.Name)
+
+          testCase "the reference's day of an instant and its truncations, on each boundary the calendar holds (D42)"
+          <| fun _ ->
+              let trunc unit x =
+                  ApplyFn(DateTrunc, [ Lit(Str unit); x ])
+
               let pipeline =
-                  [ Derive("day_of_at", Cast(DateType, Col "at"))
-                    Limit(Slot.Lit 10, Slot.Lit 0) ]
+                  [ Derive("d", Cast(DateType, Col "at"))
+                    Derive("y", trunc "year" (Col "day"))
+                    Derive("q", trunc "quarter" (Col "day"))
+                    Derive("m", trunc "month" (Col "at"))
+                    Derive("w", trunc "week" (Col "day"))
+                    Project [ "id", "id"; "d", "d"; "y", "y"; "q", "q"; "m", "m"; "w", "w" ]
+                    Sort [ Slot.Lit "id", Asc ] ]
 
               let case: PlacementCase =
                   { Model = Fixtures.model
-                    Source = Ref "orders"
+                    Source = Ref "calendar"
                     Pipeline = pipeline
                     Operands = []
                     Bindings = Bindings.none
                     Tables = Fixtures.tables }
 
-              match PlacementLaws.reference case with
-              | Error(TypeError msg) ->
-                  Expect.stringContains msg "cannot cast to date" "Compute refuses timestamp-to-date cast"
-              | other -> failtestf "expected Compute TypeError, got %A" other
+              let rows =
+                  match PlacementLaws.reference case with
+                  | Ok t ->
+                      let columns = t.Columns |> List.map Column.toCells
+                      List.init (List.length (List.head columns)) (fun i -> columns |> List.map (List.item i))
+                  | Error e -> failtestf "the reference refused: %A" e
 
-              let subject: Subject =
-                  { Principal = "analyst"
-                    Attributes = Map.empty
-                    Grants =
-                      [ { Classification = "public"
-                          Level = GrantLevel.RowLevel } ] }
+              let row id =
+                  rows |> List.find (fun r -> List.head r = Int id)
 
-              match Policy.admit Fixtures.model subject (Ref "orders") pipeline with
-              | Error r -> failtestf "admit: %s" (Policy.describe r)
-              | Ok a ->
-                  match FoldSplit.lower a SqlServer.dialect Bindings.none with
-                  | Error r -> failtestf "lower: %s" (Refusal.describe r)
-                  | Ok l ->
-                      Expect.equal
-                          l.Split.Boundary
-                          (Some(Refusal.ConstructExcluded(1, Construct.Cast DateType)))
-                          "Lowering keeps Cast(DateType, Timestamp _) excluded until Compute admits it"
+              let date (s: string) = Date s
+              // A leap day keeps its day; its quarter and year begin before it.
+              Expect.equal
+                  (row 1)
+                  [ Int 1
+                    date "2024-02-29"
+                    date "2024-01-01"
+                    date "2024-01-01"
+                    date "2024-02-01"
+                    date "2024-02-26" ]
+                  "a leap day"
+              // The last second of a year is that year's day; the week of 2026-01-01 began in 2025.
+              Expect.equal (List.item 1 (row 2)) (date "2025-12-31") "the last second of a year"
+              Expect.equal (List.item 5 (row 3)) (date "2025-12-29") "a week that begins in the year before"
+              Expect.equal (List.item 3 (row 4)) (date "2026-01-01") "the last day of a quarter"
+              Expect.equal (List.item 4 (row 4)) (date "2026-04-01") "the first second of a month"
+              // The last second before the epoch is the day before it: the epoch second rounded down.
+              Expect.equal (List.item 1 (row 5)) (date "1969-12-31") "an instant before the epoch"
+              Expect.equal (List.item 5 (row 6)) (date "2026-06-01") "a Sunday's week begins on the Monday before"
+              Expect.equal (row 7) [ Int 7; Null; Null; Null; Null; Null ] "a null is null whatever the unit"
+
+          testCase "a week truncation runs after the statement: the planner does not admit it over a present day (D42)"
+          <| fun _ ->
+              let f = Fixtures.calendar |> List.find (fun f -> f.Id = "date-trunc-week-local")
+
+              for dialect in
+                  [ ReferenceDialect.dialect
+                    SqlServer.dialect
+                    PostgreSql.dialect
+                    DuckDb.dialect ] do
+                  match Policy.admitWith Fixtures.model Kit.subject f.Operands (Ref f.Source) f.Pipeline with
+                  | Error r -> failtestf "admit: %s" (Policy.describe r)
+                  | Ok a ->
+                      match FoldSplit.lower a dialect f.Bindings with
+                      | Error r -> failtestf "%s lower: %s" dialect.Name (Refusal.describe r)
+                      | Ok l ->
+                          match l.Split.Boundary with
+                          | Some(Refusal.MayRefuse(1, _)) -> ()
+                          | other -> failtestf "%s: expected the week to stay local, got %A" dialect.Name other
+
+          testCase "a truncation whose unit is no literal the reference names stays outside the declared subset (D42)"
+          <| fun _ ->
+              for unit in [ Lit(Str "decade"); Lit(Str "Month"); Col "channel" ] do
+                  let pipeline =
+                      [ Derive("t", ApplyFn(DateTrunc, [ unit; Col "day" ]))
+                        Limit(Slot.Lit 10, Slot.Lit 0) ]
+
+                  match Policy.admitWith Fixtures.model Kit.subject [] (Ref "orders") pipeline with
+                  | Error r -> failtestf "admit: %s" (Policy.describe r)
+                  | Ok a ->
+                      match FoldSplit.lower a PostgreSql.dialect Bindings.none with
+                      | Error r -> failtestf "lower: %s" (Refusal.describe r)
+                      | Ok l ->
+                          Expect.equal
+                              l.Split.Boundary
+                              (Some(Refusal.ConstructExcluded(1, Construct.Function DateTrunc)))
+                              (sprintf "%A stays local" unit)
 
           testCase "Phase 57 (D2a execution): MaxRows SQL cap actually bounds rows returned by the SQL statement"
           <| fun _ ->

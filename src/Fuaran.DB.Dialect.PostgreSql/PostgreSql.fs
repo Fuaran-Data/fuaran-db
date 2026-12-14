@@ -265,6 +265,9 @@ module PostgreSql =
             | DatePart ->
                 Some
                     "date truncation: the reference reads a component from the first ten characters of its operand's text, a string among them, and PostgreSQL's date_part takes a date or timestamp and answers a double"
+            // A day, a month, a quarter or a year begins where the reference's does, and a week on the
+            // Monday, as the reference's (DECISIONS.md D42).
+            | DateTrunc -> None
             | DateDiffDays ->
                 Some
                     "date truncation: the reference reads each operand's day from the first ten characters of its text, a string among them, and PostgreSQL parses a string by the session's DateStyle"
@@ -338,16 +341,17 @@ module PostgreSql =
             | DecimalType -> None
             | TimestampType _ -> typeRefusal ty
         // The provider asks only about the conversions its declared subset admits (an int to a float
-        // or a bool, a bool to an int, DECISIONS.md D15.2); each of the three means in PostgreSQL what
-        // it means in the reference. Every other target is refused by name, should the subset widen.
+        // or a bool, a bool to an int, DECISIONS.md D15.2, and an instant to its day, D42); each means
+        // in PostgreSQL what it means in the reference: a timestamp without a zone cast to a date is its
+        // calendar day. Every other target is refused by name, should the subset widen.
         | Construct.Cast ty ->
             match ty with
             | IntType
             | FloatType
-            | BoolType -> None
+            | BoolType
+            | DateType -> None
             | StringType -> Some "PostgreSQL's CAST to text formats a float and a boolean by its own rules"
             | DecimalType -> Some "PostgreSQL's CAST to numeric keeps a scale the reference does not state"
-            | DateType
             | TimestampType _ -> Some "PostgreSQL's CAST parses a string by the session's DateStyle"
         | Construct.Rounding(_, scale, operands, _) -> roundingRefusal scale operands
         | Construct.EmptyList -> Some "PostgreSQL cannot spell IN ()"
@@ -393,6 +397,12 @@ module PostgreSql =
             | Substr -> call "substr" args
             | DatePart -> call "date_part" args
             | DateDiffDays -> call "DATEDIFF" args
+            // The operand as a timestamp without a zone, a date at its midnight, so date_trunc reads no
+            // session time zone; its answer is a timestamp, read back as the day it begins (D42).
+            | DateTrunc ->
+                match args with
+                | [ unit; x ] -> "CAST(date_trunc(" + unit + ", CAST(" + x + " AS timestamp)) AS date)"
+                | _ -> call "date_trunc" args
             | Concat -> call "concat" args
             | IndexOf -> call "strpos" args
             | Least -> call "LEAST" args

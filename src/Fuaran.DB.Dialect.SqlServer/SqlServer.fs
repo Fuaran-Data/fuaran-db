@@ -215,6 +215,9 @@ module SqlServer =
             | DatePart ->
                 Some
                     "date truncation: the reference reads a date from the first ten characters of its text, and T-SQL's DATEPART takes its grain as a keyword, which a parameter cannot supply"
+            // Spelled from the operand's year and month, not DATETRUNC, which needs SQL Server 2022 and
+            // takes its unit as a keyword (DECISIONS.md D42).
+            | DateTrunc -> None
             | DateDiffDays ->
                 Some
                     "date truncation: the reference reads each operand's day from the first ten characters of its text, a string among them, and T-SQL parses a string by the session's language settings"
@@ -285,16 +288,17 @@ module SqlServer =
             | DecimalType -> None
             | TimestampType _ -> typeRefusal ty
         // The provider asks only about the conversions its declared subset admits (an int to a float
-        // or a bool, a bool to an int, DECISIONS.md D15.2); each of the three means in T-SQL what it
-        // means in the reference. Every other target is refused by name, should the subset widen.
+        // or a bool, a bool to an int, DECISIONS.md D15.2, and an instant to its day, D42); each means
+        // in T-SQL what it means in the reference: a datetime2 cast to a date is its calendar day. Every
+        // other target is refused by name, should the subset widen.
         | Construct.Cast ty ->
             match ty with
             | IntType
             | FloatType
-            | BoolType -> None
+            | BoolType
+            | DateType -> None
             | StringType -> Some "T-SQL's CAST to a string formats a number, a bit and a date by its own rules"
             | DecimalType -> Some "T-SQL's CAST to a decimal takes the declared scale, decimal(38, 10)"
-            | DateType
             | TimestampType _ -> Some "T-SQL's CAST parses a string by the session's language settings"
         // No exact route is shown on T-SQL (DECISIONS.md D41): its integer division stops at bigint, which
         // a decimal(38, 10) operand outgrows, and its decimal quotient is cut to as few as six places, so
@@ -356,6 +360,32 @@ module SqlServer =
             | Substr -> call "SUBSTRING" args
             | DatePart -> call "DATEPART" args
             | DateDiffDays -> call "DATEDIFF" args
+            // The unit is a bound parameter, and the lowering binds only `year`, `quarter`, `month`,
+            // `week` or `day`, whose first code points differ; the branch reads that code point, so the
+            // statement spells no unit a parameter carries (the request-text law). Each unit the planner
+            // admits over a present operand is a branch: the first day of the year, the quarter or the
+            // month from the operand's own year and month, and the day by a cast. A week has no branch:
+            // the planner admits it only over a null, and a CASE no branch matches is null, as the
+            // reference's answer is (D42).
+            | DateTrunc ->
+                match args with
+                | [ unit; x ] ->
+                    "(CASE UNICODE("
+                    + unit
+                    + ") WHEN 121 THEN DATEFROMPARTS(YEAR("
+                    + x
+                    + "), 1, 1) WHEN 113 THEN DATEFROMPARTS(YEAR("
+                    + x
+                    + "), (MONTH("
+                    + x
+                    + ") - 1) / 3 * 3 + 1, 1) WHEN 109 THEN DATEFROMPARTS(YEAR("
+                    + x
+                    + "), MONTH("
+                    + x
+                    + "), 1) WHEN 100 THEN CAST("
+                    + x
+                    + " AS date) END)"
+                | _ -> call "DATETRUNC" args
             | Concat -> call "CONCAT" args
             | Replace -> call "REPLACE" args
             | IndexOf -> call "CHARINDEX" args

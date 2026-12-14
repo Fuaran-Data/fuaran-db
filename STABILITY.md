@@ -111,6 +111,18 @@ and the stream reads (Phase 101, DECISIONS.md D40), and for a window lowered whe
 104, DECISIONS.md D39), and for an exact quotient lowered where the engine rounds it once (Phase 105, DECISIONS.md
 D41).
 
+- **Breaking — `Fuaran.Compute` moves to `0.52.0`, whose `ScalarFn` gains `DateTrunc` (Phase 99, DECISIONS.md
+  D42).** A case added to a closed union is breaking by the rule, though it arrives through the dependency: every
+  exhaustive match a consumer writes over `ScalarFn` decides the new case, and a dialect written outside this
+  repository must decide it in `refuses` and `render`. No type of this repository changes shape.
+- **Behavioural — an instant's day and a calendar truncation lower (Phase 99, DECISIONS.md D42).**
+  `Cast(DateType, x)` over a timestamp, and `DateTrunc` to a year, a quarter, a month or a day, lower on DuckDB,
+  PostgreSQL and SQL Server, where the provider excluded the cast and the reference refused it before. A week
+  truncation, and a unit that is not one of the five literals, run locally. `Policy.deriveUses` classes
+  `DateTrunc` with `DatePart`.
+- **Corpus (Phase 99).** The kit gains the `calendar` table and ten fixtures (`cast-instant-*`, `date-trunc-*`);
+  `conformance/` is re-emitted with them.
+
 - **Breaking — `PolicyRefusal` gains `ExpressionTooLarge of site: ExprSite * bound: ExprBound`, and `Policy.codes` gains `"DB-EXPR-BOUND"` (Phase 98, DECISIONS.md D35).** Adding a case to the closed union `PolicyRefusal` breaks exhaustive matches written by consumers. `Policy.admit`, `Policy.admitWith`, `Policy.admitMode`, `Policy.admitWithMode`, `Policy.columns` and `TemplateRegistry.admit` now refuse, fail-closed and before any other walk reads it, every pipeline expression (a filter's predicate, a derive's expression, a definition's body, a fit's or a prediction's terms and offset, a clustering's features; a grouped operand's at the step that joins it) and every row-policy predicate nested more than 64 levels deep or reaching more than 1024 nodes, a shared sub-expression counted per path. They admitted such pipelines before; a pipeline within both ceilings is admitted exactly as before.
 - **Additive — `Fuaran.DB` gains `ExprBound` (`Depth of ceiling | Nodes of ceiling`), `ExprSite` (`Step of int | RowPolicy of table * policy`), the `ExprBounds` module (`maxDepth`, `maxNodes`, `children`, `check`) and `Reads.exprsOf` (Phase 98, DECISIONS.md D35).** `ExprBound` and `ExprSite` are closed unions, closed on purpose: a case added to either is breaking.
 - **Corpus.** Conformance fixtures under `conformance/` are re-emitted at kit `0.9.0`; only the `kit` stamp moves.

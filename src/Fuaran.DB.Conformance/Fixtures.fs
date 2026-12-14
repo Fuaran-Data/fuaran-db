@@ -77,7 +77,7 @@ module Fixtures =
     /// The seed's row ceiling, and the bound every fixture that does not end in a page ends with.
     let ceiling = 100
 
-    /// The seed schema: six tables whose physical identifiers differ from their model names, one
+    /// The seed schema: eight tables whose physical identifiers differ from their model names, one
     /// column of every type the columnar model has, one physical identifier carrying a closing
     /// bracket, one declared relation, one declared key, and a limit that admits every fixture.
     let model: ModelNode =
@@ -160,7 +160,17 @@ module Fixtures =
                           column "c:q:num" "num" "RT_NUM" DecimalType
                           column "c:q:den" "den" "RT_DEN" DecimalType
                           column "c:q:k" "k" "RT_K" IntType
-                          column "c:q:j" "j" "RT_J" IntType ] ] }
+                          column "c:q:j" "j" "RT_J" IntType ]
+                    // The calendar's table (DECISIONS.md D42): days and instants on the boundaries a
+                    // truncation or an instant's day can cross.
+                    table
+                        "t:calendar"
+                        "calendar"
+                        "CK_CALENDAR"
+                        [ column "c:k:id" "id" "CAL_ID" IntType
+                          column "c:k:day" "day" "CAL_DAY" DateType
+                          column "c:k:at" "at" "CAL_AT" (TimestampType TimeUnit.Seconds)
+                          column "c:k:at_ms" "at_ms" "CAL_AT_MS" (TimestampType TimeUnit.Milliseconds) ] ] }
               { Id = "j:order-customer"
                 Kind =
                   NodeKind.Join
@@ -433,6 +443,47 @@ module Fixtures =
                   [ Int 11; dec "0"; dec "-7"; Int 0; Int -7 ]
                   [ Int 12; dec "1234567890123.4567890123"; dec "0.0001"; Int 2147483647; Int 7 ] ]
 
+        // The calendar's rows (DECISIONS.md D42): a leap day, the last second of a year beside the first,
+        // the last millisecond of a quarter, the last second before the epoch (whose day is the one before
+        // it, the epoch second rounded down), a Sunday beside the Monday that begins its week, a row of
+        // nulls, and a day and an instant in the century before the epoch.
+        let calendar =
+            tableOf
+                [ "id", IntType
+                  "day", DateType
+                  "at", TimestampType TimeUnit.Seconds
+                  "at_ms", TimestampType TimeUnit.Milliseconds ]
+                [ [ Int 1
+                    Date "2024-02-29"
+                    Timestamp "2024-02-29T23:59:59Z"
+                    Timestamp "2024-02-29T23:59:59.999Z" ]
+                  [ Int 2
+                    Date "2025-12-31"
+                    Timestamp "2025-12-31T23:59:59Z"
+                    Timestamp "2026-01-01T00:00:00Z" ]
+                  [ Int 3
+                    Date "2026-01-01"
+                    Timestamp "2026-01-01T00:00:00Z"
+                    Timestamp "2025-12-31T23:59:59.5Z" ]
+                  [ Int 4
+                    Date "2026-03-31"
+                    Timestamp "2026-04-01T00:00:00Z"
+                    Timestamp "2026-03-31T23:59:59.999Z" ]
+                  [ Int 5
+                    Date "1969-12-31"
+                    Timestamp "1969-12-31T23:59:59Z"
+                    Timestamp "1969-12-31T23:59:59.5Z" ]
+                  [ Int 6
+                    Date "2026-06-07"
+                    Timestamp "2026-06-01T00:00:00Z"
+                    Timestamp "2026-06-07T23:59:59.999Z" ]
+                  [ Int 7; Null; Null; Null ]
+                  [ Int 8
+                    Date "2000-02-29"
+                    Timestamp "1970-01-01T00:00:00Z"
+                    Timestamp "2000-12-31T12:00:00.25Z" ]
+                  [ Int 9; Date "1900-03-01"; Timestamp "1899-12-31T12:00:00Z"; Null ] ]
+
         Map.ofList
             [ "orders", orders
               "customers", customers
@@ -440,7 +491,8 @@ module Fixtures =
               "readings", readings
               "words", words
               "series", series
-              "ratios", ratios ]
+              "ratios", ratios
+              "calendar", calendar ]
 
     /// The seed as an executor reads it: keyed and named by physical identifier.
     let physical: Map<string, Table> = PlacementLaws.physicalTables model tables
@@ -1288,6 +1340,57 @@ module Fixtures =
                 "ratios"
                 [ Derive("q", quotient RoundingMode.HalfEven 2 (Col "num") (Lit(dec elevenPlaces))) ] ]
 
+    /// The calendar (DECISIONS.md D42): an instant's UTC day, and a date or an instant truncated to its year,
+    /// quarter, month and day, over leap days, year and quarter boundaries, an instant before the epoch and
+    /// nulls; in a filter, under a grouping, over a compound operand; and the week, which the planner does
+    /// not admit over a present operand, so it runs locally after the statement.
+    let calendar: Fixture list =
+        let c (id: string) (description: string) (steps: Transform list) = fixture id description "calendar" steps
+        let trunc (unit: string) (x: ColExpr) = fn DateTrunc [ str unit; x ]
+
+        let units (x: string) =
+            [ Derive("y", trunc "year" (Col x))
+              Derive("q", trunc "quarter" (Col x))
+              Derive("m", trunc "month" (Col x))
+              Derive("d", trunc "day" (Col x)) ]
+
+        [ c
+              "cast-instant-to-day"
+              "an instant's UTC calendar day, at a second and at a millisecond"
+              [ Derive("d", Cast(DateType, Col "at"))
+                Derive("d_ms", Cast(DateType, Col "at_ms")) ]
+          c "date-trunc-of-day" "a date truncated to its year, quarter, month and day" (units "day")
+          c "date-trunc-of-instant" "an instant truncated to its year, quarter, month and day" (units "at")
+          c
+              "date-trunc-of-millisecond-instant"
+              "an instant with milliseconds truncated to its year, quarter, month and day"
+              (units "at_ms")
+          c
+              "date-trunc-group-by-month"
+              "rows counted by the month of their instant, nulls a group of their own"
+              [ Derive("m", trunc "month" (Col "at"))
+                GroupBy([ "m" ], [ agg "n" Count "id" ]) ]
+          c
+              "date-trunc-group-by-quarter"
+              "the latest instant of each quarter of the day"
+              [ Derive("q", trunc "quarter" (Col "day"))
+                GroupBy([ "q" ], [ agg "latest" Max "at" ]) ]
+          c
+              "date-trunc-in-filter"
+              "the rows whose day falls in the year that begins 2026-01-01"
+              (filter (eq (trunc "year" (Col "day")) (Lit(Date "2026-01-01"))))
+          c
+              "cast-instant-in-filter"
+              "the rows whose instant falls on 2025-12-31"
+              (filter (eq (Cast(DateType, Col "at_ms")) (Lit(Date "2025-12-31"))))
+          c
+              "date-trunc-compound-operand"
+              "the month of the day, or of the instant's day where the day is null"
+              [ Derive("m", trunc "month" (Coalesce [ Col "day"; Cast(DateType, Col "at") ])) ]
+          c
+              "date-trunc-week-local"
+              "the Monday that begins each day's week, run after the statement"
+              [ Derive("w", trunc "week" (Col "day")) ] ]
 
     /// Every fixture of the kit.
     let all: Fixture list =
@@ -1301,6 +1404,7 @@ module Fixtures =
         @ seeded
         @ windows
         @ quotients
+        @ calendar
 
     // ---- reads above a row cap (DECISIONS.md D36) ----
 

@@ -1,5 +1,76 @@
 # Fuaran.DB — decisions (newest first)
 
+## 2026-12-14 — D42: an instant's day and a calendar truncation lower, with the reference's week kept local (Phase 99)
+
+D27.8 left `Cast(DateType, Timestamp _)` excluded at lowering, because the reference refused it, and the algebra
+had no calendar truncation. `Fuaran.Compute` `0.52.0` makes the cast total and adds `ScalarFn.DateTrunc`; this
+entry lowers both where each dialect computes what the reference does. Breaking, in the `0.9.0` draft slot, by the
+upstream union alone: `ScalarFn` gains `DateTrunc`, and every exhaustive match over it (the dialects' `refuses` and
+`render`, `Policy.deriveUses`) decides the new case. No type of this repository changes shape.
+
+1. **What the reference computes.** Read from `Fuaran.Compute` `0.52.0`. `Cast(DateType, x)` over a timestamp
+   answers its UTC calendar day, `floor(epochSecond / 86400)`, at any unit of the timestamp; no zone is read.
+   `ApplyFn(DateTrunc, [unit; x])` answers a date: the first day of `x`'s year, quarter, month or week, or `x`'s own
+   day, for the units `year`, `quarter`, `month`, `week` and `day`, compared byte for byte. A week begins on the
+   Monday on or before the day. `x` is a date or a timestamp, read at its UTC day first. A null `x` answers null
+   for any unit. The week of `0000-01-01` and `0000-01-02` is refused (`OverflowError`), since its Monday falls
+   before the first representable day.
+
+2. **What the planner admits.** `Plan.isTotal` admits the cast over a timestamp, and a truncation only with a
+   literal unit among `year`, `quarter`, `month` and `day` over a date or a timestamp, or over a null operand. A
+   week over a present operand is not total, so the lowering stops there with `MayRefuse`, as it stops at any
+   step that may refuse, and the week runs locally in every dialect. The provider excludes by name
+   (`Construct.Function DateTrunc`) a unit that is not one of the five literals: a parameter, a column, a
+   misspelling, a different case. The unit rides as a statement parameter, as every literal does.
+
+3. **Each dialect.**
+
+   | | DuckDB | PostgreSQL | SQL Server |
+   |---|---|---|---|
+   | an instant's day | `CAST(x AS DATE)` | `CAST(x AS date)` | `CAST(x AS date)` |
+   | a truncation | `CAST(date_trunc(unit, CAST(x AS TIMESTAMP)) AS DATE)` | `CAST(date_trunc(unit, CAST(x AS timestamp)) AS date)` | a `CASE` over `UNICODE(unit)`, one branch per unit |
+
+   Every engine column for an instant is a zoneless timestamp holding UTC (D27), so a cast to a date is its UTC
+   day, and `date_trunc` over a zoneless timestamp reads no session time zone. SQL Server's `DATETRUNC` is not the
+   route: it needs SQL Server 2022 and takes its unit as a keyword, which a parameter cannot supply, and its week
+   follows the session's `DATEFIRST`. Its branches are built from `DATEFROMPARTS` over the operand's `YEAR` and
+   `MONTH` (the quarter's month is `(MONTH(x) - 1) / 3 * 3 + 1`), and the day is a cast. The branch reads the
+   unit's first code point, which differs between the five units, so the statement spells no unit (the
+   request-text law; a branch on the word itself put `'quarter'` in the text and the fuzzer's seed `750023` went
+   red). A week has no branch: it reaches the statement only over a null, and a `CASE` no branch matches is null,
+   as the reference's answer is.
+
+4. **The week, measured.** DuckDB's `date_trunc('week', …)` begins on the Monday, as the reference's does: a test
+   runs it in process over every day of the calendar table and compares each with `DataFrame.evalExprInRow`. The
+   week still stays local, because the planner does not admit it; should it, DuckDB and PostgreSQL (whose
+   `date_trunc` week is the ISO week, Monday first) need no change, and SQL Server needs a branch of its own.
+
+5. **What shows it.** The kit gains a table, `calendar`, of nine rows: a leap day, the last second of a year and the
+   first of the next, a quarter's last day beside the next quarter's first instant, the day before the epoch, a
+   Sunday and a Monday, the epoch itself, a day in 1900, and nulls; the millisecond column holds an instant within a
+   millisecond or half a second of midnight. Ten fixtures: the cast, each unit over a date, over a second and over a
+   millisecond instant, a grouping by month and by quarter, a truncation and a cast in a filter, a compound operand,
+   and the week, which runs locally. Every fixture agrees in memory under all three dialects' lowerings and the
+   reference dialect, and in process on DuckDB (161 fixtures, 160 agreed and one differing as pinned, the
+   `CodePointOrder` fixture). The differential fuzzer draws the cast, and a truncation by quarter, year, month and
+   week, over its temporal profile.
+
+6. **What no live engine has confirmed.** DuckDB runs every fixture and the week in process. The PostgreSQL and SQL
+   Server legs are Pending here (no server configured): their admission rests on the documented cast and
+   `date_trunc` semantics, on `DATEFROMPARTS`, and on the reference-engine runs of their lowerings, as D39 and D41
+   admitted on Pending legs. An armed leg runs the same fixtures.
+
+7. **Policy.** `Policy.deriveUses` classes `DateTrunc` with `DatePart`: the derived column carries its operand's
+   class. A row-level grant derives and groups by every unit; an aggregate-only operand reaches no result through
+   its truncation (`DB-GRANT-AGGREGATE-ONLY`), nor a keyed one (`DB-GRANT-KEY-IN-RESULT`).
+
+8. **What it closes.** D27.8's exclusion: the pin that held the cast refused is replaced by the parity tests above.
+   D31.4's note of the ordinal timestamp comparison: `0.52.0` compares two timestamps as instants, so the fuzzer's
+   timestamps again start on a whole second beside its fractions. D7's table gains a `DateTrunc` row, pinned.
+
+9. **Not in this decision.** `DatePart` and `DateDiffDays`, which stay refused as D27 records
+   (`difference-date-truncation`); a cast to a timestamp, which every dialect still refuses by name; a week in SQL.
+
 ## 2026-12-14 — D41: an exact quotient lowers where the engine's route rounds it once, at the scale and under the mode the reference names (Phase 105)
 
 D15 and D27 left `Quotient` and `Rounded` outside the declared subset: the lowering mapped each to
@@ -796,7 +867,8 @@ Eight rulings; D4.5, D8, D11, D15.5 and D25 are amended in place.
    `Cast(DateType, Timestamp _)` with `TypeError "cannot cast to date"` (`Plan.isTotal` returns `false`). Lowering
    a timestamp-to-date cast in SQL without upstream evaluator support would violate placement parity. A regression
    test pins this boundary; timestamp-to-date and calendar truncation lowering remain blocked on an upstream
-   `Fuaran.Compute.DataFrame` addition and release.
+   `Fuaran.Compute.DataFrame` addition and release. *Amended 2026-12-14 (D42):* Compute `0.52.0` makes the cast
+   total and adds `ScalarFn.DateTrunc`; both lower, and the pin test is replaced by parity tests.
 
 ## 2026-12-11 — D26: Derive exposure tightening, fail-closed join-suffix lineage, strictest group floor, and Keyed Mean/Sum picks (Phase 56)
 
@@ -2439,6 +2511,7 @@ dialect does is still done per consuming engine. Five rulings, each with what wo
    | `Trim` | `trim(x, ' \t\r\n')` | mapped | the reference's pinned character set, passed as the argument |
    | `Replace` | `replace` | pinned | an empty search string returns the subject in the reference; the format does not define it and has no test case for it |
    | `DateDiffDays` | (none) | unmappable | the catalogue has no date-minus-date; `subtract` takes only an interval and answers a date |
+   | `DateTrunc` | `round_calendar` with `FLOOR` | pinned | added 2026-12-14 (D42): the format's calendar rounding takes its origin and its week's first day as options, where the reference's week begins on the Monday and an instant is read at its UTC day |
    | `Sqrt` | `sqrt` | pinned | a negative argument is null in the reference; the catalogue offers `NAN` or `ERROR`, and its own test case contradicts it |
    | `Least` | `least` | mapped | null-propagating, as the reference; one argument is itself. The DuckDB consumer refuses it |
    | `Greatest` | `greatest` | mapped | as `Least` |
@@ -2492,7 +2565,8 @@ dialect does is still done per consuming engine. Five rulings, each with what wo
    form, pinned, so relation forms are 7 of 8 and the subset 35 of 65 mapped, 29 pinned and 1 unmappable.
    The decision stands. *Amended 2026-12-14 (D41):* the statement gained the `Rounding` expression form, pinned,
    so expression forms are 5 of 7 and the subset 35 of 66 mapped, 30 pinned and 1 unmappable. The decision
-   stands. The suite holds this
+   stands. *Amended 2026-12-14 (D42):* compute 0.52.0 added `DateTrunc`, pinned, so the subset is
+   35 of 67 mapped, 31 pinned and 1 unmappable. The decision stands. The suite holds this
    table to the algebra: `SubstraitSurveyTests` goes red when the transform algebra gains a function,
    operator, aggregate, join kind or column type this table does not classify, and when the counts above no
    longer match the table's rows.
@@ -2938,7 +3012,7 @@ organisation that holds the data vertical.
    - Four profiles (`RowLevelMultiJoin`, `SafeAggregateFloor`, `RegisteredTemplateFloor`, `BoundaryAndTemporal`) exercise multi-way `_right` / `_right_2` / `_right_3` / `_right_4` join name collisions, joined `RowPolicy` rewrites (`Inner` joins on policy-bearing tables), chained grouped operands (`cust_agg`, `ev_agg`), nullable columns and `NULL` keys / `IN` lists, boundary `DecimalType` values (`0.0000000001`, `-99999999.9999999999`, `12345.6789012345`), `GroupBy` with `MinGroupSize` (`1..3`) under D29 `AdHoc` and `RegisteredTemplate` modes, `Derive` expressions (ANF-hoisted `Sqrt`/`Abs`, `Case`, `Coalesce`, `Replace`, `Contains`, `Trim`), `DateType`, `TimestampType` (`Seconds`, `Milliseconds`, `Microseconds`), `DatePart`, `DateDiffDays`, admitted and excluded `Cast` shapes, `Sort` (deterministic superkeys + `NULLS LAST`), and `Limit` (including `0`-row limits and non-zero offsets).
    - Every failing seed runs fixpoint delta-minimization (`minimizePipeline`) and reports `FUARAN_DB_FUZZ_SEED`, minimal reproducible pipeline JSON (`DataFrameCodec.encodeTransform`), dialect SQL, bound parameter values, and expected vs actual tables.
 3. **`DateOfTimestamp` premise confirmation (D27.8).**
-   - Confirmed against pinned `Fuaran.Compute.DataFrame` `0.50.1` (`Exprs.fs`, `Lowering.fs`, `ProviderTests.fs`): `DateOfTimestamp` and `TruncDate` do not exist in the algebra, and `Cast(DateType, Timestamp _)` refuses with `TypeError "cannot cast to date"` and remains excluded at lowering. The suite fuzzes supported temporal/cast constructs and pins this exclusion boundary.
+   - Confirmed against pinned `Fuaran.Compute.DataFrame` `0.50.1` (`Exprs.fs`, `Lowering.fs`, `ProviderTests.fs`): `DateOfTimestamp` and `TruncDate` do not exist in the algebra, and `Cast(DateType, Timestamp _)` refuses with `TypeError "cannot cast to date"` and remains excluded at lowering. The suite fuzzes supported temporal/cast constructs and pins this exclusion boundary. *Closed 2026-12-14 (D42):* the cast and `DateTrunc` lower, and the fuzzer draws both.
 4. **Findings uncovered and pinned by initial fuzzing.**
-   - *Upstream `Fuaran.Compute.DataFrame` `0.50.1` ordinal timestamp comparison bug (seed `750163`, live SQL Server).* `DataFrame.compareCells` compares `Timestamp` strings via `String.CompareOrdinal`, where `'Z'` (`90`) > `'.'` (`46`) treats `"2026-06-02T09:30:15Z"` as GREATER than `"2026-06-02T09:30:15.123Z"`, contradicting `Fuaran.Core.Cell.compare` (`Some -1`), `DataFrame.rowCompareBy` (`Sort`), SQL Server `datetime2`, and PostgreSQL `timestamp`. Pinned in `DifferentialFuzzTests.fs`; the generator tests sub-second timestamps across distinct whole seconds until upstream `Fuaran.Compute.DataFrame` fixes `compareCells`.
+   - *Upstream `Fuaran.Compute.DataFrame` `0.50.1` ordinal timestamp comparison (seed `750163`, live SQL Server).* `compareCells` ordered `"…15Z"` after `"…15.123Z"`. *Closed 2026-12-14 (D42):* Compute `0.52.0` compares two timestamps as instants, and the generator again mixes a whole second with a fraction of it.
    - *Wide-range decimal `Mean` summation order (seed `750246`, live SQL Server).* Averaging boundary decimals spanning `1e8` to `1e-10` via `AVG(CAST(x AS float))` exhibits last-ULP IEEE-754 summation-order drift (`Pin.FloatSummationOrder`, D8/D11). Pinned in `DifferentialFuzzTests.fs`; exact decimal parity is asserted via `Sum`, `Min`, and `Max`, while general `Mean` fuzzing uses dyadic `FloatType` inputs.

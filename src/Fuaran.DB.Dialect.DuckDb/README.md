@@ -67,7 +67,11 @@ server infrastructure.
   and `Min` / `Max` (`bool_and` / `bool_or` over `BOOLEAN`).
 - **Joins:** every join kind the provider lowers (`Inner`, `Left`, `Right`, `Outer`, `Semi`, `Anti`).
 - **Derived columns:** `Case`, `Coalesce`, `Not`, `IsNull`, `InList`, comparisons, and `Cast` over the
-  declared subset (`int` -> `float`, `int` -> `bool`, `bool` -> `int`).
+  declared subset (`int` -> `float`, `int` -> `bool`, `bool` -> `int`, and an instant to its UTC calendar day,
+  `CAST(x AS DATE)`).
+- **Date truncation** (`DECISIONS.md` D42): `DateTrunc` to a year, a quarter, a month or a day is
+  `CAST(date_trunc(unit, CAST(x AS TIMESTAMP)) AS DATE)`, over a date or an instant. A week stays local, as in every
+  dialect, because the planner does not admit it; DuckDB's own week begins on the Monday, as the reference's does.
 - **The one write** (`DECISIONS.md` D34): an admitted append is `INSERT INTO "t" ("a", "b") VALUES ($1, $2), …`,
   every value a parameter and no `COLLATE` on a written value. In process there is no ceiling on an append's
   rows or parameters, so `Construct.Append` is never refused. A host runs the `WriteStatement` as a command that
@@ -104,7 +108,7 @@ reference evaluator. The conformance kit has a fixture that reaches each one.
 | `Mod` | modulo semantics on zero divisor and non-integers differ from the reference |
 | `Median`, `StdDev` | not measured / engine summation order |
 | `First`, `Last` | an aggregate over a relation reads no row order |
-| `Cast` to `VARCHAR`, `DECIMAL`, `DATE`, `TIMESTAMP` | formats, scales, and parses by DuckDB's own rules (`Cast(DateType, Timestamp _)` is also refused by the reference evaluator; see `DECISIONS.md` D27.8, D31, D33) |
+| `Cast` to `VARCHAR`, `DECIMAL`, `TIMESTAMP` | formats, scales, and parses by DuckDB's own rules |
 | `DecimalOperator(Mul, ...)` when `lp + rp > 38` | DuckDB caps `DECIMAL` at 38 digits |
 | `Quotient`, `Rounded` to more than ten places, or over a decimal value written to more than ten | DuckDB holds an exact decimal as `DECIMAL(38, 10)`; at ten places or fewer every mode lowers (`DECISIONS.md` D41) |
 | an empty `IN` list | DuckDB cannot spell `IN ()` |
@@ -122,7 +126,7 @@ reference evaluator. The conformance kit has a fixture that reaches each one.
 | Null ordering in `ORDER BY` | Spelled: every page key is `NULLS LAST`. | `difference-null-ordering-asc`, `-desc` | agreed |
 | Integer division / decimal scale | Refused: `Div`, `Mod` and overflowing decimal `Mul` run locally. Computed: an exact quotient is `HUGEINT` `//` and `%` over its operands scaled to integers, rounded once by the remainder under the named mode (`DECISIONS.md` D41). | `difference-integer-division`, `difference-decimal-scale-on-division`, the `quotient-*` fixtures | agreed; boundary at the refusal for `Div` and `Mod` |
 | Float summation order | Declared (`FloatSummationOrder`). | `difference-float-summation-order` | agreed |
-| Date truncation | Refused: `DatePart` and `DateDiffDays` run locally. | `difference-date-truncation` | agreed, boundary at the refusal |
+| Date truncation | Refused: `DatePart` and `DateDiffDays` run locally. Computed: `DateTrunc` and an instant's day, as above (`DECISIONS.md` D42). | `difference-date-truncation`, the `date-trunc-*` and `cast-instant-*` fixtures | agreed; boundary at the refusal for `DatePart` |
 | Integer width of a pushed `Sum` | Decoded: `CAST(sum(x) AS BIGINT)` reaches `decodeCell`, which refuses past int32 with `OverflowError`. | `sum-int-overflow` | agreed |
 
 ## The value lookup

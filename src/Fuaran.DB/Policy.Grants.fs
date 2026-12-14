@@ -116,6 +116,7 @@ module internal PolicyGrants =
             | Lower
             | Upper
             | DatePart
+            | DateTrunc
             | Concat
             | Trim
             | DateDiffDays
