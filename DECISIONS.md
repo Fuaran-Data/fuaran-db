@@ -1,5 +1,66 @@
 # Fuaran.DB — decisions (newest first)
 
+## 2026-12-14 — D40: an append-only table is created from its model, a key violation is a typed conflict, and a stream is read by pipelines (Phase 101)
+
+D34.1 left three things to this phase: creating the table an append-only model declares, telling a key violation from
+any other failure, and reading an append-only table back. Each is the narrowest form that serves a stream store
+(Phase 102). Breaking, in the `0.9.0` draft slot.
+
+1. **Creation, from the model alone.** `Append.table` answers the table a model holds, marks append-only and keys
+   with columns that resolve (`AppendTable`, constructed by it alone), or the first of `DB-WRITE-TABLE-UNKNOWN`,
+   `DB-WRITE-NOT-APPEND-ONLY` and `DB-WRITE-UNKEYED`; `Append.admit` now reaches those three through it, in the
+   same order. `Write.create` lowers an `AppendTable` to a `CreateStatement { Text; Form }`: every column of the
+   table in model order, each in the engine type its column type maps to, the key's columns `NOT NULL`, and the
+   declared key as the primary key, in key order. Nothing else is created: no table the model does not mark, no
+   index, no default. Creating a table is a host's administrative act and admits no `Writer`: it creates an empty
+   table and writes no classified value. The dialect spells it through a new record field, `RenderCreate`, handed
+   the table as `SchemaTables.quoteTable` names it and the form, and may refuse by name (`WriteRefusal.CreateRefused`,
+   `DB-WRITE-DIALECT-REFUSES`). Idempotent where the engine allows: PostgreSQL and DuckDB write `CREATE TABLE IF
+   NOT EXISTS`; T-SQL has no such clause, so SQL Server's creation runs under `IF OBJECT_ID(N'<table>', N'U') IS
+   NULL`. A table that exists under the name with another shape is left as it is; altering or dropping a table is
+   not here.
+2. **SQL Server's key, spelled to hold the model's equality.** `nvarchar(max)` cannot be a key column, so a string
+   key column is `nvarchar(256)`; a longer key value fails at the engine as a failure, not a conflict. Every
+   string column of a created table declares `COLLATE Latin1_General_100_BIN2`, so two keys the model calls
+   different are never one key to the engine, whatever the database's default collation folds. A key whose
+   columns can hold more than 900 bytes, SQL Server's limit on a clustered key, is refused by name (two string key
+   columns are 1024 bytes). A column no engine type holds exactly is refused as the seeding helper already
+   refused it (`typeRefusal`), in every dialect. PostgreSQL compares a key by bytes under any deterministic
+   collation and DuckDB by bytes always, so neither declares one.
+3. **The conflict: a classifier, not a second executor.** The read path's `Execute: Statement -> Result<Cell list
+   list, string>` (and the conformance `Host`'s) is unchanged. A host reads its driver's error into an
+   `EngineError { Code; Message }`, the engine's own code as text, and `Write.classify dialect statement error`
+   answers `WriteFailure.Conflict(table, code)` (`DB-WRITE-CONFLICT`) when the code is one of the dialect's
+   `KeyConflictCodes`, a second new record field, and `WriteFailure.Failed error` (`DB-WRITE-FAILED`) otherwise.
+   `Write.run dialect execute statement` composes a host's `WriteStatement -> Result<int, EngineError>` with it.
+   The codes: PostgreSQL SQLSTATE `23505` (`unique_violation`); SQL Server error numbers `2627` (a primary key or
+   unique constraint) and `2601` (a duplicate key in a unique index); DuckDB the driver's error type `Constraint`,
+   which covers every constraint the engine keeps, and a table `Write.create` makes keeps only its key and its
+   key's `NOT NULL`, a null key being refused before any statement exists. The reference keeps no key and names no
+   code. A conflict wrote nothing: the append is one `INSERT`, which each engine applies whole or not at all. Two
+   rows of one append at the same key reach the engine and come back as the same conflict.
+4. **The reads are pipelines, with no new op.** A stream's rows from one sequence to another and rows across
+   streams after a position are each a filter, a sort and a literal limit (the policy requires a bounding limit to
+   be a literal), admitted by the existing check and lowered whole: one statement, no suffix, no `RowCap`, so the
+   row ceiling of D36 never cuts them. `StreamFixtures.streamRead` and `feedRead` write them over a store model
+   whose table carries a `position` beside its key `(stream, sequence)`; which positions a reader may be served
+   safely across writers is Phase 102's.
+5. **Conformance.** `StreamFixtures.run` takes a dialect and a `StreamHost` (the read host, and a drop, a create, an
+   append and a catalogue read of the primary key) through the table's life: created twice, its key read from the
+   engine's `information_schema` and compared with the model's, five rows appended, an append at a taken key
+   answered as the conflict with the row count unchanged, and both reads compared with the reference's answer.
+   DuckDB runs it in process on every run, with a falsifier (a dialect naming no conflict code) that turns the
+   conflict step red; the PostgreSQL and SQL Server legs run it when armed and are Pending at this decision.
+   `conformance/streams/scenario.json` pins each dialect's creation, conflict codes, append texts and read texts.
+
+*Not taken:* a second executor shape for writes on the session. The session records reads; a write executor there
+would put a write on a record that has no place for one, and a classifier gives a host the conflict with no new
+seam. Matching an engine's message text, which is not a contract of any engine.
+
+*Reopen* (2) if a consumer needs string keys longer than 256 characters on SQL Server; (3) if DuckDB's driver
+distinguishes a key violation from other constraints by code; (1) for altering or dropping a table, which is a new
+decision.
+
 ## 2026-12-13 — D38: the warehouse legs, through the shipped dialect values, and none of them run (Phase 38)
 
 Azure Synapse and a Microsoft Fabric warehouse speak T-SQL, and Amazon Redshift descends from PostgreSQL, so the two
