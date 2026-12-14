@@ -208,6 +208,7 @@ refused with `DB-ROW-CAP-REACHED`. This entry reopens D4's `Window` line for the
    | `NTile` | refused by the provider (2) | | | |
    | any function, a string order key | refused | refused | refused | the engine orders strings by code point (DuckDB, PostgreSQL under `C`) or under the column's collation (SQL Server), where the reference orders them by UTF-16 code unit (D11.3) |
    | any function, a string partition key | lowers | lowers | refused | SQL Server compares strings under the column's collation, which can fold case |
+   | any function, a timestamp order key | lowers | lowers | lowers | |
 
    Order keys are written nulls last: `NULLS LAST` in DuckDB and PostgreSQL, and a null flag ahead of each key in
    SQL Server, which sorts nulls first. A window with no order key is written `OVER ()`, or with `ORDER BY (SELECT
@@ -222,7 +223,10 @@ refused with `DB-ROW-CAP-REACHED`. This entry reopens D4's `Window` line for the
    The kit gains a keyed table, `series`, and eighteen fixtures: each admitted function over ties and nulls in the
    order key, nulls leading a partition, a partition keyed by null and one of a single row; a window over a grouping,
    one filtered after, and one over no rows; the bucket number, run locally; and one fixture reaching each window a
-   dialect refuses. The differential fuzzer gains windows under row-level grants (the SafeAggregate normal form
+   dialect refuses. *Amended 2026-12-14:* `series` gains a millisecond timestamp, `at`, and two fixtures order a
+   window by it (a competition rank, and a row number descending then by `id`) over a tie, a null and a whole second
+   beside a fraction of it, so the timestamp order key is measured rather than admitted on the Sort ordering alone.
+   The differential fuzzer gains windows under row-level grants (the SafeAggregate normal form
    admits none): after a keyed grouping, ordered by its keys; after a keyless one; and ranks over ties and nulls.
    DuckDB runs every fixture in process. The PostgreSQL and SQL Server legs are Pending here (no server configured):
    their admissions rest on each engine's documented window semantics and on the reference-engine runs of their

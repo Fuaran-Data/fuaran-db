@@ -148,7 +148,8 @@ module Fixtures =
                               column "c:s:v" "v" "SR_VALUE" IntType
                               column "c:s:amt" "amt" "SR_AMOUNT" DecimalType
                               column "c:s:day" "day" "SR_DAY" DateType
-                              column "c:s:label" "label" "SR_LABEL" StringType ])
+                              column "c:s:label" "label" "SR_LABEL" StringType
+                              column "c:s:at" "at" "SR_AT" (TimestampType TimeUnit.Milliseconds) ])
                     // The quotients' table (DECISIONS.md D41): decimal and int operands whose quotients
                     // sit on ties at the fixtures' scales, with negatives, zero and null divisors.
                     table
@@ -326,7 +327,10 @@ module Fixtures =
 
         // The windows' rows (DECISIONS.md D39): a partition of four, one of two, one keyed by null, and
         // one of a single row; ties and nulls in the order key `k`; nulls leading a partition's values;
-        // and labels apart only in case, which a case-folding collation would partition together.
+        // and labels apart only in case, which a case-folding collation would partition together. The
+        // timestamp `at` holds milliseconds, which all three engines hold: two rows of the first partition
+        // tie on it, one is null and one is the whole second before the tie (which a comparison of the
+        // timestamps' text would place after it), and two of the second are a millisecond apart.
         let series =
             tableOf
                 [ "id", IntType
@@ -335,16 +339,73 @@ module Fixtures =
                   "v", IntType
                   "amt", DecimalType
                   "day", DateType
-                  "label", StringType ]
-                [ [ Int 1; Int 1; Int 10; Null; Null; Date "2026-06-02"; Str "a" ]
-                  [ Int 2; Int 1; Int 10; Int 5; dec "2.25"; Date "2026-06-01"; Str "A" ]
-                  [ Int 3; Int 1; Null; Int 7; dec "1.50"; Null; Str "b" ]
-                  [ Int 4; Int 1; Int 20; Int 3; dec "-0.75"; Date "2026-06-01"; Str "a" ]
-                  [ Int 5; Int 2; Int 5; Int 9; dec "10"; Date "2026-06-04"; Str "B" ]
-                  [ Int 6; Null; Int 30; Int 1; dec "0.5"; Null; Null ]
-                  [ Int 7; Null; Int 30; Null; dec "4"; Date "2026-06-02"; Str "b" ]
-                  [ Int 8; Int 2; Null; Int 2; Null; Date "2026-06-05"; Str "A" ]
-                  [ Int 9; Int 3; Int 1; Int 4; dec "3.10"; Date "2026-06-06"; Str "a" ] ]
+                  "label", StringType
+                  "at", TimestampType TimeUnit.Milliseconds ]
+                [ [ Int 1
+                    Int 1
+                    Int 10
+                    Null
+                    Null
+                    Date "2026-06-02"
+                    Str "a"
+                    Timestamp "2026-06-01T08:00:00.25Z" ]
+                  [ Int 2
+                    Int 1
+                    Int 10
+                    Int 5
+                    dec "2.25"
+                    Date "2026-06-01"
+                    Str "A"
+                    Timestamp "2026-06-01T08:00:00.25Z" ]
+                  [ Int 3; Int 1; Null; Int 7; dec "1.50"; Null; Str "b"; Null ]
+                  [ Int 4
+                    Int 1
+                    Int 20
+                    Int 3
+                    dec "-0.75"
+                    Date "2026-06-01"
+                    Str "a"
+                    Timestamp "2026-06-01T08:00:00Z" ]
+                  [ Int 5
+                    Int 2
+                    Int 5
+                    Int 9
+                    dec "10"
+                    Date "2026-06-04"
+                    Str "B"
+                    Timestamp "2026-06-02T12:00:00.125Z" ]
+                  [ Int 6
+                    Null
+                    Int 30
+                    Int 1
+                    dec "0.5"
+                    Null
+                    Null
+                    Timestamp "2026-06-01T08:00:00.251Z" ]
+                  [ Int 7
+                    Null
+                    Int 30
+                    Null
+                    dec "4"
+                    Date "2026-06-02"
+                    Str "b"
+                    Timestamp "2026-05-31T23:59:59.5Z" ]
+                  [ Int 8
+                    Int 2
+                    Null
+                    Int 2
+                    Null
+                    Date "2026-06-05"
+                    Str "A"
+                    Timestamp "2026-06-02T12:00:00.124Z" ]
+                  [ Int 9
+                    Int 3
+                    Int 1
+                    Int 4
+                    dec "3.10"
+                    Date "2026-06-06"
+                    Str "a"
+                    Timestamp "2026-06-03T00:00:00Z" ] ]
 
         // The quotients' rows (DECISIONS.md D41). At two places `num / den` is a tie that rounds down
         // under the half-even mode (0.125) and one that rounds up (0.175), each also negative; a third
@@ -1034,8 +1095,9 @@ module Fixtures =
 
     /// The windows (DECISIONS.md D39), over `series`: each function a dialect computes, over ties and
     /// nulls in the order key, nulls leading a partition, a partition keyed by null and one of a single
-    /// row; a window over a grouping, one filtered after, and one over no rows; the bucket number, which
-    /// runs locally; and one fixture per window a dialect refuses, reaching it.
+    /// row; two ordered by a timestamp; a window over a grouping, one filtered after, and one over no
+    /// rows; the bucket number, which runs locally; and one fixture per window a dialect refuses,
+    /// reaching it.
     let windows: Fixture list =
         let win partition order fn over name =
             Window
@@ -1104,6 +1166,14 @@ module Fixtures =
               "window-empty"
               "a row number over no rows"
               [ Filter(gt (Col "id") (int 100)); win [] [ "id", Asc ] RowNumber "id" "n" ]
+          w
+              "window-competition-rank-timestamp"
+              "a competition rank per group by a millisecond timestamp with a tie and a null: no tie-break needed"
+              [ win [ "grp" ] [ "at", Asc ] CompetitionRank "id" "r" ]
+          w
+              "window-row-number-timestamp-desc"
+              "a row number per group by the timestamp descending, then the table's key: nulls still last"
+              [ win [ "grp" ] [ "at", Desc; "id", Asc ] RowNumber "id" "n" ]
           w
               "window-ntile"
               "the bucket number, which no dialect is asked for: it runs locally over the statement's rows"
