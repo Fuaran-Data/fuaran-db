@@ -678,13 +678,12 @@ module Staged =
         | Ok lowered ->
             execute lowered.Statement
             |> Result.bind (fun cells ->
-                match Fuaran.DB.Provider.Statement.toTable lowered.Statement cells with
-                | Error e -> Error(sprintf "the result could not be read: %A" e)
-                | Ok result ->
-                    Ok(
-                        lowered,
-                        Fuaran.DB.Provider.FoldSplit.finish lowered resolve Fuaran.DB.Provider.Bindings.none result
-                    ))
+                match Fuaran.DB.Provider.FoldSplit.answer lowered resolve Fuaran.DB.Provider.Bindings.none cells with
+                | Ok answer -> Ok(lowered, Ok answer.Table)
+                | Error(Fuaran.DB.Provider.Unanswered.Evaluation e) -> Ok(lowered, Error e)
+                | Error(Fuaran.DB.Provider.Unanswered.Unreadable e) ->
+                    Error(sprintf "the result could not be read: %A" e)
+                | Error(Fuaran.DB.Provider.Unanswered.RowCapReached r) -> Error(sprintf "the result was cut: %A" r))
 
     /// The returned grain of a shape: the keys of its last grouping.
     let grainOf (name: string) : string list =

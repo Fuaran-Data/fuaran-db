@@ -1185,12 +1185,9 @@ let tests =
                   | Ok l -> { l with Suffix = mixed }
                   | Error r -> failtestf "refused whole: %s" (Refusal.describe r)
 
-              match Statement.toTable live.Statement rows with
-              | Error e -> failtestf "the live result was not read: %A" e
-              | Ok result ->
-                  match FoldSplit.finish live (fun n -> Error(UnresolvedSource n)) Bindings.none result with
-                  | Error(UnitMismatch _) -> ()
-                  | other -> failtestf "the live step admitted kilograms against pounds: %A" other
+              match FoldSplit.answer live (fun n -> Error(UnresolvedSource n)) Bindings.none rows with
+              | Error(Unanswered.Evaluation(UnitMismatch _)) -> ()
+              | other -> failtestf "the live step admitted kilograms against pounds: %A" other
 
               let tampered =
                   { state with

@@ -234,9 +234,11 @@ module Kit =
                     | Error(HostFailure.Failed detail) -> Error detail
                     | Error(HostFailure.Refused e) -> Ok(Error e)
                     | Ok cells ->
-                        match Statement.toTable lowered.Statement cells with
-                        | Error e -> Error(sprintf "the result could not be read: %A" e)
-                        | Ok result -> Ok(FoldSplit.finish lowered resolve f.Bindings result)
+                        match FoldSplit.answer lowered resolve f.Bindings cells with
+                        | Ok answer -> Ok(Ok answer.Table)
+                        | Error(Unanswered.Evaluation e) -> Ok(Error e)
+                        | Error(Unanswered.Unreadable e) -> Error(sprintf "the result could not be read: %A" e)
+                        | Error(Unanswered.RowCapReached r) -> Error(sprintf "the result was cut: %A" r)
 
                 match actual with
                 | Error detail -> partial (Verdict.DifferingUnexpectedly("the host failed: " + detail))

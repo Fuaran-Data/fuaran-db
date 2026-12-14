@@ -413,9 +413,6 @@ let tests =
                   [ "weight_kg", Some(Unit.render kg); "weight_lb", Some(Unit.render lb) ]
                   "the scanned columns carry the model's units"
 
-              match Statement.toTable mixed.Statement [] with
-              | Error e -> failtestf "the empty result was not read: %A" e
-              | Ok result ->
-                  match FoldSplit.finish mixed (fun n -> Error(UnresolvedSource n)) Bindings.none result with
-                  | Error(UnitMismatch _) -> ()
-                  | other -> failtestf "the local step admitted kilograms plus pounds: %A" other ]
+              match FoldSplit.answer mixed (fun n -> Error(UnresolvedSource n)) Bindings.none [] with
+              | Error(Unanswered.Evaluation(UnitMismatch _)) -> ()
+              | other -> failtestf "the local step admitted kilograms plus pounds: %A" other ]

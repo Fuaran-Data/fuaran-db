@@ -182,8 +182,8 @@ collation `en_US.utf8`. Of 107 fixtures, 106 agreed, 1 differed as pinned (`diff
 
 The suite carries a warehouse leg through this dialect's shipped value, `PostgreSql.dialect`, unchanged (Phase 38,
 `DECISIONS.md` D38): `FUARAN_DB_REDSHIFT` arms it against Amazon Redshift, and it is Pending without the variable.
-Armed, it names the engine that answered by `version()`, runs the kit and the write fixtures in a schema it creates
-for the run and drops afterwards, and prints every fixture's verdict.
+Armed, it names the engine that answered by `version()`, runs the kit, the capped fixtures and the write fixtures in a
+schema it creates for the run and drops afterwards, and prints every fixture's verdict.
 
 **No warehouse run is recorded.** This dialect is not certified against Redshift, no variant value exists, and no
 refusal has been added for it.

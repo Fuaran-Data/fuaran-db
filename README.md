@@ -131,9 +131,9 @@ only when `FUARAN_DB_SQLSERVER` holds a connection string to one it may create a
 real PostgreSQL only when `FUARAN_DB_POSTGRESQL` does; without one, that leg reports Pending. CI sets both, against
 SQL Server and PostgreSQL service containers.
 
-Three warehouse legs run the kit and the write fixtures through the shipped dialect values, unchanged
-([`DECISIONS.md`](DECISIONS.md) D38): the SQL Server dialect against Azure Synapse (`FUARAN_DB_SYNAPSE`) and a
-Microsoft Fabric warehouse (`FUARAN_DB_FABRIC`), and the PostgreSQL dialect against Amazon Redshift
+Three warehouse legs run the kit, the capped fixtures and the write fixtures through the shipped dialect values,
+unchanged ([`DECISIONS.md`](DECISIONS.md) D38): the SQL Server dialect against Azure Synapse (`FUARAN_DB_SYNAPSE`) and
+a Microsoft Fabric warehouse (`FUARAN_DB_FABRIC`), and the PostgreSQL dialect against Amazon Redshift
 (`FUARAN_DB_REDSHIFT`). Each reports Pending without its variable, and CI sets none of them. **None has been run:
 no dialect is certified against a warehouse.**
 

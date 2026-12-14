@@ -186,9 +186,9 @@ The suite carries two warehouse legs through this dialect's shipped value, `SqlS
 `DECISIONS.md` D38): `FUARAN_DB_SYNAPSE` arms one against Azure Synapse and `FUARAN_DB_FABRIC` one against a
 Microsoft Fabric Data Warehouse's T-SQL endpoint. Each is Pending without its variable. Armed, it names the engine
 that answered (from `SERVERPROPERTY('EngineEdition')`, with the product version, edition, collation and `@@VERSION`),
-runs the kit and the write fixtures, and prints every fixture's verdict. It runs in the database the connection string
-names, refuses to start when that database already holds a table the kit would replace, and drops every table it
-seeded.
+runs the kit, the capped fixtures and the write fixtures, and prints every fixture's verdict. It runs in the database
+the connection string names, refuses to start when that database already holds a table the kit would replace, and
+drops every table it seeded.
 
 **No warehouse run is recorded.** This dialect is not certified against any of them, no variant value exists, and no
 refusal has been added for one.
