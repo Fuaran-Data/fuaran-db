@@ -118,6 +118,15 @@ let private expectWrites (engine: string) (reports: AppendReport list) =
 
     Expect.isEmpty unexpected "no write fixture differs unexpectedly"
 
+/// Print a capped run against `engine` (`Kit.runCapped`, DECISIONS.md D36), then fail on any capped read
+/// answered over a cut set of rows.
+let private expectCapped (engine: string) (report: Report) =
+    Kit.describe report
+    |> List.iter (printfn "capped reads (%s, engine): %s" engine)
+
+    let _, _, u = Kit.counts report
+    Expect.equal u 0 "no capped read answered over a cut set of rows"
+
 // ---- the T-SQL warehouses: Synapse and Fabric, through the shipped SQL Server dialect ----
 
 let private scalar (conn: SqlConnection) (text: string) : string =
@@ -206,6 +215,16 @@ let tsqlArmed (engine: string) (connectionString: string) : Test list =
 
           expectKit engine described report
 
+      testCase (sprintf "the capped reads through the shipped SQL Server dialect against %s hold the cut law" engine)
+      <| fun _ ->
+          let report =
+              withWarehouse connectionString (fun conn placed ->
+                  match Kit.runCapped SqlServer.dialect (recording placed (SqlServerTests.sqlHost conn)) with
+                  | Ok report -> report
+                  | Error e -> failtestf "the seed could not be placed on %s: %s" engine e)
+
+          expectCapped engine report
+
       testCase (sprintf "the write fixtures through the shipped SQL Server dialect against %s agree" engine)
       <| fun _ ->
           let reports =
@@ -280,6 +299,16 @@ let redshiftArmed (connectionString: string) : Test list =
 
           expectKit "redshift" described report
 
+      testCase "the capped reads through the shipped PostgreSQL dialect against Redshift hold the cut law"
+      <| fun _ ->
+          let report =
+              withRedshiftSchema connectionString (fun conn ->
+                  match Kit.runCapped PostgreSql.dialect (PostgreSqlTests.pgHost conn) with
+                  | Ok report -> report
+                  | Error e -> failtestf "the seed could not be placed on Redshift: %s" e)
+
+          expectCapped "redshift" report
+
       testCase "the write fixtures through the shipped PostgreSQL dialect against Redshift agree"
       <| fun _ ->
           let reports =
@@ -317,7 +346,7 @@ let tests =
                   Expect.isFalse (isPending t) "armed"
 
                   match t with
-                  | TestLabel("ARMED", TestList(cases, _), _) -> Expect.hasLength cases 3 "three armed tests"
+                  | TestLabel("ARMED", TestList(cases, _), _) -> Expect.hasLength cases 4 "four armed tests"
                   | other -> failtestf "not the armed list: %A" other
 
           testCase "the warehouse variables are their own, apart from each other and from the engine legs'"

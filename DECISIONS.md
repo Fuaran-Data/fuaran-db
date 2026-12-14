@@ -255,12 +255,14 @@ moves.
    through `PostgreSql.dialect`. Without its variable each leg is a Pending test and a printed line, never a
    failure, so the gate is green on a machine with no warehouse. A test holds both directions: a leg is Pending for
    an unset or empty variable, and is the armed list, built without connecting, for a set one. Armed, each runs
-   three tests: it names the engine that answered; it runs the kit and prints every fixture's verdict, the step
-   count the engine ran and where the boundary fell, failing on any fixture that differs unexpectedly; and it runs
-   the write fixtures. Each difference an armed run prints is then classified by hand as a spelling a variant value
-   carries, a refusal by name through `Refuses`, or something beyond what a variant can express. The SQL Server
-   leg's staged shapes, timestamp round-trip, second-schema read, plan check and falsifier are not carried: the
-   phase asks for the kit, and each of those can follow once a first run shows that the kit seeds at all.
+   four tests: it names the engine that answered; it runs the kit and prints every fixture's verdict, the step
+   count the engine ran and where the boundary fell, failing on any fixture that differs unexpectedly; it runs
+   the capped fixtures (`Kit.runCapped`, D36) as a test of their own, failing on any capped read answered over a
+   cut set of rows; and it runs the write fixtures. Each difference an armed run prints is then classified by hand
+   as a spelling a variant value carries, a refusal by name through `Refuses`, or something beyond what a variant
+   can express. The SQL Server leg's staged shapes, timestamp round-trip, second-schema read, plan check and
+   falsifier are not carried: the phase asks for the kit, and each of those can follow once a first run shows that
+   the kit seeds at all.
 3. **A warehouse is not given a database per run.** The engine legs create a database and drop it. A dedicated
    SQL pool is itself a database, a warehouse endpoint is commonly handed out as one database with no right to
    create another, and the PostgreSQL leg's database options are PostgreSQL's own. So a T-SQL leg runs in the
