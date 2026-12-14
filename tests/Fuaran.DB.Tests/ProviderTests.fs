@@ -3308,6 +3308,81 @@ let rowCapTests =
               let results = PlacementLaws.cutLaws d dropping seed iterations
               Expect.isFalse (results |> List.head |> _.Passed) "a dropped row is caught"
 
+          testCase
+              "an unordered closing limit may keep any rows the read keeps before it, and only those, as many as the reference's (D36)"
+          <| fun _ ->
+              // Twenty rows, under the cap of 100: nothing is cut. The limit no sort orders is the split's
+              // boundary, so the statement asks for three rows in whatever order the engine reads them. The
+              // engine here reads the table's rows in the reverse of the reference's order.
+              let ids = RowCap.shuffled 20
+              let small = RowCap.tableOf ids
+              let otherOrder = RowCap.tableOf (List.rev ids)
+              let unordered = [ RowCap.kept; RowCap.page 3 ]
+              let l = RowCap.lowered d unordered
+
+              Expect.equal
+                  l.Split.Boundary
+                  (Some(Refusal.UnorderedLimit 2))
+                  "the closing limit is the boundary, unordered"
+
+              let verdict (c: PlacementCase) (l: Lowered) (answerOf: Lowered) (rows: Cell list list) =
+                  PlacementLaws.cutVerdict
+                      c
+                      l
+                      (List.length rows)
+                      (FoldSplit.answer answerOf RowCap.unresolved Bindings.none rows)
+
+              let reversed = RowCap.rows l otherOrder
+              let c = RowCap.caseOf small unordered
+
+              // The probe: the engine's other order keeps other rows than the reference does.
+              match FoldSplit.answer l RowCap.unresolved Bindings.none reversed with
+              | Ok a ->
+                  Expect.isFalse
+                      (Kit.agrees false (Ok a.Table) (RowCap.reference small unordered))
+                      "the reversed order keeps other rows than the reference's"
+              | other -> failtestf "reversed: %A" other
+
+              Expect.equal (verdict c l l reversed) PlacementLaws.CutVerdict.Agreed "any rows the read keeps"
+
+              // A row the read does not keep: every value moved off the table's.
+              let moved =
+                  reversed
+                  |> List.map (
+                      List.map (function
+                          | Int v -> Int(v + 1000)
+                          | cell -> cell)
+                  )
+
+              match verdict c l l moved with
+              | PlacementLaws.CutVerdict.Broken _ -> ()
+              | other -> failtestf "a row the read does not keep: %A" other
+
+              // Fewer rows than the reference answers: read through a limit of two.
+              match verdict c l (RowCap.lowered d [ RowCap.kept; RowCap.page 2 ]) reversed with
+              | PlacementLaws.CutVerdict.Broken _ -> ()
+              | other -> failtestf "too few rows: %A" other
+
+              // A closing limit a sort orders still takes the reference's rows exactly: the same rows read
+              // through the unordered limit are rows the read keeps, but not the ones its order keeps.
+              let sorted =
+                  [ RowCap.kept; RowCap.ofTag "even"; Sort [ Slot.Lit "id", Asc ]; RowCap.page 3 ]
+
+              let ls = RowCap.lowered d sorted
+              let evenRows = RowCap.rows ls otherOrder
+              let unsorted = RowCap.lowered d [ RowCap.kept; RowCap.ofTag "even"; RowCap.page 3 ]
+
+              match FoldSplit.answer unsorted RowCap.unresolved Bindings.none evenRows with
+              | Ok a ->
+                  Expect.isFalse
+                      (Kit.agrees false (Ok a.Table) (RowCap.reference small sorted))
+                      "the unordered rows are not the sorted read's"
+              | other -> failtestf "unsorted: %A" other
+
+              match verdict (RowCap.caseOf small sorted) ls unsorted evenRows with
+              | PlacementLaws.CutVerdict.Broken _ -> ()
+              | other -> failtestf "an ordered limit answered with other rows: %A" other
+
           testCase "the seven pipelines over 1,000 rows take the cut law's verdict"
           <| fun _ ->
               for id, pipeline, across in RowCap.cases do

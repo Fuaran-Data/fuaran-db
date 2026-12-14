@@ -1341,6 +1341,17 @@ let tests =
                   printfn "differential fuzz (capped, duckdb, in process): %A" counts)
 
           testCase
+              "pin: seed 750123's capped variant, whose unordered closing limit runs over a lowered window's order, holds the cut law in-process DuckDB"
+          <| fun _ ->
+              // Beyond the default seed count: DuckDB returns the windowed statement's rows in its window
+              // order, so the unordered limit keeps other rows than the reference does (D36, amended).
+              DuckDbTests.withInMemoryDb (fun conn ->
+                  let counts =
+                      runLiveCapped DuckDb.dialect (DuckDbTests.duckDbHost conn) [ generateCase 750123 ]
+
+                  Expect.equal (List.find (fst >> (=) "agreed") counts |> snd) 1 "answered, nothing cut")
+
+          testCase
               "pins: upstream DataFrame 0.50.1 ordinal timestamp comparison vs Cell.compare, DateOfTimestamp absence, and diagnostic shrinker"
           <| fun _ ->
               // Pin 1 (upstream Fuaran.Compute.DataFrame 0.50.1 bug uncovered on fuzz seed 750163):
