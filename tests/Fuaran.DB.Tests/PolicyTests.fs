@@ -2333,6 +2333,66 @@ let tests =
               | Error r -> failtestf "floor 1 RegisteredTemplate refused: %s" (Policy.describe r)
 
           testCase
+              "a date truncation carries its operand's class: a row-level instant groups by it, a classified one does not reach the result (D42)"
+          <| fun _ ->
+              let visits =
+                  Sample.table
+                      "t:visits"
+                      "visits"
+                      [ col "visits" "visit_id" IntType "public"
+                        col "visits" "seen" (TimestampType TimeUnit.Seconds) "personal"
+                        col "visits" "booked" DateType "internal" ]
+
+              let calendarModel =
+                  { model with
+                      Children =
+                          model.Children
+                          |> List.map (fun n ->
+                              match n.Kind with
+                              | NodeKind.Source _ ->
+                                  { n with
+                                      Children = n.Children @ [ visits ] }
+                              | _ -> n) }
+
+              let trunc unit x = ApplyFn(DateTrunc, [ str unit; x ])
+
+              let byUnit (unit: string) (over: string) =
+                  [ Derive("p", trunc unit (Col over))
+                    GroupBy([ "p" ], [ agg "n" Count "visit_id" ])
+                    page 50 ]
+
+              let shown (over: string) =
+                  [ Derive("p", trunc "month" (Col over))
+                    Project [ "visit_id", "visit_id"; "p", "p" ]
+                    page 50 ]
+
+              let refusal mode subject pipeline =
+                  Policy.admitWithMode mode calendarModel subject [] (Ref "visits") pipeline
+                  |> Result.map ignore
+                  |> Result.mapError Policy.code
+
+              for mode in [ AdmitMode.AdHoc; AdmitMode.RegisteredTemplate ] do
+                  // Row by row, every unit derives and groups, over an instant and over a date.
+                  for unit in [ "year"; "quarter"; "month"; "week"; "day" ] do
+                      for over in [ "seen"; "booked" ] do
+                          Expect.equal
+                              (refusal mode hr (byUnit unit over))
+                              (Ok())
+                              (sprintf "%A: a row-level %s grouped by its %s" mode over unit)
+
+                  for pipeline in [ byUnit "month" "seen"; shown "seen" ] do
+                      Expect.equal
+                          (refusal mode analyst pipeline)
+                          (Error "DB-GRANT-AGGREGATE-ONLY")
+                          (sprintf "%A: an aggregate-only instant reaches no result through its month" mode)
+
+                  for pipeline in [ byUnit "year" "booked"; shown "booked" ] do
+                      Expect.equal
+                          (refusal mode keyholder pipeline)
+                          (Error "DB-GRANT-KEY-IN-RESULT")
+                          (sprintf "%A: a keyed date reaches no result through its truncation" mode)
+
+          testCase
               "Phase 73 (D29): Tier 2 AdHoc enforces closed SafeAggregate normal form over Aggregate/Keyed and leaves RowLevel unrestricted"
           <| fun _ ->
               let expectNonSafe (label: string) (subject: Subject) (step: int) (pipeline: Transform list) =

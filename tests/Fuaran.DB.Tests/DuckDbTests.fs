@@ -412,10 +412,17 @@ let tests =
               Expect.isOk (DuckDb.parameterValue (Decimal "12345.6789")) "exact decimal"
               Expect.isOk (DuckDb.parameterValue (Float 3.14)) "finite float"
 
-          testCase
-              "DateOfTimestamp premise (D27.8, D31): Cast(DateType, Timestamp _) is refused by evaluator and dialect"
+          testCase "an instant's day and a date truncation are admitted, a cast to a timestamp refused by name (D42)"
           <| fun _ ->
-              Expect.isSome (DuckDb.refuses (Construct.Cast DateType)) "Cast to DateType refused by name"
+              Expect.stringContains (text "cast-instant-to-day") "CAST(\"c3\" AS DATE)" "the day"
+
+              Expect.stringContains
+                  (text "date-trunc-of-day")
+                  "CAST(date_trunc((CAST($4 AS VARCHAR) COLLATE \"POSIX\"), CAST(\"c2\" AS TIMESTAMP)) AS DATE)"
+                  "the truncation over a zoneless timestamp"
+
+              Expect.isNone (DuckDb.refuses (Construct.Cast DateType)) "an instant's day lowers"
+              Expect.isNone (DuckDb.refuses (Construct.Function DateTrunc)) "a truncation lowers"
 
               Expect.isSome
                   (DuckDb.refuses (Construct.Cast(TimestampType TimeUnit.Microseconds)))
@@ -424,6 +431,36 @@ let tests =
               Expect.isSome
                   (DuckDb.refuses (Construct.DecimalOperator(Mul, (38, 10), (38, 10))))
                   "DECIMAL(38,10) * DECIMAL(38,10) precision overflow refused by name"
+
+          testCase
+              "the week DuckDB would write begins on the reference's Monday, though the planner keeps it local (D42)"
+          <| fun _ ->
+              let days =
+                  (Map.find "calendar" Fixtures.tables).Columns
+                  |> List.find (fun c -> c.Name = "day")
+                  |> Column.toCells
+                  |> List.filter (fun c -> c <> Null)
+
+              let schema = [ Field.create "day" DateType ]
+
+              withInMemoryDb (fun conn ->
+                  for day in days do
+                      let reference =
+                          DataFrame.evalExprInRow
+                              Map.empty
+                              schema
+                              [ day ]
+                              (ApplyFn(DateTrunc, [ Lit(Str "week"); Col "day" ]))
+
+                      use cmd =
+                          new DuckDBCommand("SELECT CAST(date_trunc('week', CAST($1 AS TIMESTAMP)) AS DATE)", conn)
+
+                      addParameter cmd day
+
+                      Expect.equal
+                          (DuckDb.decodeCell DateType (cmd.ExecuteScalar()) |> Result.mapError string)
+                          (reference |> Result.mapError string)
+                          (sprintf "the week of %A" day))
 
           testCase "every refusal the dialect declares is named, and a kit fixture reaches each at lowering"
           <| fun _ ->

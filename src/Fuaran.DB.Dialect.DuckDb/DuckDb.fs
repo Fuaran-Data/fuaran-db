@@ -317,6 +317,9 @@ module DuckDb =
             | DatePart ->
                 Some
                     "date truncation: the reference reads a component from the first ten characters of its operand's text, a string among them, and DuckDB's date_part takes a date or timestamp"
+            // A day, a month, a quarter or a year begins where the reference's does, and a week on the
+            // Monday, as the reference's (DECISIONS.md D42).
+            | DateTrunc -> None
             | DateDiffDays ->
                 Some
                     "date truncation: the reference reads each operand's day from the first ten characters of its text, a string among them, and DuckDB's datediff requires typed date or timestamp operands"
@@ -387,18 +390,18 @@ module DuckDb =
             | DecimalType -> None
             | TimestampType _ -> typeRefusal ty
         // The provider asks only about the conversions its declared subset admits (int -> float,
-        // int -> bool, bool -> int, DECISIONS.md D15.2); each of the three means in DuckDB what it
-        // means in the reference. Every other target (including DateType / TimestampType; see D27.8
-        // and D31) is refused by name.
+        // int -> bool, bool -> int, DECISIONS.md D15.2, and an instant to its day, D42); each means in
+        // DuckDB what it means in the reference: a timestamp without a zone cast to a date is its
+        // calendar day. Every other target is refused by name.
         | Construct.Cast ty ->
             match ty with
             | IntType
             | FloatType
-            | BoolType -> None
+            | BoolType
+            | DateType -> None
             | StringType -> Some "DuckDB's CAST to VARCHAR formats a float and a boolean by its own rules"
             | DecimalType -> Some "DuckDB's CAST to DECIMAL takes the declared scale, DECIMAL(38, 10)"
-            | DateType
-            | TimestampType _ -> Some "DuckDB's CAST to date/timestamp parses strings and formats by its own rules"
+            | TimestampType _ -> Some "DuckDB's CAST to a timestamp parses strings and formats by its own rules"
         | Construct.Rounding(_, scale, operands, places) -> roundingRefusal scale operands places
         | Construct.EmptyList -> Some "DuckDB cannot spell IN ()"
         // Outside the declared subset; the lowering excludes it before a dialect is asked.
@@ -444,6 +447,12 @@ module DuckDb =
             | Substr -> call "substr" args
             | DatePart -> call "date_part" args
             | DateDiffDays -> call "datediff" args
+            // The operand as a timestamp without a zone, a date at its midnight; the truncation read back
+            // as the day it begins, whichever type date_trunc answers (D42).
+            | DateTrunc ->
+                match args with
+                | [ unit; x ] -> "CAST(date_trunc(" + unit + ", CAST(" + x + " AS TIMESTAMP)) AS DATE)"
+                | _ -> call "date_trunc" args
             | Concat -> call "concat" args
             | IndexOf -> call "instr" args
             | Least -> call "least" args

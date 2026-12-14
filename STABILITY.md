@@ -110,7 +110,19 @@ the row ceiling cut (Phase 103, DECISIONS.md D36), and for an append-only table'
 and the stream reads (Phase 101, DECISIONS.md D40), and for a window lowered where its order is shown total (Phase
 104, DECISIONS.md D39), and for an exact quotient lowered where the engine rounds it once (Phase 105, DECISIONS.md
 D41), and for every public entry that walks an expression held to the expression bounds first (Phase 108,
-DECISIONS.md D43).
+DECISIONS.md D43), and for an instant's day and a calendar truncation lowered (Phase 99, DECISIONS.md D42).
+
+- **Breaking — `Fuaran.Compute` moves to `0.52.0`, whose `ScalarFn` gains `DateTrunc` (Phase 99, DECISIONS.md
+  D42).** A case added to a closed union is breaking by the rule, though it arrives through the dependency: every
+  exhaustive match a consumer writes over `ScalarFn` decides the new case, and a dialect written outside this
+  repository must decide it in `refuses` and `render`. No type of this repository changes shape.
+- **Behavioural — an instant's day and a calendar truncation lower (Phase 99, DECISIONS.md D42).**
+  `Cast(DateType, x)` over a timestamp, and `DateTrunc` to a year, a quarter, a month or a day, lower on DuckDB,
+  PostgreSQL and SQL Server, where the provider excluded the cast and the reference refused it before. A week
+  truncation, and a unit that is not one of the five literals, run locally. `Policy.deriveUses` classes
+  `DateTrunc` with `DatePart`.
+- **Corpus (Phase 99).** The kit gains the `calendar` table and ten fixtures (`cast-instant-*`, `date-trunc-*`);
+  `conformance/` is re-emitted with them.
 
 - **Breaking — `PolicyRefusal` gains `ExpressionTooLarge of site: ExprSite * bound: ExprBound`, and `Policy.codes` gains `"DB-EXPR-BOUND"` (Phase 98, DECISIONS.md D35).** Adding a case to the closed union `PolicyRefusal` breaks exhaustive matches written by consumers. `Policy.admit`, `Policy.admitWith`, `Policy.admitMode`, `Policy.admitWithMode`, `Policy.columns` and `TemplateRegistry.admit` now refuse, fail-closed and before any other walk reads it, every pipeline expression (a filter's predicate, a derive's expression, a definition's body, a fit's or a prediction's terms and offset, a clustering's features; a grouped operand's at the step that joins it) and every row-policy predicate nested more than 64 levels deep or reaching more than 1024 nodes, a shared sub-expression counted per path. They admitted such pipelines before; a pipeline within both ceilings is admitted exactly as before.
 - **Breaking — `PipelineRefusal` and `TemplateRegistrationError` each gain `ExpressionTooLarge of step: int * bound: ExprBound`, last (Phase 108, DECISIONS.md D43).** Adding a case to a closed union breaks every exhaustive match a consumer has written; the surface guard classes both as breaking, and the change rides the `0.9.0` draft slot. `PipelineCheck.check` and `PipelineCheck.checkWith` now refuse, before they read any step, a pipeline carrying an expression nested more than 64 levels deep or reaching more than 1024 nodes (a shared sub-expression counted per path), a grouped operand's at the step that joins it: `FDB-PIPE-EXPR-BOUND`. `TemplateRegistry.register` and `registerWith` refuse the same before they call Compute, as `TemplateRegistrationError.ExpressionTooLarge`. Neither answered before: each walked such an expression whole, and a deep enough one ended the process. A request admission refused for size before is refused with the same case, site, ceiling and code (`DB-EXPR-BOUND`).

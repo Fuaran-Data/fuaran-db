@@ -226,15 +226,14 @@ let private generateTables (rng0: Rng.T) : Map<string, Table> * Rng.T =
           "2026-06-02T09:30:15Z"
           "2026-06-02T23:59:59Z" ]
 
-    // Distinct whole seconds avoid DataFrame 0.50.1's `compareCells` ordinal-text timestamp bug
-    // when a whole-second instant (`...15Z`) shares a second with a fractional one (`...15.123Z`).
+    // A whole second beside a fraction of the same second: the reference orders them as instants (DECISIONS.md D42).
     let msTimestamps =
-        [ "2026-06-02T09:30:14Z"
+        [ "2026-06-02T09:30:15Z"
           "2026-06-02T09:30:15.123Z"
           "2026-06-02T09:30:16.999Z" ]
 
     let usTimestamps =
-        [ "2026-06-02T09:30:14Z"
+        [ "2026-06-02T09:30:15Z"
           "2026-06-02T09:30:15.123456Z"
           "2026-06-02T09:30:16.999999Z" ]
 
@@ -554,7 +553,11 @@ let private generateCase (seed: int) : FuzzCase =
                   Derive("d_diff", ApplyFn(DateDiffDays, [ Col "day"; Lit(Date "2026-06-02") ]))
                   Derive("d_dec_mul", Binary(Mul, Col "amt", Col "rate"))
                   Derive("d_cast_str", Cast(StringType, Col "id"))
-                  Derive("d_cast_bad", Cast(DateType, Col "at"))
+                  Derive("d_cast_day", Cast(DateType, Col "at"))
+                  Derive("d_trunc_q", ApplyFn(DateTrunc, [ Lit(Str "quarter"); Col "at" ]))
+                  Derive("d_trunc_y", ApplyFn(DateTrunc, [ Lit(Str "year"); Col "day" ]))
+                  Derive("d_trunc_ms", ApplyFn(DateTrunc, [ Lit(Str "month"); Col "at_ms" ]))
+                  Derive("d_trunc_wk", ApplyFn(DateTrunc, [ Lit(Str "week"); Col "day" ]))
                   Derive("d_repl", ApplyFn(Replace, [ Col "tag"; Lit(Str "zq-a"); Lit(Str "zq-x") ]))
                   Derive("d_round", ApplyFn(Round, [ Col "val" ]))
                   Derive("d_has_a", Binary(Contains, Col "tag", Lit(Str "zq-a"))) ]
@@ -1293,6 +1296,7 @@ let tests =
                   Expect.isTrue hasWindow "generator exercises Window"
                   Expect.stringContains jsonAll "datePart" "generator exercises DatePart"
                   Expect.stringContains jsonAll "dateDiffDays" "generator exercises DateDiffDays"
+                  Expect.stringContains jsonAll "dateTrunc" "generator exercises DateTrunc (D42)"
                   Expect.stringContains jsonAll "\"$type\":\"cast\"" "generator exercises Cast"
                   Expect.stringContains jsonAll "\"$type\":\"quotient\"" "generator exercises Quotient (D41)"
 
@@ -1351,33 +1355,24 @@ let tests =
 
                   Expect.equal (List.find (fst >> (=) "agreed") counts |> snd) 1 "answered, nothing cut")
 
-          testCase
-              "pins: upstream DataFrame 0.50.1 ordinal timestamp comparison vs Cell.compare, DateOfTimestamp absence, and diagnostic shrinker"
+          testCase "pins: timestamps compared as instants, an instant's day lowered, and the diagnostic shrinker"
           <| fun _ ->
-              // Pin 1 (upstream Fuaran.Compute.DataFrame 0.50.1 bug uncovered on fuzz seed 750163):
-              // `DataFrame.compareCells` compares `Timestamp` strings with `String.CompareOrdinal`, where
-              // `'Z' > '.'` causes `"2026-06-02T09:30:15Z"` to compare GREATER than `"2026-06-02T09:30:15.123Z"`,
-              // contradicting both `Fuaran.Core.Cell.compare` and SQL `datetime2`/`timestamp` semantics.
+              // Pin 1 (seed 750163; DECISIONS.md D31.4, closed by D42): the reference compares two timestamps as
+              // instants, so the generator mixes a whole second with a fraction of the same second.
               let wholeSec = Timestamp "2026-06-02T09:30:15Z"
               let subSec = Timestamp "2026-06-02T09:30:15.123Z"
-              Expect.equal (Cell.compare wholeSec subSec) (Some -1) "Cell.compare is chronological"
-
               let schema = [ Field.create "at_ms" (TimestampType TimeUnit.Milliseconds) ]
 
-              let dfCompare =
-                  DataFrame.evalExprInRow Map.empty schema [ wholeSec ] (Binary(Ge, Col "at_ms", Lit subSec))
-
               Expect.equal
-                  dfCompare
-                  (Ok(Bool true))
-                  "pinned upstream DataFrame 0.50.1 defect: ordinal compare treats 15Z >= 15.123Z as true (unpin when Compute fixes DataFrame.compareCells)"
+                  (DataFrame.evalExprInRow Map.empty schema [ wholeSec ] (Binary(Ge, Col "at_ms", Lit subSec)))
+                  (Ok(Bool false))
+                  "a whole second is before a fraction of it"
 
-              // Pin 2 (DECISIONS.md D27.8): DateOfTimestamp does not exist in 0.50.1; Cast(DateType, Timestamp)
-              // refuses cleanly in DataFrame and remains excluded at lowering.
+              // Pin 2 (D27.8, closed by D42): an instant's day lowers, and answers as the reference.
               let castCase = generateCase baseSeed
 
               let castPipe =
-                  [ Derive("d_bad", Cast(DateType, Col "at")); Limit(Slot.Lit 5, Slot.Lit 0) ]
+                  [ Derive("d_day", Cast(DateType, Col "at")); Limit(Slot.Lit 5, Slot.Lit 0) ]
 
               match Policy.admitWithMode castCase.Mode castCase.Model castCase.Subject [] (Ref "orders") castPipe with
               | Error r -> failtestf "cast policy refused: %s" (Policy.describe r)
@@ -1385,10 +1380,8 @@ let tests =
                   match FoldSplit.lower adm SqlServer.dialect Bindings.none with
                   | Error r -> failtestf "cast lower refused: %s" (Refusal.describe r)
                   | Ok l ->
-                      Expect.equal
-                          l.Split.Boundary
-                          (Some(Refusal.ConstructExcluded(1, Construct.Cast DateType)))
-                          "Cast(DateType, Timestamp) stays excluded"
+                      // The closing limit is unordered, so it runs locally (D36); the cast lowers before it.
+                      Expect.equal l.Split.Boundary (Some(Refusal.UnorderedLimit 2)) "Cast(DateType, Timestamp) lowers"
 
               // Pin 3: delta-minimizer + failure diagnostics contract (prints seed, minimal pipeline JSON, SQL).
               let bugCase = generateCase (baseSeed + 4)

@@ -124,8 +124,22 @@ module internal Lowering =
             match DataFrame.typeOf schema x, ty with
             | Some from, _ when from = ty -> Some CastForm.Retyped
             | Some IntType, (FloatType | BoolType)
-            | Some BoolType, IntType -> Some CastForm.Converted
+            | Some BoolType, IntType
+            // An instant's UTC calendar day (DECISIONS.md D42): the reference's cast reads no zone, and
+            // every dialect holds an instant without one.
+            | Some(TimestampType _), DateType -> Some CastForm.Converted
             | _ -> None
+
+    /// The units a date truncation lowers with (DECISIONS.md D42): the reference's own five, written
+    /// as a literal, so the statement binds a unit the engine reads byte for byte as the reference does.
+    let private truncUnits = set [ "year"; "quarter"; "month"; "week"; "day" ]
+
+    /// Whether a truncation's unit is a literal the reference names. Any other unit, and a unit read
+    /// from a column or a parameter, is outside the declared subset.
+    let private truncUnitWritten (args: ColExpr list) : bool =
+        match args with
+        | [ Lit(Str unit); _ ] -> truncUnits.Contains unit
+        | _ -> false
 
     /// An exact rounding's policy and operands, the dividend first: `Quotient`'s two, `Rounded`'s one.
     let private roundingParts (e: ColExpr) : (Rounding * ColExpr list) option =
@@ -187,6 +201,7 @@ module internal Lowering =
         | ApplyFn(Lower, _) -> Some(Construct.Function Lower)
         | ApplyFn(Upper, _) -> Some(Construct.Function Upper)
         | ApplyFn(Length, _) -> Some(Construct.Function Length)
+        | ApplyFn(DateTrunc, args) when not (truncUnitWritten args) -> Some(Construct.Function DateTrunc)
         // A rounding is inside the subset where its scale and its operands' types admit it (D41).
         | Quotient _
         | Rounded _ ->
@@ -482,6 +497,8 @@ module internal Lowering =
             | ApplyFn((Sqrt | Round) as fn, [ x ]) ->
                 let x' = go true x |> bindIfCompound
                 ApplyFn(fn, [ x' ])
+            // A dialect may read a truncation's operand once per unit (D42): a compound one is bound first.
+            | ApplyFn(DateTrunc, [ unit; x ]) -> ApplyFn(DateTrunc, [ unit; go true x |> bindIfCompound ])
             | ApplyFn(fn, xs) -> ApplyFn(fn, xs |> List.map (go true))
             | Binary(EndsWith, a, b) ->
                 let a' = go true a

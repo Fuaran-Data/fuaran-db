@@ -89,7 +89,9 @@ A date binds as a `DateOnly`, and a timestamp as a `DateTime` of unspecified kin
   | `Cast` to `double precision` from `integer` | `CAST(x AS double precision)` | matches: exact over int32 |
   | `Cast` to `boolean` from `integer` | `CAST(x AS boolean)` | matches: any non-zero integer is true |
   | `Cast` to `integer` from `boolean` | `CAST(x AS integer)` | matches: 1 and 0 |
-  | `Cast` to `text`, `numeric`, `date`, `timestamp` | refused | PostgreSQL formats a float and a boolean as text by its own rules, keeps a scale the reference does not state, and parses a string by the session's `DateStyle` |
+  | `Cast` to `date` from `timestamp` | `CAST(x AS date)` | matches: a timestamp without a zone is the instant's UTC calendar day (`DECISIONS.md` D42) |
+  | `Cast` to `text`, `numeric`, `timestamp` | refused | PostgreSQL formats a float and a boolean as text by its own rules, keeps a scale the reference does not state, and parses a string by the session's `DateStyle` |
+  | `DateTrunc` to a year, a quarter, a month or a day | `CAST(date_trunc(unit, CAST(x AS timestamp)) AS date)` | matches over a date and over an instant: the operand is zoneless, so no session time zone is read (`DECISIONS.md` D42); a week stays local, as in every dialect, because the planner does not admit it |
   | `Not`, `IsNull`, `InList`, a comparison | a condition, which is a boolean value here | matches |
   | the functions and operators above | as in a predicate | matches |
 
@@ -121,7 +123,7 @@ reference evaluator. The conformance kit has a fixture that reaches each one.
 | `Median` | the median is the ordered-set aggregate `percentile_cont`, which answers a double for every input type; not measured |
 | `StdDev` | `stddev_pop` sums in the engine's order; not measured |
 | `First`, `Last` | an aggregate over a relation reads no row order |
-| `Cast` to `text`, `numeric`, `date`, `timestamp` | `CAST` formats, scales and parses by PostgreSQL's own rules (D15) |
+| `Cast` to `text`, `numeric`, `timestamp` | `CAST` formats, scales and parses by PostgreSQL's own rules (D15) |
 | an empty `IN` list | PostgreSQL cannot spell `IN ()` |
 | an append of more than 65535 parameters | the engine's ceiling on one statement's parameters (`DECISIONS.md` D34) |
 | a window ordered by a string | under `C`, PostgreSQL orders strings by code point, where the reference orders them by UTF-16 code unit |
@@ -141,7 +143,7 @@ The last column is what the recorded engine run measured (PostgreSQL 17.11, `DEC
 | Integer division | Refused: `Div` and `Mod` run locally. | `difference-integer-division` | agreed, boundary at the refusal |
 | Float summation order | Declared: a float `Sum` or `Mean` may add in the engine's order. | `difference-float-summation-order` | agreed |
 | Decimal scale on division | Refused: `Div` runs locally. Computed: an exact quotient is `numeric` `div` and `mod` over its operands scaled to integers, rounded once by the remainder under the named mode, at every scale the reference admits (`DECISIONS.md` D41); no live engine has run it here. | `difference-decimal-scale-on-division`, the `quotient-*` fixtures | agreed over the reference engine; the live leg is Pending |
-| Date truncation | Refused: `DatePart` and `DateDiffDays` run locally. | `difference-date-truncation` | agreed, boundary at the refusal |
+| Date truncation | Refused: `DatePart` and `DateDiffDays` run locally. Computed: `DateTrunc` and an instant's day, as above (`DECISIONS.md` D42). | `difference-date-truncation`, the `date-trunc-*` and `cast-instant-*` fixtures | agreed, boundary at the refusal for `DatePart` |
 | The integer width of a pushed `Sum` | Decoded: the engine answers a `bigint`, and `decodeCell` refuses it past int32 with the reference's own refusal. | `sum-int-overflow` | agreed |
 
 ## The value lookup

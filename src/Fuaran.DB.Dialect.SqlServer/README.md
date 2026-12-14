@@ -74,11 +74,13 @@ form in a computed column, against the reference:
 | `Cast` to `float` from `int` | `CAST(x AS float)` | matches: exact over int32 |
 | `Cast` to `bit` from `int` | `CAST(x AS bit)` | matches: any non-zero integer is 1, as the reference reads it as true |
 | `Cast` to `int` from `bit` | `CAST(x AS int)` | matches: 1 and 0 |
-| `Cast` to `nvarchar`, `decimal`, `date`, `datetime2` | refused | T-SQL formats a number, a bit and a date as text by its own rules, takes the declared scale of `decimal(38, 10)`, and parses a string by the session's language settings |
+| `Cast` to `date` from `datetime2` | `CAST(x AS date)` | matches: the instant's UTC calendar day, as the reference reads it (`DECISIONS.md` D42) |
+| `Cast` to `nvarchar`, `decimal`, `datetime2` | refused | T-SQL formats a number, a bit and a date as text by its own rules, takes the declared scale of `decimal(38, 10)`, and parses a string by the session's language settings |
+| `DateTrunc` to a year, a quarter, a month or a day | a `CASE` over the bound unit: `DATEFROMPARTS` from the operand's `YEAR` and `MONTH`, and the day by `CAST(x AS date)`; never `DATETRUNC`, which needs SQL Server 2022 and takes its unit as a keyword | matches over a date and over an instant (`DECISIONS.md` D42); a week stays local, as in every dialect, because the planner does not admit it |
 | `Not`, `IsNull`, `InList`, a comparison | a condition read as a value, `(CASE WHEN c THEN CAST(1 AS bit) WHEN NOT c THEN CAST(0 AS bit) END)` | matches, keeping the third value |
 | `Abs`, `Round`, `Floor`, `Ceil`, `Trim`, `Sqrt`, `+`, `-`, `*` | as in a predicate, above | matches, with the refusals below unchanged |
 
-The provider admits only those three cast pairs, a cast to the operand's own type and a cast of a null;
+The provider admits only those four cast pairs, a cast to the operand's own type and a cast of a null;
 the dialect's `Cast` refusals name the rest, should the provider's subset widen.
 
 ### A join to a grouped operand
@@ -136,7 +138,7 @@ evaluator. The conformance kit has a fixture reaching each one.
 | `CumulMax`, `CumulMin` over a `float`, a string, a `bit` or a `datetime2` | not measured |
 | `RollingMean` | the reference averages a trailing frame in floating point, summed in its own order; not measured |
 
-`Lower`, `Upper`, `Length`, `Median`, `StdDev`, `First`, `Last`, every cast but the three it admits, the
+`Lower`, `Upper`, `Length`, `Median`, `StdDev`, `First`, `Last`, every cast but the four it admits, the
 exact roundings and the empty list are also outside the provider's own declared subset, which refuses them
 first.
 
@@ -149,7 +151,7 @@ first.
 | Integer division | Refused: `Div` and `Mod` run locally. | `difference-integer-division` |
 | Float summation order | Declared: a float `Sum` or `Mean` may add in the engine's order; the kit accepts the reference's answer under any order of the source rows. | `difference-float-summation-order` |
 | Decimal scale on division | Refused: `Div`, `Quotient` and `Rounded` run locally, under every rounding mode (`DECISIONS.md` D41). | `difference-decimal-scale-on-division` |
-| Date truncation | Refused: `DatePart` and `DateDiffDays` run locally. | `difference-date-truncation` |
+| Date truncation | Refused: `DatePart` and `DateDiffDays` run locally. Computed: `DateTrunc` and an instant's day, as above (`DECISIONS.md` D42). | `difference-date-truncation`, the `date-trunc-*` and `cast-instant-*` fixtures |
 | The integer width of a pushed `Sum` | Decoded: a `Sum` over `int` is widened to `bigint` in the engine and refused past int32 by `decodeCell`, with the reference's own refusal. | `sum-int-overflow` |
 
 ## The value lookup

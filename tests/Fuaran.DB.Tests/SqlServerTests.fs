@@ -505,6 +505,20 @@ let tests =
               Expect.stringContains text "OFFSET @p1 ROWS FETCH NEXT (SELECT CASE WHEN @p0 > 0" "offset and fetch"
               Expect.stringContains text "WHERE @p0 > 0 ORDER BY" "no rows when the count is zero"
 
+          testCase "an instant's day is a cast to date, and a truncation a branch per unit from DATEFROMPARTS (D42)"
+          <| fun _ ->
+              Expect.stringContains (textOf SqlServer.dialect "cast-instant-to-day") "CAST([c3] AS date)" "the day"
+              let text = textOf SqlServer.dialect "date-trunc-of-day"
+              Expect.stringContains text "(CASE UNICODE(@p3) WHEN 121 THEN DATEFROMPARTS(YEAR([c2]), 1, 1)" "the year"
+
+              Expect.stringContains
+                  text
+                  "WHEN 113 THEN DATEFROMPARTS(YEAR([c2]), (MONTH([c2]) - 1) / 3 * 3 + 1, 1)"
+                  "the quarter"
+
+              Expect.isFalse (text.Contains "DATETRUNC") "no DATETRUNC, which needs SQL Server 2022"
+              Expect.isFalse (text.Contains "WHEN 119") "no week: the planner keeps it local"
+
           testCase "an int sum is widened to bigint, a mean is a float, a bit minimum goes through tinyint"
           <| fun _ ->
               let text = textOf SqlServer.dialect "group-by-channel"

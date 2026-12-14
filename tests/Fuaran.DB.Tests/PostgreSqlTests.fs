@@ -449,6 +449,15 @@ let tests =
               Expect.equal (PostgreSql.marker 3) "$4" "ordinal three"
               Expect.stringContains (text "project-bracket") "\"ORD_NOTE]X\"" "the physical identifier"
 
+          testCase "an instant's day is a cast to date, and a truncation date_trunc over a zoneless timestamp (D42)"
+          <| fun _ ->
+              Expect.stringContains (text "cast-instant-to-day") "CAST(\"c3\" AS date)" "the day"
+
+              Expect.stringContains
+                  (text "date-trunc-of-day")
+                  "CAST(date_trunc(($4 COLLATE \"C\"), CAST(\"c2\" AS timestamp)) AS date)"
+                  "the truncation reads no session time zone"
+
           testCase
               "a table stated in a schema is \"schema\".\"name\", each part escaped, and a dot is never split (D25)"
           <| fun _ ->
