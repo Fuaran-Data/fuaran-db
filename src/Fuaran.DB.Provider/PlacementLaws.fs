@@ -520,7 +520,9 @@ module PlacementLaws =
     /// whole table.
     [<RequireQualifiedAccess>]
     type CutVerdict =
-        /// Nothing was cut, and the answer is the reference's (as a bag), or both refused.
+        /// Nothing was cut, and the answer is the reference's (as a bag), or both refused. Where the split's
+        /// boundary is a closing limit no sort ordered, which may keep any `n` rows (D36), the answer is as
+        /// many rows as the reference answers, each one the whole read keeps before that limit.
         | Agreed
         /// The rows were cut and the answer read from the first `MaxRows`: as many rows as the reference
         /// answers, up to `MaxRows`, each one a row the whole read keeps before its closing limit.
@@ -554,6 +556,37 @@ module PlacementLaws =
              | true, n -> n
              | _ -> 0))
 
+    /// Every row of `answered`, as many times as it appears there, is a row of `kept`: a sub-bag.
+    let private within (answered: Table) (kept: Table) =
+        let kept = bagOf kept
+
+        bagOf answered
+        |> Map.forall (fun row n -> Map.tryFind row kept |> Option.exists (fun m -> n <= m))
+
+    /// The rows the whole read (`c`) keeps before its closing limit, the first limit left after the
+    /// split: the reference over the planned pipeline with that limit taken out, or `whole` when no limit
+    /// is left.
+    let private keptBeforeClosingLimit (c: PlacementCase) (lowered: Lowered) (whole: Result<Table, EvalError>) =
+        let closing =
+            lowered.Suffix
+            |> List.tryFindIndex (fun t ->
+                match t with
+                | Limit _ -> true
+                | _ -> false)
+
+        match closing with
+        | None -> whole
+        | Some i ->
+            let at = lowered.Split.Lowered + i
+
+            reference
+                { c with
+                    Pipeline =
+                        lowered.Split.Plan.Planned
+                        |> List.indexed
+                        |> List.filter (fun (j, _) -> j <> at)
+                        |> List.map snd }
+
     /// The law over one read (`c`, its tables whole), its lowering, how many rows its statement returned,
     /// and what `FoldSplit.answer` made of them: the read agrees with the reference over the whole table,
     /// is trimmed to the cap with every row one the whole read keeps, or is refused by name, and is
@@ -579,7 +612,20 @@ module PlacementLaws =
         | Error(Unanswered.Evaluation e), _ ->
             CutVerdict.Broken(sprintf "the suffix refused %A; the reference answered %s" e (shown whole))
         | Ok a, Ok w when a.TrimmedAt.IsNone ->
-            if a.Table.Schema = w.Schema && bagOf a.Table = bagOf w then
+            let sameSchema = a.Table.Schema = w.Schema
+
+            // A closing limit no sort ordered (the split's boundary) keeps whichever rows the engine
+            // returned first, so it may keep any `n` of them (D36): the answer need only be as many
+            // rows as the reference's, each one the whole read keeps before that limit.
+            let unorderedKeeps () =
+                match lowered.Split.Boundary with
+                | Some(Refusal.UnorderedLimit _) ->
+                    sameSchema
+                    && Table.rowCount a.Table = Table.rowCount w
+                    && keptBeforeClosingLimit c lowered whole |> Result.exists (within a.Table)
+                | _ -> false
+
+            if (sameSchema && bagOf a.Table = bagOf w) || unorderedKeeps () then
                 CutVerdict.Agreed
             else
                 CutVerdict.Broken(
@@ -590,36 +636,13 @@ module PlacementLaws =
                 )
         | Ok a, Ok w ->
             let cap = a.TrimmedAt.Value
-
-            let closing =
-                lowered.Suffix
-                |> List.tryFindIndex (fun t ->
-                    match t with
-                    | Limit _ -> true
-                    | _ -> false)
-
-            let unlimited =
-                match closing with
-                | None -> Ok w
-                | Some i ->
-                    let at = lowered.Split.Lowered + i
-
-                    reference
-                        { c with
-                            Pipeline =
-                                lowered.Split.Plan.Planned
-                                |> List.indexed
-                                |> List.filter (fun (j, _) -> j <> at)
-                                |> List.map snd }
+            let unlimited = keptBeforeClosingLimit c lowered whole
 
             match unlimited with
             | Ok u when
                 a.Table.Schema = w.Schema
                 && Table.rowCount a.Table = min (Table.rowCount w) cap
-                && (let kept = bagOf u in
-
-                    bagOf a.Table
-                    |> Map.forall (fun row n -> Map.tryFind row kept |> Option.exists (fun m -> n <= m)))
+                && within a.Table u
                 ->
                 CutVerdict.Trimmed
             | _ ->

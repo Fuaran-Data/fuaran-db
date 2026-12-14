@@ -410,7 +410,11 @@ Breaking in the `0.9.0` draft slot. D27.1 is amended in place.
    The kit's capped reads (`Fixtures.capped` under `Fixtures.cappedModel`, run by `Kit.runCapped`, neither in
    `Fixtures.all` nor emitted) take the law against the in-memory interpreter, in-process DuckDB, and the SQL Server
    and PostgreSQL legs when armed (Pending at this decision). The differential fuzzer moves each case above a cap of
-   two or three rows and accepts the law's verdicts, never a wrong table.
+   two or three rows and accepts the law's verdicts, never a wrong table. *Amended 2026-12-14:* when nothing was
+   cut and the split's boundary is a closing limit no sort ordered (`Refusal.UnorderedLimit`), the law takes the
+   same answer as a trim does (as many rows as the reference answers, each one the whole read keeps before that
+   limit) rather than the reference's bag, since that limit may keep any `n` rows; a lowered window ordering the
+   statement's rows made the stricter reading fail on a correct answer.
 5. **On the record.** `StatementRecord.RowCap` records the cap (wire member `rowCap`, written only when present), so
    a `Returned` count above it records the cut; the rows recorded are the rows returned, the sentinel included. A
    refused run is `Failed` with `DB-ROW-CAP-REACHED` (`RunFailure.RowCapReached`). `Session.replay` reads the
