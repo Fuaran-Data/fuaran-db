@@ -23,6 +23,11 @@ version it was emitted by, and the suite fails when a file here is not what the 
   seeded tables, reads the table back in key order, and compares with the reference's answer to the same read
   after the same write.
 
+- `streams/scenario.json` is an append-only table's life (`DECISIONS.md` D40): a store model, each dialect's
+  creation of its table and the codes it reports a key violation by, two appends (the second at a taken key, so it
+  `conflicts` and writes nothing) with each dialect's text, and the two stream reads, each its pipeline with the
+  bindings substituted, each dialect's text and the reference's answer after the first append.
+
 A host in another language seeds the tables, lowers each pipeline through its own provider and dialect,
 runs the statement, finishes the suffix, and compares with `expected`: in order when `ordered` is true, as a
 bag otherwise. An answer that differs is differing as pinned only when it is one a declared pin predicts.

@@ -72,6 +72,10 @@ server infrastructure.
   every value a parameter and no `COLLATE` on a written value. In process there is no ceiling on an append's
   rows or parameters, so `Construct.Append` is never refused. A host runs the `WriteStatement` as a command that
   answers rows affected, never through its read path.
+- **An append-only table's creation and its conflict** (`DECISIONS.md` D40): `CREATE TABLE IF NOT EXISTS "t" (…,
+  PRIMARY KEY (…))`, the key's columns `NOT NULL`. A key violation is reported by the driver's error type
+  `Constraint`, the dialect's one `KeyConflictCodes` entry: on a table it creates, the key is the only constraint an
+  append can break.
 
 ## Every refusal it declares
 
@@ -131,3 +135,6 @@ containers:
 - **Staged shapes, second-schema tables, timestamp unit round-trip, and `NOCASE` collation falsifier:** all agreed.
 - **The write fixtures (kit 0.9.0):** 16 fixtures — the 4 admitted appends (one of 700 rows) written by the engine and
   read back as the reference reads them back, and the 12 refused each by its `DB-WRITE-*` code.
+- **The stream scenario (kit 0.9.0):** the store table created twice, its key read from the catalogue, appended
+  to, appended to again at a taken key as the typed conflict with nothing written, and both stream reads agreeing
+  with the reference.

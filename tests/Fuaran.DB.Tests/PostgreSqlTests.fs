@@ -195,6 +195,59 @@ let pgWriteHost (conn: NpgsqlConnection) : WriteHost =
             with e ->
                 Error(HostFailure.Failed e.Message) }
 
+/// A scenario host over one open connection (Phase 101, DECISIONS.md D40): the read host, the table's
+/// creation and the append run as commands, an engine error read as PostgreSQL's SQLSTATE and its message,
+/// and the key read from the engine's catalogue.
+let pgStreamHost (conn: NpgsqlConnection) : StreamHost =
+    let engineError (e: exn) : EngineError =
+        match e with
+        | :? PostgresException as p ->
+            { Code = p.SqlState
+              Message = p.MessageText }
+        | e -> { Code = ""; Message = e.Message }
+
+    { Host = pgHost conn
+      Drop =
+        fun table ->
+            try
+                nonQuery conn (PostgreSql.dropTable table)
+                Ok()
+            with e ->
+                Error e.Message
+      Create =
+        fun c ->
+            try
+                nonQuery conn c.Text
+                Ok()
+            with e ->
+                Error(engineError e)
+      Append =
+        fun w ->
+            try
+                use cmd = new NpgsqlCommand(w.Text, conn)
+                cmd.CommandTimeout <- defaultArg w.TimeoutSeconds 30
+
+                for p in w.Parameters do
+                    addParameter cmd p.Type p.Value
+
+                Ok(cmd.ExecuteNonQuery())
+            with e ->
+                Error(engineError e)
+      Key =
+        fun table ->
+            try
+                use cmd = new NpgsqlCommand(SqlServerTests.primaryKeyQuery "$1", conn)
+                addParameter cmd StringType (Str table)
+                use r = cmd.ExecuteReader()
+                let key = ResizeArray<string>()
+
+                while r.Read() do
+                    key.Add(r.GetString 0)
+
+                Ok(List.ofSeq key)
+            with e ->
+                Error e.Message }
+
 /// The engine's version and the database's collation and its provider.
 let describeEngine (conn: NpgsqlConnection) : string * string =
     use cmd =
@@ -834,6 +887,22 @@ let tests =
                              | AppendVerdict.Agreed
                              | AppendVerdict.RefusedAsExpected _
                              | AppendVerdict.DialectRefused _ -> ()
+
+                     // An append-only table's life (Phase 101, DECISIONS.md D40): created twice, its key read
+                     // from the engine's catalogue, appended to, appended to again at a taken key as a typed
+                     // conflict that writes nothing, and both stream reads answered as the reference answers them.
+                     testCase
+                         "the stream scenario against the configured PostgreSQL: create, key, append, conflict and both reads"
+                     <| fun _ ->
+                         let steps =
+                             withDatabase "fuaran_db_stream_" false connectionString (fun conn ->
+                                 StreamFixtures.run PostgreSql.dialect (pgStreamHost conn))
+
+                         for name, verdict in steps do
+                             printfn "stream scenario (postgresql, engine): %s %A" name verdict
+                             Expect.isOk verdict name
+
+                         Expect.equal (List.length steps) 6 "every step ran"
 
                      // A timestamp keeps its unit through the engine: a column created at each unit reports
                      // that unit back, and an instant bound at it reads back whole.

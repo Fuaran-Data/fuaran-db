@@ -349,7 +349,7 @@ module AppendFixtures =
         Canonical.write Rendering.CrossHost (JObj(("kit", JStr Kit.version) :: fields))
 
     /// A cell in the expression codec's own spelling of a literal's cell.
-    let private cellJson (c: Cell) : JVal =
+    let internal cellJson (c: Cell) : JVal =
         match DataFrameCodec.encodeExpr (Lit c) with
         | JObj fs ->
             fs

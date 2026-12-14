@@ -378,6 +378,9 @@ type WriteRefusal =
     /// The dialect does not lower this construct of the append, with the dialect's reason: a parameter
     /// of a type its engine cannot hold exactly, or an append past its engine's ceiling.
     | DialectRefuses of construct: Construct * reason: string
+    /// The dialect does not create this append-only table, with the dialect's reason (DECISIONS.md D40):
+    /// a column no engine type holds exactly, or a key past its engine's ceiling.
+    | CreateRefused of table: string * reason: string
 
 /// Reading a write refusal.
 [<RequireQualifiedAccess>]
@@ -386,13 +389,53 @@ module WriteRefusal =
     /// The refusal's code, stable, and what a host matches on.
     let code (r: WriteRefusal) : string =
         match r with
-        | WriteRefusal.DialectRefuses _ -> "DB-WRITE-DIALECT-REFUSES"
+        | WriteRefusal.DialectRefuses _
+        | WriteRefusal.CreateRefused _ -> "DB-WRITE-DIALECT-REFUSES"
 
     /// The refusal as one sentence.
     let describe (r: WriteRefusal) : string =
         match r with
         | WriteRefusal.DialectRefuses(construct, reason) ->
             sprintf "the dialect does not lower %s: %s" (Refusal.describeConstruct construct) reason
+        | WriteRefusal.CreateRefused(table, reason) -> sprintf "the dialect does not create table '%s': %s" table reason
+
+/// A failed statement as a host's driver reports it (DECISIONS.md D40): the engine's own code for the
+/// failure, as text (a SQLSTATE, an error number, an error class), and its message. The host reads both
+/// off its driver's error; no package of this library references a driver.
+type EngineError =
+    {
+        /// The engine's code: PostgreSQL's SQLSTATE, SQL Server's error number, DuckDB's error type.
+        Code: string
+        /// The engine's message, for the record.
+        Message: string
+    }
+
+/// Why a write statement wrote nothing (DECISIONS.md D40): a key violation, which is a value of its own,
+/// or any other failure, as the engine reported it. Closed.
+[<RequireQualifiedAccess>]
+type WriteFailure =
+    /// The append named a key the table already holds. The statement is one `INSERT`, so nothing of it
+    /// was written. `code` is the engine's code that said so.
+    | Conflict of table: string * code: string
+    /// Any other failure: the engine's error as the host's driver reported it.
+    | Failed of EngineError
+
+/// Reading a write failure.
+[<RequireQualifiedAccess>]
+module WriteFailure =
+
+    /// The failure's code, stable, and what a host matches on.
+    let code (f: WriteFailure) : string =
+        match f with
+        | WriteFailure.Conflict _ -> "DB-WRITE-CONFLICT"
+        | WriteFailure.Failed _ -> "DB-WRITE-FAILED"
+
+    /// The failure as one sentence.
+    let describe (f: WriteFailure) : string =
+        match f with
+        | WriteFailure.Conflict(table, code) ->
+            sprintf "the append names a key table '%s' already holds (engine code %s), and wrote nothing" table code
+        | WriteFailure.Failed e -> sprintf "the engine failed the write (code %s): %s" e.Code e.Message
 
 /// Why an admitted read gives no answer over a statement whose rows were cut at the admitted `MaxRows`
 /// (DECISIONS.md D36). The statement asked for one row more than the cap and got it, so the rows it

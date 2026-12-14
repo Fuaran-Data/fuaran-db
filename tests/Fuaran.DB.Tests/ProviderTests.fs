@@ -2920,6 +2920,202 @@ module private RowCap =
           Bindings = Bindings.none
           Tables = Map.ofList [ "events", table ] }
 
+// ---- an append-only table's creation, the typed conflict, and the stream reads (Phase 101, D40) ----
+
+let private created (dialect: Dialect) : CreateStatement =
+    match StreamFixtures.create dialect with
+    | Ok c -> c
+    | Error e -> failtestf "%s: %s" dialect.Name e
+
+let private readOf (dialect: Dialect) (id: string) : Lowered =
+    let _, pipeline, bindings =
+        StreamFixtures.reads |> List.find (fun (i, _, _) -> i = id)
+
+    match StreamFixtures.lowerRead dialect pipeline bindings with
+    | Ok l -> l
+    | Error e -> failtestf "%s %s: %s" dialect.Name id e
+
+let private conflictStatement (dialect: Dialect) : WriteStatement =
+    match StreamFixtures.lowerAppend dialect StreamFixtures.conflicting with
+    | Ok w -> w
+    | Error e -> failtestf "%s: %s" dialect.Name e
+
+[<Tests>]
+let streamTests =
+    testList
+        "an append-only table's creation, the typed conflict, and the stream reads"
+        [ testCase "the creation names every column in model order, the key's columns NOT NULL, and the key"
+          <| fun _ ->
+              let c = created d
+
+              Expect.equal
+                  c.Text
+                  "CREATE TABLE IF NOT EXISTS \"STORE_EVENTS\" (\"EVT_POSITION\" int NULL, \"EVT_STREAM\" string NOT NULL, \"EVT_SEQUENCE\" int NOT NULL, \"EVT_KIND\" string NULL, \"EVT_PAYLOAD\" string NULL, PRIMARY KEY (\"EVT_STREAM\", \"EVT_SEQUENCE\"))"
+                  "the reference's text"
+
+              Expect.equal c.Form.Table "STORE_EVENTS" "the physical table"
+              Expect.equal c.Form.Key [ "EVT_STREAM"; "EVT_SEQUENCE" ] "the key, in key order"
+
+              Expect.equal
+                  (c.Form.Columns |> List.filter _.InKey |> List.map _.Name)
+                  [ "EVT_STREAM"; "EVT_SEQUENCE" ]
+                  "the key's columns"
+
+          testCase "each engine's creation is idempotent where the engine allows it, and names the key"
+          <| fun _ ->
+              Expect.equal
+                  (created PostgreSql.dialect).Text
+                  "CREATE TABLE IF NOT EXISTS \"STORE_EVENTS\" (\"EVT_POSITION\" integer NULL, \"EVT_STREAM\" text NOT NULL, \"EVT_SEQUENCE\" integer NOT NULL, \"EVT_KIND\" text NULL, \"EVT_PAYLOAD\" text NULL, PRIMARY KEY (\"EVT_STREAM\", \"EVT_SEQUENCE\"))"
+                  "postgresql"
+
+              Expect.equal
+                  (created DuckDb.dialect).Text
+                  "CREATE TABLE IF NOT EXISTS \"STORE_EVENTS\" (\"EVT_POSITION\" INTEGER NULL, \"EVT_STREAM\" VARCHAR NOT NULL, \"EVT_SEQUENCE\" INTEGER NOT NULL, \"EVT_KIND\" VARCHAR NULL, \"EVT_PAYLOAD\" VARCHAR NULL, PRIMARY KEY (\"EVT_STREAM\", \"EVT_SEQUENCE\"))"
+                  "duckdb"
+
+              Expect.equal
+                  (created SqlServer.dialect).Text
+                  "IF OBJECT_ID(N'[STORE_EVENTS]', N'U') IS NULL CREATE TABLE [STORE_EVENTS] ([EVT_POSITION] int NULL, [EVT_STREAM] nvarchar(256) COLLATE Latin1_General_100_BIN2 NOT NULL, [EVT_SEQUENCE] int NOT NULL, [EVT_KIND] nvarchar(max) COLLATE Latin1_General_100_BIN2 NULL, [EVT_PAYLOAD] nvarchar(max) COLLATE Latin1_General_100_BIN2 NULL, PRIMARY KEY ([EVT_STREAM], [EVT_SEQUENCE]))"
+                  "sqlserver: no IF NOT EXISTS, so OBJECT_ID guards it"
+
+          testCase "a table stated in a schema is created under its two-part name"
+          <| fun _ ->
+              match
+                  SchemaTables.state
+                      [ { Physical = "STORE_EVENTS"
+                          Schema = "store"
+                          Name = "events" } ]
+                      SqlServer.dialect
+              with
+              | Error e -> failtest e
+              | Ok stated ->
+                  Expect.stringStarts
+                      (created stated).Text
+                      "IF OBJECT_ID(N'[store].[events]', N'U') IS NULL CREATE TABLE [store].[events] ("
+                      "two parts, in the guard and in the creation"
+
+          testCase "only a table the model marks append-only under a key is created"
+          <| fun _ ->
+              let refusal table =
+                  match Append.table AppendFixtures.model table with
+                  | Ok _ -> failtestf "%s was admitted" table
+                  | Error r -> Append.code r
+
+              Expect.equal (refusal "accounts") "DB-WRITE-NOT-APPEND-ONLY" "not marked"
+              Expect.equal (refusal "drafts") "DB-WRITE-UNKEYED" "marked with no key"
+              Expect.equal (refusal "returns") "DB-WRITE-TABLE-UNKNOWN" "not held"
+
+          testCase "SQL Server refuses by name a key column no engine type holds, and a key past 900 bytes"
+          <| fun _ ->
+              let form (key: (string * ColumnType) list) : CreateForm =
+                  { Table = "T"
+                    Columns = key |> List.map (fun (n, t) -> { Name = n; Type = t; InKey = true })
+                    Key = key |> List.map fst }
+
+              match SqlServer.renderCreate "[T]" (form [ "at", TimestampType TimeUnit.Nanoseconds ]) with
+              | Error why -> Expect.stringContains why "'at'" "names the column"
+              | Ok text -> failtestf "created: %s" text
+
+              match SqlServer.renderCreate "[T]" (form [ "a", StringType; "b", StringType ]) with
+              | Error why -> Expect.stringContains why "900" "names the limit"
+              | Ok text -> failtestf "created: %s" text
+
+              Expect.isOk (SqlServer.renderCreate "[T]" (form [ "a", StringType; "n", IntType ])) "a string and an int"
+
+          testCase "an engine error carrying the dialect's key code is a conflict; any other is the engine's failure"
+          <| fun _ ->
+              for dialect, code in
+                  [ PostgreSql.dialect, "23505"
+                    SqlServer.dialect, "2627"
+                    SqlServer.dialect, "2601"
+                    DuckDb.dialect, "Constraint" ] do
+                  let w = conflictStatement dialect
+
+                  match Write.classify dialect w { Code = code; Message = "duplicate" } with
+                  | WriteFailure.Conflict(table, c) ->
+                      Expect.equal (table, c) ("STORE_EVENTS", code) dialect.Name
+                      Expect.equal (WriteFailure.code (WriteFailure.Conflict(table, c))) "DB-WRITE-CONFLICT" "code"
+                  | other -> failtestf "%s %s: %A" dialect.Name code other
+
+              let other =
+                  { Code = "08006"
+                    Message = "connection lost" }
+
+              match Write.classify PostgreSql.dialect (conflictStatement PostgreSql.dialect) other with
+              | WriteFailure.Failed e as f ->
+                  Expect.equal e other "the engine's error, as it is"
+                  Expect.equal (WriteFailure.code f) "DB-WRITE-FAILED" "code"
+              | f -> failtestf "%A" f
+
+              Expect.isEmpty ReferenceDialect.dialect.KeyConflictCodes "the reference keeps no key"
+
+          testCase "Write.run answers the rows written, or the executor's error classified"
+          <| fun _ ->
+              let w = conflictStatement SqlServer.dialect
+
+              Expect.equal (Write.run SqlServer.dialect (fun _ -> Ok 2) w) (Ok 2) "written"
+
+              Expect.equal
+                  (Write.run SqlServer.dialect (fun _ -> Error { Code = "2627"; Message = "PK" }) w)
+                  (Error(WriteFailure.Conflict("STORE_EVENTS", "2627")))
+                  "a conflict"
+
+          testCase "both stream reads lower whole: one statement, nothing left after it, no row cap"
+          <| fun _ ->
+              for dialect in [ d; PostgreSql.dialect; SqlServer.dialect; DuckDb.dialect ] do
+                  for id, _, _ in StreamFixtures.reads do
+                      let l = readOf dialect id
+                      Expect.isEmpty l.Suffix (sprintf "%s %s: nothing left" dialect.Name id)
+                      Expect.isNone l.Statement.RowCap (sprintf "%s %s: no cap" dialect.Name id)
+
+          testCase "a stream's range reads as a filter on the stream and its sequence, ordered and limited"
+          <| fun _ ->
+              let l = readOf PostgreSql.dialect "stream-range"
+
+              Expect.equal
+                  l.Statement.Text
+                  "SELECT \"c1\", \"c2\", \"c3\", \"c4\", \"c5\" FROM (SELECT \"c1\", \"c2\", \"c3\", \"c4\", \"c5\" FROM (SELECT \"EVT_POSITION\" AS \"c1\", (\"EVT_STREAM\" COLLATE \"C\") AS \"c2\", \"EVT_SEQUENCE\" AS \"c3\", (\"EVT_KIND\" COLLATE \"C\") AS \"c4\", (\"EVT_PAYLOAD\" COLLATE \"C\") AS \"c5\" FROM \"STORE_EVENTS\") AS \"t2\" WHERE ((\"c2\" = ($1 COLLATE \"C\")) AND ((\"c3\" >= $2) AND (\"c3\" <= $3)))) AS \"t1\" ORDER BY \"c3\" ASC NULLS LAST LIMIT $4 OFFSET $5"
+                  "postgresql"
+
+              Expect.equal
+                  (l.Statement.Parameters |> List.map _.Value)
+                  [ Str "a"; Int 2; Int 3; Int 100; Int 0 ]
+                  "every value a parameter"
+
+              Expect.equal
+                  (readOf SqlServer.dialect "stream-range").Statement.Text
+                  "SELECT [c1], [c2], [c3], [c4], [c5] FROM (SELECT [c1], [c2], [c3], [c4], [c5] FROM (SELECT [EVT_POSITION] AS [c1], [EVT_STREAM] AS [c2], [EVT_SEQUENCE] AS [c3], [EVT_KIND] AS [c4], [EVT_PAYLOAD] AS [c5] FROM [STORE_EVENTS]) AS [t2] WHERE (([c2] = @p0) AND (([c3] >= @p1) AND ([c3] <= @p2)))) AS [t1] WHERE @p3 > 0 ORDER BY CASE WHEN [c3] IS NULL THEN 1 ELSE 0 END, [c3] ASC OFFSET @p4 ROWS FETCH NEXT (SELECT CASE WHEN @p3 > 0 THEN @p3 ELSE 1 END) ROWS ONLY"
+                  "sqlserver"
+
+          testCase "rows across streams after a position read as a filter on the position, ordered and limited"
+          <| fun _ ->
+              let l = readOf PostgreSql.dialect "feed-after"
+
+              Expect.equal
+                  l.Statement.Text
+                  "SELECT \"c1\", \"c2\", \"c3\", \"c4\", \"c5\" FROM (SELECT \"c1\", \"c2\", \"c3\", \"c4\", \"c5\" FROM (SELECT \"EVT_POSITION\" AS \"c1\", (\"EVT_STREAM\" COLLATE \"C\") AS \"c2\", \"EVT_SEQUENCE\" AS \"c3\", (\"EVT_KIND\" COLLATE \"C\") AS \"c4\", (\"EVT_PAYLOAD\" COLLATE \"C\") AS \"c5\" FROM \"STORE_EVENTS\") AS \"t2\" WHERE (\"c1\" > $1)) AS \"t1\" ORDER BY \"c1\" ASC NULLS LAST LIMIT $2 OFFSET $3"
+                  "postgresql"
+
+              Expect.equal
+                  (readOf SqlServer.dialect "feed-after").Statement.Text
+                  "SELECT [c1], [c2], [c3], [c4], [c5] FROM (SELECT [c1], [c2], [c3], [c4], [c5] FROM (SELECT [EVT_POSITION] AS [c1], [EVT_STREAM] AS [c2], [EVT_SEQUENCE] AS [c3], [EVT_KIND] AS [c4], [EVT_PAYLOAD] AS [c5] FROM [STORE_EVENTS]) AS [t2] WHERE ([c1] > @p0)) AS [t1] WHERE @p1 > 0 ORDER BY CASE WHEN [c1] IS NULL THEN 1 ELSE 0 END, [c1] ASC OFFSET @p2 ROWS FETCH NEXT (SELECT CASE WHEN @p1 > 0 THEN @p1 ELSE 1 END) ROWS ONLY"
+                  "sqlserver"
+
+          testCase "the reference answers both reads after the first append"
+          <| fun _ ->
+              let positions id =
+                  let _, p, b = StreamFixtures.reads |> List.find (fun (i, _, _) -> i = id)
+
+                  match StreamFixtures.expected p b with
+                  | Ok t ->
+                      match Table.tryColumn "position" t with
+                      | Some c -> Column.toCells c
+                      | None -> failtest "no position"
+                  | Error e -> failtest e
+
+              Expect.equal (positions "stream-range") [ Int 3; Int 4 ] "stream a, sequences 2 and 3"
+              Expect.equal (positions "feed-after") [ Int 3; Int 4; Int 5 ] "every stream, after position 2" ]
+
 [<Tests>]
 let rowCapTests =
     let table = RowCap.tableOf (RowCap.shuffled 1000)

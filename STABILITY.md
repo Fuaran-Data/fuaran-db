@@ -60,7 +60,7 @@ public feed, names one contract and is never repacked: a change after that point
 - **The codes**: every `DB-*` rule code in `ModelRules.codes`, every policy refusal code in
   `Policy.codes`, every `DB-WIRE-*` code from `ModelWire.code`, every `DB-PROBE-*` code from `Probe.code`,
   `DB-PROJECTION-WITHHELD` from `ModelProjection.code`, every `DB-SESSION-*` code from `SessionOps.code`, `SessionWire.faultCode` and a recorded `Failed` op,
-  every `DB-WRITE-*` code from `Append.code` and `WriteRefusal.code`, `DB-ROW-CAP-REACHED` from `RowCapReached.code`,
+  every `DB-WRITE-*` code from `Append.code`, `WriteRefusal.code` and `WriteFailure.code`, `DB-ROW-CAP-REACHED` from `RowCapReached.code`,
   and the AI surface's tool names and op kinds. A host matches on these; renaming one
   is breaking.
 - **What the check admits.** Making `PipelineCheck.check` or the model rules refuse something they
@@ -76,6 +76,10 @@ public feed, names one contract and is never repacked: a change after that point
   `Append.admit` alone constructs, and gives a `WriteStatement`, a type apart from a read's `Statement`. Adding
   a second write, admitting an append the check refused, or a public entry point that lowers an append the
   check has not admitted, is a change to the posture and needs a decision first.
+- **What is created, and what a conflict is.** `Write.create` creates only a table `Append.table` answers, with
+  the declared key as its primary key (DECISIONS.md D40); creating anything else, or altering or dropping a table,
+  needs a decision first. Each dialect's `KeyConflictCodes` is a contract: a host relies on a key violation
+  reading as `WriteFailure.Conflict` and on nothing else doing so.
 - **What a fingerprint discloses.** A method's kind and its disclosed misses are a contract a host trusts
   a schedule to: calling a method exact that was heuristic, or dropping a disclosed miss, is a change to the
   posture and needs a decision first. Adding a disclosed miss or over-report is a correction and rides.
@@ -102,7 +106,8 @@ public feed, names one contract and is never repacked: a change after that point
 Draft slot opened ahead of tagged `v0.8.0`, for the expression bounds at admission (Phase 98, DECISIONS.md D35) and
 for the one write: an append to a table the model declares append-only under a key (Phase 100, DECISIONS.md D34),
 and for the value lookup a table declares per column (Phase 39, DECISIONS.md D37), and for a statement whose rows
-the row ceiling cut (Phase 103, DECISIONS.md D36).
+the row ceiling cut (Phase 103, DECISIONS.md D36), and for an append-only table's creation, the typed key conflict
+and the stream reads (Phase 101, DECISIONS.md D40).
 
 - **Breaking — `PolicyRefusal` gains `ExpressionTooLarge of site: ExprSite * bound: ExprBound`, and `Policy.codes` gains `"DB-EXPR-BOUND"` (Phase 98, DECISIONS.md D35).** Adding a case to the closed union `PolicyRefusal` breaks exhaustive matches written by consumers. `Policy.admit`, `Policy.admitWith`, `Policy.admitMode`, `Policy.admitWithMode`, `Policy.columns` and `TemplateRegistry.admit` now refuse, fail-closed and before any other walk reads it, every pipeline expression (a filter's predicate, a derive's expression, a definition's body, a fit's or a prediction's terms and offset, a clustering's features; a grouped operand's at the step that joins it) and every row-policy predicate nested more than 64 levels deep or reaching more than 1024 nodes, a shared sub-expression counted per path. They admitted such pipelines before; a pipeline within both ceilings is admitted exactly as before.
 - **Additive — `Fuaran.DB` gains `ExprBound` (`Depth of ceiling | Nodes of ceiling`), `ExprSite` (`Step of int | RowPolicy of table * policy`), the `ExprBounds` module (`maxDepth`, `maxNodes`, `children`, `check`) and `Reads.exprsOf` (Phase 98, DECISIONS.md D35).** `ExprBound` and `ExprSite` are closed unions, closed on purpose: a case added to either is breaking.
@@ -174,6 +179,24 @@ the row ceiling cut (Phase 103, DECISIONS.md D36).
   closed member list. A run refused over a cut result is recorded as `Failed` with `DB-ROW-CAP-REACHED`.
 - **Surface-guard class: breaking**, by the rules above (record fields and closed-union cases); the surface guard runs
   inside a pack of the shared feed and was not run for this change.
+- **Breaking — `Dialect` gains `RenderCreate: string -> CreateForm -> Result<string, string>` and
+  `KeyConflictCodes: string list` (Phase 101, DECISIONS.md D40).** A field added to the record breaks every
+  full-literal construction of a dialect; one built with `{ d with … }` is unaffected. The three shipped dialects
+  and the reference dialect fill both.
+- **Breaking — `WriteRefusal` gains `CreateRefused of table * reason` (Phase 101).** Its code is the existing
+  `DB-WRITE-DIALECT-REFUSES`.
+- **Additive — `Fuaran.DB` gains `AppendTable` and `Append.table` (Phase 101).** `Append.admit` reaches the table,
+  append-only and key checks through it, in the same order and with the same codes.
+- **Additive — `Fuaran.DB.Provider` gains `CreateColumn`, `CreateForm`, `CreateStatement`, `EngineError`, the closed
+  union `WriteFailure` (`Conflict | Failed`) and its module (`code`: `DB-WRITE-CONFLICT`, `DB-WRITE-FAILED`;
+  `describe`), and `Write.create`, `Write.classify` and `Write.run` (Phase 101).** `WriteFailure` is closed on
+  purpose: a case added to it is breaking. The read `Execute` shapes are unchanged.
+- **Additive — each dialect package gains `renderCreate` and `keyConflictCodes`; SQL Server's also
+  `keyCollation`, `keyStringType` and `maxKeyBytes` (Phase 101).** The seeding helper `createTable` is unchanged.
+- **Additive — `Fuaran.DB.Conformance` gains `StreamHost` and `StreamFixtures` (the store model, `streamRead`,
+  `feedRead`, `reads`, `create`, `lowerAppend`, `lowerRead`, `expected`, `run`, `emit`) (Phase 101).**
+- **Corpus (Phase 101).** `conformance/streams/scenario.json` pins every dialect's creation, conflict codes, append
+  texts and stream-read texts; no existing file moves.
 - **No surface change — the warehouse legs (Phase 38, DECISIONS.md D38).** The suite gains three engine legs, armed
   by `FUARAN_DB_SYNAPSE`, `FUARAN_DB_FABRIC` and `FUARAN_DB_REDSHIFT` and Pending without them, that run the kit and
   the write fixtures through the shipped `SqlServer.dialect` and `PostgreSql.dialect` values. No package's surface
