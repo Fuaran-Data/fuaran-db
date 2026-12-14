@@ -36,11 +36,11 @@ type internal Built =
 [<RequireQualifiedAccess>]
 module internal Lowering =
 
-    /// Expression nesting depth ceiling for SQL lowering (DECISIONS.md D27).
-    let maxExprDepth = 64
+    /// Expression nesting depth ceiling for SQL lowering (DECISIONS.md D27): admission's, `ExprBounds.maxDepth`.
+    let maxExprDepth = ExprBounds.maxDepth
 
-    /// Expression AST node ceiling (bounded traversal stops shared-reference DAG bombs before full walk).
-    let maxExprNodes = 1024
+    /// Expression AST node ceiling (DECISIONS.md D27): admission's, `ExprBounds.maxNodes`.
+    let maxExprNodes = ExprBounds.maxNodes
 
     /// Maximum rendered SQL statement size in UTF-8 bytes before placing the fold boundary.
     let maxSqlBytes = 65_536
@@ -91,52 +91,19 @@ module internal Lowering =
 
     // ---- expressions ----
 
-    /// The direct sub-expressions of an expression.
-    let private children (e: ColExpr) : ColExpr list =
-        match e with
-        | Col _
-        | Lit _
-        | Param _
-        | Now _ -> []
-        | Binary(_, a, b)
-        | Quotient(a, b, _) -> [ a; b ]
-        | Not x
-        | IsNull x
-        | Cast(_, x)
-        | Convert(x, _)
-        | Rounded(x, _)
-        | InParam(x, _)
-        | Interpolate(x, _, _, _)
-        | InterpolateParam(x, _, _, _)
-        | InterpolateBound(x, _, _, _, _) -> [ x ]
-        | Arg _ -> []
-        | Coalesce xs
-        | ApplyFn(_, xs)
-        | Call(_, xs) -> xs
-        | Case(cases, els) -> (cases |> List.collect (fun (w, t) -> [ w; t ])) @ [ els ]
-        | InList(x, items) -> x :: items
-
-    /// Bounded traversal checking expression depth and node count before any full AST walk.
-    /// Returns `Error (depth, nodes)` as soon as either ceiling is crossed, stopping shared-DAG bombs in O(maxExprNodes).
+    /// The bounded walk admission runs (`ExprBounds.check`, DECISIONS.md D35), as the lowering's refusal
+    /// detail: the first ceiling crossed, found in at most `maxExprNodes` visits.
     let private checkExprBounds (e: ColExpr) : Result<unit, string> =
-        let count = ref 0
-
-        let rec go (depth: int) (node: ColExpr) : Result<unit, string> =
-            if depth > maxExprDepth then
-                Error(sprintf "expression nesting depth %d exceeds the SQL lowering ceiling (%d)" depth maxExprDepth)
-            else
-                count.Value <- count.Value + 1
-
-                if count.Value > maxExprNodes then
-                    Error(sprintf "expression node count exceeds the SQL lowering ceiling (%d)" maxExprNodes)
-                else
-                    children node
-                    |> List.fold (fun acc child -> acc |> Result.bind (fun () -> go (depth + 1) child)) (Ok())
-
-        go 1 e
+        ExprBounds.check e
+        |> Result.mapError (fun bound ->
+            match bound with
+            | ExprBound.Depth ceiling ->
+                sprintf "expression nesting depth %d exceeds the SQL lowering ceiling (%d)" (ceiling + 1) ceiling
+            | ExprBound.Nodes ceiling -> sprintf "expression node count exceeds the SQL lowering ceiling (%d)" ceiling)
 
     /// Every node of an expression, in preorder.
-    let rec private nodes (e: ColExpr) : ColExpr list = e :: (children e |> List.collect nodes)
+    let rec private nodes (e: ColExpr) : ColExpr list =
+        e :: (ExprBounds.children e |> List.collect nodes)
 
     /// How a cast lowers (DECISIONS.md D15.2).
     [<RequireQualifiedAccess>]
