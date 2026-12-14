@@ -2841,3 +2841,317 @@ let rowCapTests =
               let untrimmed = ReplayVerifier.ofSession "q1" [] None plain |> ok "ofSession plain"
               Expect.equal untrimmed.TrimmedAt None "nothing cut"
               Expect.isFalse ((ReplayVerifier.encode untrimmed).Contains "trimmedAt") "absent when nothing was cut" ]
+
+// ---- Phase 110: the recorder, the codec and the session hold an expression to the bounds first (D44) ----
+
+let private deepPredicate =
+    RulesTests.deepChain RulesTests.deepLevels (Col "channel")
+
+let private bombPredicate = RulesTests.sharedDag 60 (Col "channel")
+
+/// `f` on the small stack, which must raise `ExprBoundsException`.
+let private raisesBound (what: string) (f: unit -> 'a) =
+    try
+        RulesTests.onSmallStack f |> ignore
+        failtestf "%s: answered" what
+    with :? ExprBoundsException ->
+        ()
+
+let private appliedRule (predicate: ColExpr) : PolicyRule =
+    PolicyRule.RowPolicyApplied("orders", "web-only", 1, predicate)
+
+/// A document of the expression `levels` JSON levels deep, built without recursion.
+let private notDoc (levels: int) : JVal =
+    let mutable v = JObj [ "$type", JStr "col"; "name", JStr "channel" ]
+
+    for _ in 1..levels do
+        v <- JObj [ "$type", JStr "not"; "expr", v ]
+
+    v
+
+/// `op`'s document with its member `name` replaced.
+let private withMember (name: string) (value: JVal) (op: SessionOp) : JVal =
+    match SessionWire.encodeOpJson op with
+    | JObj members -> JObj(members |> List.map (fun (k, v) -> if k = name then k, value else k, v))
+    | other -> failtestf "an op is an object, got %A" other
+
+let private badStep (what: string) (r: Result<SessionOp, WireError>) =
+    match r with
+    | Error(WireError.BadExpression(path, detail)) ->
+        Expect.stringContains detail "expression bounds" (sprintf "%s: names the bounds" what)
+        Expect.isNotEmpty path (sprintf "%s: names where" what)
+    | Error other -> failtestf "%s: refused another way: %s" what (ModelWire.describe other)
+    | Ok _ -> failtestf "%s: decoded" what
+
+[<Tests>]
+let sessionBoundTests =
+    testList
+        "session expression bounds (D44)"
+        [ testCase
+              "Recording.redactExpr, redact and redactRules withhold an expression past the bounds whole, on a small stack"
+          <| fun _ ->
+              for what, e in [ "100000 levels", deepPredicate; "a shared DAG of 2^60 paths", bombPredicate ] do
+                  let redacted, n = RulesTests.onSmallStack (fun () -> Recording.redactExpr e)
+                  Expect.equal redacted (Param "withheld:1") (what + ": redactExpr: one slot")
+                  Expect.equal n 1 (what + ": redactExpr: counted once")
+
+                  let steps, count =
+                      RulesTests.onSmallStack (fun () ->
+                          Recording.redact [ Filter e; Derive("x", Lit(Int 1)); Derive("y", e) ])
+
+                  Expect.equal
+                      steps
+                      [ Filter(Param "withheld:1")
+                        Derive("x", Param "withheld:2")
+                        Derive("y", Param "withheld:3") ]
+                      (what + ": redact: each in its place")
+
+                  Expect.equal count 3 (what + ": redact: counted")
+
+                  let rules, after =
+                      RulesTests.onSmallStack (fun () -> Recording.redactRules 5 [ appliedRule e ])
+
+                  Expect.equal rules [ appliedRule (Param "withheld:6") ] (what + ": redactRules: continues the count")
+
+                  Expect.equal after 6 (what + ": redactRules: counted")
+
+          testCase "an expression at the ceiling is redacted as before, literal by literal"
+          <| fun _ ->
+              let e =
+                  RulesTests.deepChain (ExprBounds.maxDepth - 2) (Binary(Eq, Col "channel", Lit(Str "web")))
+
+              let redacted, n = Recording.redactExpr e
+              Expect.equal n 1 "one literal"
+              Expect.equal (ExprBounds.check redacted) (Ok()) "still within the bounds"
+              Expect.isFalse (sprintf "%A" redacted |> fun text -> text.Contains "web") "the literal is gone"
+
+          testCase
+              "Recording.reads raises ExprBoundsException for an applied predicate past the bounds, on a small stack"
+          <| fun _ ->
+              for what, e in [ "100000 levels", deepPredicate; "a shared DAG of 2^60 paths", bombPredicate ] do
+                  raisesBound what (fun () -> Recording.reads Sample.model [ appliedRule e ])
+
+              Expect.equal
+                  (Recording.reads Sample.model [ appliedRule (Binary(Eq, Col "channel", Lit(Str "web"))) ])
+                  [ "public" ]
+                  "within the bounds it reads the column's classification"
+
+          testCase
+              "a request refused for its size is recorded with the expression withheld whole, and the record reads back"
+          <| fun _ ->
+              let now = clock ()
+
+              let s0 =
+                  Session.start
+                      actor
+                      (modelWith [ "public" ] "public")
+                      ReferenceDialect.dialect
+                      "1.0"
+                      "session-1"
+                      "a-secret-the-host-keeps"
+                      (now ())
+                  |> ok "start"
+
+              for what, e, expected in
+                  [ "100000 levels", deepPredicate, ExprBound.Depth ExprBounds.maxDepth
+                    "a shared DAG of 2^60 paths", bombPredicate, ExprBound.Nodes ExprBounds.maxNodes ] do
+                  let session, verdict =
+                      RulesTests.onSmallStack (fun () ->
+                          s0
+                          |> Session.request "q-big" analyst "orders" [ Filter e ] (now ())
+                          |> ok "request")
+
+                  match verdict with
+                  | Error(PolicyRefusal.ExpressionTooLarge(ExprSite.Step 1, bound)) ->
+                      Expect.equal bound expected (what + ": the ceiling")
+                  | other -> failtestf "%s: expected the size refusal, got %A" what (other |> Result.map ignore)
+
+                  match opsOf session |> List.rev |> List.take 2 |> List.rev with
+                  | [ SessionOp.Received("q-big", "orders", [ Filter(Param "withheld:1") ], 1, [], _)
+                      SessionOp.Refused("q-big", "analyst", "DB-EXPR-BOUND") ] -> ()
+                  | other -> failtestf "%s: unexpected records %A" what other
+
+                  let text = RulesTests.onSmallStack (fun () -> SessionWire.write session.Records)
+
+                  match RulesTests.onSmallStack (fun () -> SessionWire.read None text) with
+                  | Ok(records, _) -> Expect.equal records session.Records (what + ": reads back the same")
+                  | Error f -> failtestf "%s: %s" what (SessionWire.describeFault f)
+
+          testCase
+              "every encoder raises ExprBoundsException for a recorded expression past the bounds, on a small stack"
+          <| fun _ ->
+              let encoders: (string * (SessionOp -> unit)) list =
+                  [ "encodeOpJson", SessionWire.encodeOpJson >> ignore
+                    "encodeOp", SessionWire.encodeOp >> ignore
+                    "streamWitness.Encode", SessionWire.streamWitness.Encode >> ignore ]
+
+              for what, e in [ "100000 levels", deepPredicate; "a shared DAG of 2^60 paths", bombPredicate ] do
+                  let received = SessionOp.Received("q", "orders", [ Filter e ], 0, [], "t")
+                  let admitted = SessionOp.Admitted("q", "analyst", [], [ appliedRule e ], [], 0, [])
+                  let lowered = SessionOp.Lowered("q", 0, [ Derive("x", e) ], 0, None)
+
+                  let operand: OperandRecord =
+                      { Name = "o"
+                        Table = "orders"
+                        Pipeline = [ Filter e ]
+                        Redacted = 0 }
+
+                  let withOperand = SessionOp.Received("q", "orders", [], 0, [ operand ], "t")
+
+                  for opName, op in
+                      [ "received", received
+                        "admitted: a row policy's predicate", admitted
+                        "lowered: the suffix", lowered
+                        "received: an operand", withOperand ] do
+                      for coder, encode in encoders do
+                          raisesBound (sprintf "%s, %s, %s" what opName coder) (fun () -> encode op)
+
+          testCase "a recorded step or predicate past the bounds is a typed wire error at every decode entry"
+          <| fun _ ->
+              let received = SessionOp.Received("q", "orders", [], 0, [], "t")
+              let lowered = SessionOp.Lowered("q", 0, [], 0, None)
+
+              let admitted =
+                  SessionOp.Admitted("q", "analyst", [], [ appliedRule (Col "channel") ], [], 0, [])
+
+              let step (doc: JVal) =
+                  JArr [ JObj [ "$type", JStr "filter"; "pred", doc ] ]
+
+              let shared =
+                  let mutable v = JObj [ "$type", JStr "col"; "name", JStr "channel" ]
+
+                  for _ in 1..60 do
+                      v <- JObj [ "$type", JStr "and"; "left", v; "right", v ]
+
+                  v
+
+              let rulesDoc (predicate: JVal) =
+                  JArr
+                      [ JObj
+                            [ "$type", JStr "rowPolicyApplied"
+                              "table", JStr "orders"
+                              "policy", JStr "web-only"
+                              "at", JInt 1
+                              "predicate", predicate ] ]
+
+              // A document within the ceiling is decoded whole before the expression is held, so one a hundred
+              // levels deep needs more than the 256 KiB of the small stack the others run on: it runs on the
+              // test's own thread, which is the stack a host decodes on.
+              let onStack (small: bool) (f: unit -> 'a) : 'a =
+                  if small then RulesTests.onSmallStack f else f ()
+
+              for what, doc, small in
+                  [ "100000 levels", notDoc RulesTests.deepLevels, true
+                    "a shared document of 2^60 paths", shared, true
+                    "a hundred levels, within the text reader's own ceiling", notDoc 100, false ] do
+                  onStack small (fun () -> SessionWire.decodeOpJson (withMember "pipeline" (step doc) received))
+                  |> badStep (what + ": received pipeline")
+
+                  onStack small (fun () -> SessionWire.decodeOpJson (withMember "suffix" (step doc) lowered))
+                  |> badStep (what + ": lowered suffix")
+
+                  onStack small (fun () -> SessionWire.decodeOpJson (withMember "rules" (rulesDoc doc) admitted))
+                  |> badStep (what + ": a row policy's predicate")
+
+              // The text entries reach the same walk: a hundred levels is within the text reader's own ceiling.
+              let text =
+                  Canonical.write Rendering.CrossHost (withMember "pipeline" (step (notDoc 100)) received)
+
+              SessionWire.decodeOp text |> badStep "decodeOp"
+
+              match SessionWire.streamWitness.Decode text with
+              | Error said -> Expect.stringContains said "expression bounds" "the witness names the bounds"
+              | Ok _ -> failtest "the witness decoded it"
+
+          testCase "a step and a predicate at the ceiling, in the widest form, write and read back the same"
+          <| fun _ ->
+              // `Case` opens three JSON levels per expression level.
+              let mutable e = Col "channel"
+
+              for _ in 2 .. ExprBounds.maxDepth do
+                  e <- Case([ Lit(Int 1), Lit(Int 1) ], e)
+
+              Expect.equal (ExprBounds.check e) (Ok()) "the expression sits at the ceiling"
+
+              for op in
+                  [ SessionOp.Received("q", "orders", [ Filter e; Derive("x", e) ], 0, [], "t")
+                    SessionOp.Admitted("q", "analyst", [], [ appliedRule e ], [ Filter e ], 0, []) ] do
+                  Expect.equal (SessionWire.decodeOp (SessionWire.encodeOp op)) (Ok op) "round trip" ]
+
+[<Tests>]
+let replayBoundTests =
+    testList
+        "replay verifier expression bounds (D44)"
+        [ testCase "verify holds the pipeline to the bounds through admission, and the bundle codec holds its suffix"
+          <| fun _ ->
+              let s = drive model (engine model (ref 0))
+              let bundle = ReplayVerifier.ofSession "q1" [] None s |> ok "ofSession q1"
+
+              let inputs: ReplayInputs =
+                  { Model = model
+                    Subject = analyst
+                    AdmitMode = AdmitMode.AdHoc
+                    Table = "orders"
+                    Operands = []
+                    Pipeline = publicPipeline 10
+                    Bindings = Bindings.none
+                    Dialect = ReferenceDialect.dialect
+                    DialectVersion = Some "1.0"
+                    Snapshot = held
+                    Execute = ReplayVerifier.ofDialectExecutor ReferenceDialect.execute
+                    CurrentFingerprint = None
+                    ReportedSchema = None
+                    Secret = None
+                    VerifySignature = None }
+
+              for what, e in [ "100000 levels", deepPredicate; "a shared DAG of 2^60 paths", bombPredicate ] do
+                  let verdict =
+                      RulesTests.onSmallStack (fun () ->
+                          ReplayVerifier.verify { inputs with Pipeline = [ Filter e ] } bundle)
+
+                  Expect.equal verdict BundleReplayVerdict.PolicyRefused (what + ": refused by admission, not walked")
+
+                  // The bundle's suffix, as an encoder and as a decoder.
+                  let suffixed =
+                      { bundle with
+                          SplitExplanation =
+                              { bundle.SplitExplanation with
+                                  Suffix = [ Filter e ] } }
+
+                  raisesBound (what + ": encode") (fun () -> ReplayVerifier.encode suffixed)
+                  raisesBound (what + ": encodeJson") (fun () -> ReplayVerifier.encodeJson suffixed)
+
+              let doc (suffix: JVal) =
+                  match ReplayVerifier.encodeJson bundle with
+                  | JObj members ->
+                      JObj(
+                          members
+                          |> List.map (fun (k, v) ->
+                              match k, v with
+                              | "splitExplanation", JObj sp ->
+                                  k,
+                                  JObj(sp |> List.map (fun (sk, sv) -> if sk = "suffix" then sk, suffix else sk, sv))
+                              | _ -> k, v)
+                      )
+                  | other -> failtestf "a bundle is an object, got %A" other
+
+              let step (d: JVal) =
+                  JArr [ JObj [ "$type", JStr "filter"; "pred", d ] ]
+
+              match
+                  RulesTests.onSmallStack (fun () ->
+                      ReplayVerifier.decodeJson (doc (step (notDoc RulesTests.deepLevels))))
+              with
+              | Error(WireError.BadExpression(path, detail)) ->
+                  Expect.stringContains path "splitExplanation.suffix" "names the suffix"
+                  Expect.stringContains detail "expression bounds" "names the bounds"
+              | other -> failtestf "expected BadExpression, got %A" (other |> Result.map ignore)
+
+              Expect.equal
+                  (ReplayVerifier.decodeJson (doc (JArr [])))
+                  (Ok
+                      { bundle with
+                          SplitExplanation =
+                              { bundle.SplitExplanation with
+                                  Suffix = [] } })
+                  "an empty suffix decodes as it is" ]

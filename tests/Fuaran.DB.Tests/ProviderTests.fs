@@ -3742,3 +3742,128 @@ let rowCapTests =
                   | Ok l ->
                       Expect.equal l.Statement.RowCap (Some(System.Int32.MaxValue - 1)) "one less"
                       Expect.equal (RowCap.limitOf l) (Int System.Int32.MaxValue) "no overflow" ]
+
+// ---- Phase 110: the bind holds its pipeline to the expression bounds first (D44) ----
+
+/// `f`'s answer on the small stack the bound tests of D43 run under, which must raise
+/// `ExprBoundsException`; the exception is returned for the test to read.
+let private boundsRaisedBy (what: string) (f: unit -> 'a) : ExprBoundsException =
+    try
+        RulesTests.onSmallStack f |> ignore
+        failtestf "%s: answered" what
+    with :? ExprBoundsException as e ->
+        e
+
+/// How deep `e` nests, the root counted as 1. Recursive: only for an expression within the ceiling.
+let rec private levelsOf (e: ColExpr) : int =
+    1 + (ExprBounds.children e |> List.map levelsOf |> List.fold max 0)
+
+/// How many nodes `e` has, a shared one counted per path. Recursive: only for a small expression.
+let rec private nodesOf (e: ColExpr) : int =
+    1 + (ExprBounds.children e |> List.sumBy nodesOf)
+
+let private exprsOfPipeline (pipeline: Transform list) : ColExpr list = pipeline |> List.collect Reads.exprsOf
+
+[<Tests>]
+let bindBoundTests =
+    testList
+        "fold split bind expression bounds (D44)"
+        [ testCase "every step kind that carries an expression is held before it is substituted into, on a small stack"
+          <| fun _ ->
+              let deep = RulesTests.deepChain RulesTests.deepLevels (Param "p")
+              let bomb = RulesTests.sharedDag 60 (Param "p")
+              let fn: FnDef = { Name = "f"; Params = []; Body = deep }
+
+              let bindings =
+                  { Bindings.none with
+                      Params = Map.ofList [ "p", Int 1 ]
+                      Lists = Map.ofList [ "l", [ Int 1; Int 2 ] ]
+                      Clock = Some PlacementLaws.clock }
+
+              for what, step, bound in
+                  [ "a filter's predicate", Filter deep, ExprBound.Depth ExprBounds.maxDepth
+                    "a derive's expression", Derive("x", deep), ExprBound.Depth ExprBounds.maxDepth
+                    "a definition's body", Define fn, ExprBound.Depth ExprBounds.maxDepth
+                    "a fit's term", Fit(FitSpec.ols "revenue" [ "t", bomb ]), ExprBound.Nodes ExprBounds.maxNodes
+                    "a clustering's feature",
+                    KMeans(KMeansSpec.create [ "f", bomb ] 2 7L),
+                    ExprBound.Nodes ExprBounds.maxNodes ] do
+                  for label, withBindings in [ "no bindings", Bindings.none; "every binding", bindings ] do
+                      let e =
+                          boundsRaisedBy (what + ", " + label) (fun () ->
+                              FoldSplit.bind withBindings [ Limit(Slot.Lit 5, Slot.Lit 0); step ])
+
+                      Expect.equal e.Bound bound (sprintf "%s, %s: the ceiling" what label)
+                      Expect.stringContains e.Message "step 2" (sprintf "%s, %s: names the step" what label)
+                      Expect.stringContains e.Message "FoldSplit.bind" (sprintf "%s, %s: names the entry" what label)
+
+          testCase "a pipeline within the bounds binds as Compute's substitutions bind it, parameter by parameter"
+          <| fun _ ->
+              let pipeline =
+                  [ Filter(Binary(Gt, Col "qty", Param "p"))
+                    Filter(InParam(Col "sku", "l"))
+                    Derive("when", Now NowGrain.Date)
+                    Limit(Slot.Param "n", Slot.Lit 0) ]
+
+              let bindings =
+                  { Params = Map.ofList [ "p", Int 3; "n", Int 10 ]
+                    Lists = Map.ofList [ "l", [ Str "a"; Str "b" ] ]
+                    Clock = Some PlacementLaws.clock }
+
+              let expected =
+                  pipeline
+                  |> Transform.substitute bindings.Params
+                  |> Transform.substituteListParams bindings.Lists
+                  |> Transform.substituteNow PlacementLaws.clock
+
+              Expect.equal (FoldSplit.bind bindings pipeline) expected "the same pipeline"
+
+              Expect.equal
+                  (FoldSplit.bind bindings pipeline).[0]
+                  (Filter(Binary(Gt, Col "qty", Lit(Int 3))))
+                  "the parameter is a literal"
+
+          testCase "a substitution gives no expression a level, and nodes only as the items of a bound list"
+          <| fun _ ->
+              // One expression at the nesting ceiling for each form a substitution rewrites, with the
+              // parameter, the list, the clock and the knots at its deepest level.
+              let atCeiling (leaf: ColExpr) =
+                  RulesTests.deepChain (ExprBounds.maxDepth - levelsOf leaf) leaf
+
+              let shapes =
+                  [ "a scalar parameter", atCeiling (Param "p"), 0
+                    "a list parameter", atCeiling (InParam(Col "c", "l")), 1
+                    "the clock", atCeiling (Now NowGrain.Timestamp), 0
+                    "knots", atCeiling (InterpolateParam(Col "c", "k", InterpKind.Linear, InterpOutside.Clamp)), 0
+                    "a scalar in a rounding slot",
+                    atCeiling (
+                        Rounded(
+                            Col "c",
+                            { Scale = Slot.Param "p"
+                              Mode = RoundingMode.HalfUp }
+                        )
+                    ),
+                    0 ]
+
+              let items = 5000
+
+              let bindings =
+                  { Params = Map.ofList [ "p", Int 1 ]
+                    Lists =
+                      Map.ofList
+                          [ "l", List.init items (fun i -> Int i)
+                            "k", [ Float 0.0; Float 1.0; Float 1.0; Float 2.0 ] ]
+                    Clock = Some PlacementLaws.clock }
+
+              for what, e, lists in shapes do
+                  Expect.equal (ExprBounds.check e) (Ok()) (what + ": the input is within the bounds")
+
+                  let bound =
+                      FoldSplit.bind bindings [ Filter e ] |> exprsOfPipeline |> List.exactlyOne
+
+                  Expect.isLessThanOrEqual (levelsOf bound) (levelsOf e) (what + ": no level gained")
+
+                  Expect.equal
+                      (nodesOf bound)
+                      (nodesOf e + lists * items)
+                      (what + ": nodes grow by the list's items only") ]
