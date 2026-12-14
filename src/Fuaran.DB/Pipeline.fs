@@ -768,7 +768,7 @@ module PipelineCheck =
     /// each grouped operand's, at the step that brings it in, counted from 1. `Error` carries that step and the
     /// ceiling the first expression crossed. It is the one walk of the bound over a pipeline: the pipeline
     /// check, admission and template registration each run it before the first walk that recurses through an
-    /// expression whole.
+    /// expression whole. A step's own expressions are held by `Reads.pastBounds`; this adds only the operand's.
     let internal withinBounds (operands: Operand list) (pipeline: Transform list) : Result<unit, int * ExprBound> =
         let operandExprs (step: Transform) =
             match Reads.operandOf step with
@@ -782,11 +782,12 @@ module PipelineCheck =
         pipeline
         |> List.indexed
         |> List.tryPick (fun (i, step) ->
-            Reads.exprsOf step @ operandExprs step
-            |> List.tryPick (fun e ->
-                match ExprBounds.check e with
-                | Error b -> Some(i + 1, b)
-                | Ok() -> None))
+            match Reads.pastBounds [ step ] with
+            | Some(_, bound) -> Some(i + 1, bound)
+            | None ->
+                match ExprBounds.checkAll (operandExprs step) with
+                | Error bound -> Some(i + 1, bound)
+                | Ok() -> None)
         |> function
             | Some refusal -> Error refusal
             | None -> Ok()
