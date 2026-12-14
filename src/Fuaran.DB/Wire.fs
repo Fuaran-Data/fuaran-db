@@ -20,6 +20,15 @@ type WireError =
     | BadField of path: string * detail: string
     | UnsupportedVersion of got: int * supported: int list
 
+/// Raised by a model encoder (`ModelWire.encodeNode` and the rest of its family, `streamWitness.Encode`) handed a
+/// tree nested past `ModelWire.maxTreeLevels` (DECISIONS.md D44). The encoders return a value and have no error
+/// channel; the decoders answer a `WireError` instead.
+type ModelTreeBoundsException(levels: int) =
+    inherit System.Exception(sprintf "a model tree nested more than %d levels" levels)
+
+    /// The nesting ceiling the tree crossed.
+    member _.Levels = levels
+
 /// The strict reading helpers every wire codec in the domain decodes through: a field is present,
 /// of its kind, and no field outside a shape's declared set is admitted. Each failure names its JSON
 /// path as a `WireError`.
@@ -100,6 +109,16 @@ module ModelWire =
     /// The wire version this codec writes and the only one it reads.
     [<Literal>]
     let Version = 1
+
+    /// How many levels a model tree may nest: the deepest the containment grammar admits (a model, its
+    /// source, its table, its column), read from `ModelNode.allowedChildren`. A tree the reducer builds is never
+    /// deeper; a document or a value deeper than this cannot be a model, and is held before anything recurses
+    /// through it (DECISIONS.md D44).
+    let maxTreeLevels: int =
+        let rec levels (tag: string) =
+            1 + (ModelNode.allowedChildren tag |> List.map levels |> List.fold max 0)
+
+        levels "model"
 
     /// The stable code of a wire error.
     let code (e: WireError) : string =
@@ -229,7 +248,11 @@ module ModelWire =
               "right", JStr s.Right
               "on", JArr(s.On |> List.map (fun (l, r) -> JObj [ "left", JStr l; "right", JStr r ])) ]
         | NodeKind.Measure s -> [ "name", JStr s.Name; "fn", JStr(aggTag s.Fn); "column", JStr s.Column ]
-        | NodeKind.RowPolicy s -> [ "name", JStr s.Name; "predicate", DataFrameCodec.encodeExpr s.Predicate ]
+        | NodeKind.RowPolicy s ->
+            // `encodeExpr` recurses once per path through the predicate; the encoders have no error channel,
+            // so a predicate past the bounds raises (DECISIONS.md D44).
+            ExprBounds.require "ModelWire.encode" s.Predicate
+            [ "name", JStr s.Name; "predicate", DataFrameCodec.encodeExpr s.Predicate ]
         | NodeKind.Limit s ->
             // The four caps are optional and written only when declared, so a limit that declares
             // none renders to the bytes it rendered before they existed (DECISIONS.md D5).
@@ -264,21 +287,41 @@ module ModelWire =
 
         Canonical.typed tag (("id", JStr n.Id) :: kindFields n.Kind @ children)
 
-    /// A node (and its subtree) as a `JVal`. A leaf kind writes no `children` field.
-    let encodeNodeJson (n: ModelNode) : JVal = nodeJson n
+    /// Whether `n` nests no more than `maxTreeLevels` levels through the kinds that hold children, which is
+    /// what `nodeJson` walks. It holds at most `maxTreeLevels` + 1 frames whatever it is given.
+    let private withinTree (n: ModelNode) : bool =
+        let rec go (level: int) (n: ModelNode) =
+            level <= maxTreeLevels
+            && (not (isContainerTag (ModelNode.kindTag n.Kind))
+                || n.Children |> List.forall (go (level + 1)))
+
+        go 1 n
+
+    /// `n` as a document, once it is shown to nest within `maxTreeLevels`: the encoders have no error channel,
+    /// so a tree nested past it raises `ModelTreeBoundsException` (DECISIONS.md D44).
+    let private heldNodeJson (n: ModelNode) : JVal =
+        if withinTree n then
+            nodeJson n
+        else
+            raise (ModelTreeBoundsException maxTreeLevels)
+
+    /// A node (and its subtree) as a `JVal`. A leaf kind writes no `children` field. Raises
+    /// `ModelTreeBoundsException` for a tree nested past `maxTreeLevels` and `ExprBoundsException` for a row
+    /// policy whose predicate is past `ExprBounds`.
+    let encodeNodeJson (n: ModelNode) : JVal = heldNodeJson n
 
     /// A model state as a `JVal`: the versioned envelope.
     let encodeStateJson (s: ModelState) : JVal =
         Canonical.typed
             "datasetModel"
             [ "version", JInt Version
-              "root", nodeJson s.Root
+              "root", heldNodeJson s.Root
               "retired", strs (Set.toList s.Retired) ]
 
     /// An op as a `JVal`.
     let encodeOpJson (op: ModelOp) : JVal =
         match op with
-        | ModelOp.Add(parent, node) -> Canonical.typed "add" [ "parent", JStr parent; "node", nodeJson node ]
+        | ModelOp.Add(parent, node) -> Canonical.typed "add" [ "parent", JStr parent; "node", heldNodeJson node ]
         | ModelOp.Amend(id, kind) ->
             Canonical.typed
                 "amend"
@@ -288,7 +331,7 @@ module ModelWire =
 
     /// A node's canonical text.
     let encodeNode (n: ModelNode) : string =
-        Canonical.write Rendering.CrossHost (nodeJson n)
+        Canonical.write Rendering.CrossHost (heldNodeJson n)
 
     /// A model state's canonical text.
     let encodeState (s: ModelState) : string =
@@ -375,63 +418,21 @@ module ModelWire =
                     )
         }
 
-    /// The JSON levels a predicate document may open. An expression opens at most three per level of its
-    /// own (an object, a `cases` array, a pair), so a document within `ExprBounds.maxDepth` levels of
-    /// expression sits within this; Compute's decoder recurses once per level of the document, and a `JVal`
-    /// reaches it with no cap of the text reader's.
-    let private predicateJsonDepth = 3 * ExprBounds.maxDepth + 4
-
-    /// The JSON values a predicate document may hold, counted per path: sixteen for each node an expression
-    /// may reach, so a document sharing one sub-document at every level is stopped in a bounded number of
-    /// visits, as `ExprBounds.check` stops an expression.
-    let private predicateJsonValues = 16 * ExprBounds.maxNodes
-
-    /// Whether `doc` opens no more than `predicateJsonDepth` levels and holds no more than
-    /// `predicateJsonValues` values. It makes at most `predicateJsonValues` visits and holds at most
-    /// `predicateJsonDepth` frames, whatever it is given.
-    let private withinPredicateDocument (doc: JVal) : bool =
-        let visited = ref 0
-
-        let rec go (depth: int) (v: JVal) : bool =
-            if depth > predicateJsonDepth then
-                false
-            else
-                visited.Value <- visited.Value + 1
-
-                if visited.Value > predicateJsonValues then
-                    false
-                else
-                    match v with
-                    | JObj members -> members |> List.forall (fun (_, m) -> go (depth + 1) m)
-                    | JArr items -> items |> List.forall (go (depth + 1))
-                    | JStr _
-                    | JInt _
-                    | JBool _
-                    | JFloat _ -> true
-
-        go 1 doc
-
     /// A row policy's predicate from its document, held to `ExprBounds` before anything walks it
     /// (DECISIONS.md D43): the document first, since Compute's decoder recurses through it whole, then the
     /// expression it decodes to, since a variadic `and` / `or` of three JSON levels folds into a tree as
     /// deep as it is wide.
     let private predicateOf (path: string) (doc: JVal) : Result<ColExpr, WireError> =
-        let bounds (what: string) =
-            sprintf
-                "%s is past the expression bounds: at most %d levels deep, reaching at most %d nodes"
-                what
-                ExprBounds.maxDepth
-                ExprBounds.maxNodes
 
-        if not (withinPredicateDocument doc) then
-            Error(WireError.BadExpression(path, bounds "the document"))
+        if not (ExprBounds.expressionDocumentWithin doc) then
+            Error(WireError.BadExpression(path, ExprBounds.pastBoundsDetail "the document"))
         else
             match DataFrameCodec.decodeExpr doc with
             | Error e -> Error(WireError.BadExpression(path, sprintf "%A" e))
             | Ok expr ->
                 match ExprBounds.check expr with
                 | Ok() -> Ok expr
-                | Error _ -> Error(WireError.BadExpression(path, bounds "the expression"))
+                | Error _ -> Error(WireError.BadExpression(path, ExprBounds.pastBoundsDetail "the expression"))
 
     let private kindOf (path: string) (tag: string) fs : Result<NodeKind, WireError> =
         match tag with
@@ -584,42 +585,50 @@ module ModelWire =
             }
         | other -> Error(WireError.UnknownKind(path + ".$type", other, ModelNode.allKindTags))
 
-    let rec private decodeNodeAt (path: string) (v: JVal) : Result<ModelNode, WireError> =
-        result {
-            let! fs = fieldsOf path v
-            let! tag = str path "$type" fs
-            let container = isContainerTag tag
+    /// A node from its document, `level` levels down from the root of the tree (the root is level 1). A
+    /// document nested past `maxTreeLevels` is refused before a level past it is read, so the walk holds at
+    /// most `maxTreeLevels` frames whatever it is given (DECISIONS.md D44).
+    let rec private decodeNodeAt (level: int) (path: string) (v: JVal) : Result<ModelNode, WireError> =
+        if level > maxTreeLevels then
+            Error(WireError.WrongShape(path, sprintf "a model tree nested at most %d levels" maxTreeLevels))
+        else
+            result {
+                let! fs = fieldsOf path v
+                let! tag = str path "$type" fs
+                let container = isContainerTag tag
 
-            let allowed =
-                [ "$type"; "id" ]
-                @ payloadFields tag
-                @ (if container then [ "children" ] else [])
+                let allowed =
+                    [ "$type"; "id" ]
+                    @ payloadFields tag
+                    @ (if container then [ "children" ] else [])
 
-            let! kind = kindOf path tag fs
-            do! only path allowed fs
-            let! id = str path "id" fs
+                let! kind = kindOf path tag fs
+                do! only path allowed fs
+                let! id = str path "id" fs
 
-            let! children =
-                if container then
-                    arr path "children" fs
-                    |> Result.bind (traverse (fun i c -> decodeNodeAt (sprintf "%s.children[%d]" path i) c))
-                else
-                    Ok []
+                let! children =
+                    if container then
+                        arr path "children" fs
+                        |> Result.bind (
+                            traverse (fun i c -> decodeNodeAt (level + 1) (sprintf "%s.children[%d]" path i) c)
+                        )
+                    else
+                        Ok []
 
-            return
-                { Id = id
-                  Kind = kind
-                  Children = children }
-        }
+                return
+                    { Id = id
+                      Kind = kind
+                      Children = children }
+            }
 
     let private parse (text: string) : Result<JVal, WireError> =
         Json.parse text |> Result.mapError WireError.NotJson
 
     /// A node (and its subtree) from a `JVal`.
-    let decodeNodeJson (v: JVal) : Result<ModelNode, WireError> = decodeNodeAt "$" v
+    let decodeNodeJson (v: JVal) : Result<ModelNode, WireError> = decodeNodeAt 1 "$" v
 
     /// A node from a `JVal` nested at `path`, so a refusal names where in the enclosing text it is.
-    let internal decodeNodeAtPath (path: string) (v: JVal) : Result<ModelNode, WireError> = decodeNodeAt path v
+    let internal decodeNodeAtPath (path: string) (v: JVal) : Result<ModelNode, WireError> = decodeNodeAt 1 path v
 
     /// A model state from a `JVal`.
     let decodeStateJson (v: JVal) : Result<ModelState, WireError> =
@@ -639,7 +648,7 @@ module ModelWire =
                     return! Error(WireError.UnsupportedVersion(version, [ Version ]))
                 else
                     let! rootJson = field path "root" fs
-                    let! root = decodeNodeAt "$.root" rootJson
+                    let! root = decodeNodeAt 1 "$.root" rootJson
                     let! retired = strList path "retired" fs
 
                     return
@@ -660,7 +669,7 @@ module ModelWire =
                 do! only path [ "$type"; "parent"; "node" ] fs
                 let! parent = str path "parent" fs
                 let! nodeJson = field path "node" fs
-                let! node = decodeNodeAt "$.node" nodeJson
+                let! node = decodeNodeAt 1 "$.node" nodeJson
                 return ModelOp.Add(parent, node)
             | "amend" ->
                 do! only path [ "$type"; "id"; "kind" ] fs

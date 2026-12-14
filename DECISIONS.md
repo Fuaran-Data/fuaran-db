@@ -62,6 +62,97 @@ one the engine compares as the token does, and names the column where one is not
 *Reopen* when SQL Server's leg can state a binary collation per column, so its string comparison is the token's;
 or when a dialect shows a float equality and representative that are the reference's.
 
+## 2026-12-14 — D44: the bind, the recorder, the session codec and the model encoder hold their expressions and tree to the bounds first (Phase 110)
+
+D43 listed every entry of `Fuaran.DB` and `Fuaran.DB.Provider` with the bound that covers it, and left four rows
+reading "none" (item 6): the model encoders, `FoldSplit.bind`, and the entries of `Fuaran.DB.Session` that read a
+predicate. Reading the sources again for every public entry of the three packages that walks an expression or a
+model tree found more than D43 named: `Recording.redact` and `Recording.redactRules` walk every expression of a
+pipeline, `Session.request` redacts the pipeline of a request it has refused (for its size, among other things),
+`SessionWire` encodes and decodes pipelines as well as predicates, and the model tree is walked once per level by the
+encoder and the decoder. Each recurses once per level or per path, so one nested far enough ends the process. This
+entry closes them. Breaking in the `0.9.0` draft slot. The ceilings keep their values, and none is copied: every
+walk here is `ExprBounds.check`.
+
+1. **The table, after this entry.** Each row names its bound. D43's table stands for the rows it names and is
+   amended only where a row changes.
+
+   | Public entry | Walks | Bound |
+   |---|---|---|
+   | `FoldSplit.bind` | Compute's `substitute`, `substituteListParams`, `substituteNow` over each step's expressions | `Reads.require`, first: `ExprBoundsException` (was none; D43 6b). `lower` binds an admitted pipeline, which admission held (D35), through the same substitution without the second walk |
+   | `ModelWire.encodeNodeJson`, `encodeStateJson`, `encodeOpJson`, `encodeNode`, `encodeState`, `encodeOp`, `streamWitness.Encode` | `encodeExpr` (Compute) over a row policy's predicate; the tree, once per level | `ExprBounds.require` per predicate: `ExprBoundsException`; the tree held to `ModelWire.maxTreeLevels` first: `ModelTreeBoundsException` (was none; D43 6a) |
+   | `ModelWire.decodeNodeJson`, `decodeStateJson`, `decodeOpJson`, `decodeNode`, `decodeState`, `decodeOp`, `streamWitness.Decode` | the tree, once per level of nesting | a node more than `maxTreeLevels` levels down is `WireError.WrongShape` (`DB-WIRE-WRONG-SHAPE`) at its path, before it is read (was none for a `JVal`); the predicate as D43 |
+   | `Recording.reads` | `Reads.ofExpr` over an applied predicate and the model's declared one | `ExprBounds.require` first: `ExprBoundsException` (was none; D43 6c) |
+   | `Recording.redactExpr`, `redact`, `redactRules` | each expression of a pipeline or an applied rule | `ExprBounds.check` per expression, first: one past the bounds is replaced whole by one `withheld:N` slot, counted once (was none; D43 6c) |
+   | `SessionWire.encodeOpJson`, `encodeOp`, `write`, `streamWitness.Encode`; `ReplayVerifier.encode`, `encodeJson` | `encodeExpr` and `encodeTransform` (Compute) over a recorded predicate and every pipeline an op carries | `ExprBounds.require` and `Reads.require` first: `ExprBoundsException` (was none) |
+   | `SessionWire.decodeOpJson`, `decodeOp`, `read`, `streamWitness.Decode`; `ReplayVerifier.decodeJson`, `decode`, `decodeStatement` | `decodeExpr` and `decodeTransform` (Compute) over a predicate, and over each step of every pipeline an op or a bundle carries | the document first (`ExprBounds.expressionDocumentWithin`, `stepDocumentWithin`), then the decoded expressions: `WireError.BadExpression` (`DB-WIRE-BAD-EXPRESSION`) at the predicate's or the step's path (was none for a `JVal`) |
+   | `Session.request`, `requestWith`, `requestWithMode`, `requestWithLedger`, `lower`, `run` | the request's pipeline, to admit it and to record it | admission holds it (D35) before any walk; the record is written through `Recording.redact` and `SessionWire`, held as above |
+   | `ReplayVerifier.ofSession`, `verify`, `verifyDetailed` | the admitted pipeline, `Pipeline.hash` (Compute), `Recording.reads` | admission first (D35), the session's admitted pipeline having passed it |
+   | `Reads.ofExpr`, `Reads.ofStep`, `Reads.ofPredictModel`; `Model.*` readers, `ModelOps.apply`, `AiTools` over a tree | the expression, whole; the tree, once per level | none, by contract: a caller holds the expression first, and the reducer admits only a tree the grammar allows. The caller-side check and its test: `ModelRules.check`, the pipeline check, admission and template registration (D43's tests), `Recording.reads` and `FoldSplit.bind` (this entry's); and a deeper `ModelOps.apply` add is `IllegalChild`, so a state the reducer reaches never nests past `maxTreeLevels` (test `a tree the reducer builds never nests past the ceiling: a deeper add is refused as an illegal child`) |
+
+2. **Where there is no error channel, a named exception; where there is one, a typed answer.** The encoders return a
+   value and `streamWitness.Encode` is a `string`-returning field of Core's witness record, so a typed answer would
+   change nine signatures and could not change the last. `FoldSplit.bind` returns the pipeline, and
+   `Recording.reads` the classifications, and a partial answer would misstate what was read. Each raises
+   `ExprBoundsException` (`Bound` names the ceiling crossed; the message names the entry) or, for the tree,
+   `ModelTreeBoundsException` (`Levels`). The decoders answer `WireError`, an existing case with an existing code.
+   No signature changes; the exceptions are the additions.
+
+3. **`bind` holds the pipeline it is given, not what the substitution makes of it, and the sources show why that
+   bounds the result.** Compute `0.52.0` (identical to `0.51.0` in these functions) rewrites a `Param` and a `Now` to
+   a literal in the same place, an `InParam(x, n)` to `InList(x, items)` with `x` and every item one level below the
+   list, and an `InterpolateParam` to an `Interpolate` whose knots are data. No rewrite adds a level; the nodes an
+   expression gains are exactly the items of the lists the caller binds, which a node ceiling then holds where the
+   lowering holds it (D27), as it did. A test builds each form at the nesting ceiling, binds a 5000-item list, and
+   asserts that no level is gained and that the nodes gained are the items: a Compute release that changes either
+   turns it red. Holding the result as well would move a refusal the lowering already makes, from the lowering to
+   the bind, for a long list.
+
+4. **The recorder withholds what it cannot walk.** A request is recorded whether it was admitted or refused, and a
+   request refused for its size is the one whose expression is past the bounds. The record keeps its shape and loses
+   the expression: `Recording.redact` replaces an expression past the bounds by one `withheld:N` slot, so no literal
+   in it survives, the count says one value was withheld, and the ops written are within the bounds the codec holds.
+   An expression within the bounds is redacted as before, literal by literal. `Recording.reads` has nothing to
+   withhold, so it raises: a request the policy admitted carries only predicates it held.
+
+5. **The session codec holds what it writes and what it reads.** A recorded predicate or step past the bounds cannot
+   be written (`ExprBoundsException`) and is not read (`BadExpression`). A stream written before this entry that
+   carries a refused request's expression past the bounds, which `Recording.redact` kept whole, no longer reads, the
+   same break D43 made for a model; a stream within the bounds, which is every stream a request the policy admitted
+   writes, reads back the same bytes. The `wire-fixtures/session/` vectors are unchanged. A step's document is held to the
+   expression document's levels plus eight for the wrappers a step opens, and to sixty-four expressions' worth of
+   values, since a step carries any number of expressions and the ceiling is for the walk, not the count.
+
+6. **The model tree.** `ModelWire.maxTreeLevels` is the deepest tree the containment grammar admits, read from
+   `ModelNode.allowedChildren` (a model, its source, its table, its column: four). A tree the reducer builds is never
+   deeper, so the decode refuses at a node past it, `WireError.WrongShape` (`DB-WIRE-WRONG-SHAPE`), and the encoders
+   raise; a document a model could not have written is the only thing refused. The width of a level is not bounded:
+   it is output the host asked for, and costs what its text costs.
+
+7. **Measured, and the test stack.** Compute's expression decoder takes one frame per level of its document, and the
+   document ceiling is 196 levels (the widest form opens three per expression level). That is a bound, but a large
+   frame: a chain of one hundred `not` levels, within the ceiling, overflowed the 256 KiB thread the D43 tests use, so
+   the tests of a document within the ceiling run on the test's own stack, and those past it on the small one. A host
+   that decodes on a stack smaller than the runtime's default should hold its documents tighter than the ceiling.
+
+8. **Wording.** `Policy.describe` for `ExpressionTooLarge` takes its clause from `ExprBounds.past`, as the pipeline
+   refusal does, so a node ceiling reads "is reaching more than 1024 nodes" where it read "reaches more than 1024
+   nodes". No code changes. `ExprBounds.pastBoundsDetail` is the one wording of a wire refusal for size, used by both codecs.
+
+9. **Not closed here.** Compute's own walkers (fuaran-core#807): every call into one from this package, `Plan.explain`,
+   `DataFrame.resolveUnits`, `Transform.substitute*`, `Pipeline.hash`, `encodeExpr`, `decodeExpr` and `decodeTransform`, is made
+   after the bound. The statement's own relation, which grows with the number of steps a pipeline has rather than
+   with an expression, is not an expression walk and is not held here.
+
+10. **Tests.** Each runs on a thread with a 256 KiB stack unless item 7 says otherwise, over an expression 100 000
+    levels deep built without recursion, or a shared DAG of 2^60 paths, or a model tree 100 000 levels deep:
+    the bind over every step kind that carries an expression, with and without bindings; every encoder; every
+    decode entry by `JVal` and by text; `Recording.redactExpr`, `redact`, `redactRules` and `reads`; a refused
+    request recorded, written and read back; `ReplayVerifier.verify`, `encode` and `decodeJson`.
+    Each of the bind, the recorder, the step decode and the encoder, run with its guard removed, ended the process with a stack overflow.
+    An expression and a tree at their
+    ceilings round-trip, and a request within the bounds is recorded as before.
+
 ## 2026-12-14 — D43: every public entry that walks an expression holds it to the bounds first (Phase 108)
 
 D35 put `ExprBounds` (64 levels, 1024 nodes counted per path) in front of admission and named two paths it left
@@ -122,7 +213,7 @@ with the bound that covers it. Breaking in the `0.9.0` draft slot. The ceilings 
    related to its table, and the policy is not read: `DB-POLICY-COLUMN` is silent about it, since the columns it names
    are unknown. `ModelRules.codes` lists it.
 
-6. **Not closed here, and why.** (a) `ModelWire.encode*` returns a value, with no error channel, so a typed answer
+6. **Not closed here, and why (closed by D44, which amends this table).** (a) `ModelWire.encode*` returns a value, with no error channel, so a typed answer
    would change every signature; a predicate past the bounds reaches an encoder only from a model built in code, since
    the decode refuses it and the reducer adds none. (b) `FoldSplit.bind` is public and takes any pipeline; its file is
    another phase's. (c) `Fuaran.DB.Session`, a separate package, holds three: `Recording.redactExpr`, `Recording.reads`

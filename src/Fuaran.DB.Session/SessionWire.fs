@@ -92,6 +92,9 @@ module SessionWire =
                       |> List.map (fun (c, l) -> JObj [ "column", columnRefJson c; "level", JStr(Policy.levelTag l) ])
                   ) ]
         | PolicyRule.RowPolicyApplied(table, policy, at, predicate) ->
+            // The encoders have no error channel: a predicate past the bounds raises (DECISIONS.md D44).
+            ExprBounds.require "SessionWire.encode" predicate
+
             Canonical.typed
                 "rowPolicyApplied"
                 [ "table", JStr table
@@ -113,6 +116,7 @@ module SessionWire =
                   "limits", limitsJson limits ]
 
     let internal pipelineJson (p: Transform list) =
+        Reads.require "SessionWire.encode" p
         JArr(p |> List.map DataFrameCodec.encodeTransform)
 
     let internal kindTag (k: FingerprintKind) =
@@ -464,9 +468,19 @@ module SessionWire =
                   TimeoutSeconds = timeout }
         }
 
+
+    /// A recorded predicate from its document, held to `ExprBounds` before anything walks it, as the model's
+    /// is (DECISIONS.md D43, D44): the document, then the expression it decodes to.
     let private exprOf (path: string) (v: JVal) : Result<ColExpr, WireError> =
-        DataFrameCodec.decodeExpr v
-        |> Result.mapError (fun e -> WireError.BadExpression(path, ColumnCodec.errorString e))
+        if not (ExprBounds.expressionDocumentWithin v) then
+            Error(WireError.BadExpression(path, ExprBounds.pastBoundsDetail "the document"))
+        else
+            match DataFrameCodec.decodeExpr v with
+            | Error e -> Error(WireError.BadExpression(path, ColumnCodec.errorString e))
+            | Ok expr ->
+                match ExprBounds.check expr with
+                | Ok() -> Ok expr
+                | Error _ -> Error(WireError.BadExpression(path, ExprBounds.pastBoundsDetail "the expression"))
 
     let private ruleOf (path: string) (v: JVal) : Result<PolicyRule, WireError> =
         result {
@@ -526,9 +540,20 @@ module SessionWire =
         arr path name fs
         |> Result.bind (
             traverse (fun i v ->
-                DataFrameCodec.decodeTransform v
-                |> Result.mapError (fun e ->
-                    WireError.BadExpression(sprintf "%s.%s[%d]" path name i, ColumnCodec.errorString e)))
+                let at = sprintf "%s.%s[%d]" path name i
+
+                // Each step is held to the bounds as a predicate is: its document first, since Compute's
+                // decoder recurses through it whole, then every expression it decodes to (DECISIONS.md D44).
+                if not (ExprBounds.stepDocumentWithin v) then
+                    Error(WireError.BadExpression(at, ExprBounds.pastBoundsDetail "the step's document"))
+                else
+                    match DataFrameCodec.decodeTransform v with
+                    | Error e -> Error(WireError.BadExpression(at, ColumnCodec.errorString e))
+                    | Ok step ->
+                        match Reads.pastBounds [ step ] with
+                        | Some _ ->
+                            Error(WireError.BadExpression(at, ExprBounds.pastBoundsDetail "the step's expression"))
+                        | None -> Ok step)
         )
 
     let internal kindOf (path: string) (tag: string) : Result<FingerprintKind, WireError> =

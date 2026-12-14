@@ -100,10 +100,9 @@ module Bindings =
 [<RequireQualifiedAccess>]
 module FoldSplit =
 
-    /// The pipeline with its bindings substituted: scalar parameters and slots, list parameters,
-    /// and the clock, pinned once per grain. What stays unbound stays a parameter, and refuses
-    /// wherever it is evaluated, exactly as the reference refuses it.
-    let bind (bindings: Bindings) (pipeline: Transform list) : Transform list =
+    /// The substitution itself, over a pipeline already held to `ExprBounds`: an admitted one (every expression
+    /// of it was held by admission, DECISIONS.md D35), or one `bind` held.
+    let private substitute (bindings: Bindings) (pipeline: Transform list) : Transform list =
         let bound =
             pipeline
             |> Transform.substitute bindings.Params
@@ -112,6 +111,20 @@ module FoldSplit =
         match bindings.Clock with
         | Some clock -> Transform.substituteNow clock bound
         | None -> bound
+
+    /// The pipeline with its bindings substituted: scalar parameters and slots, list parameters,
+    /// and the clock, pinned once per grain. What stays unbound stays a parameter, and refuses
+    /// wherever it is evaluated, exactly as the reference refuses it.
+    ///
+    /// Compute's substitutions recurse once per path through each expression, so an expression past
+    /// `ExprBounds` is refused first, with `ExprBoundsException`: the entry has no error channel (DECISIONS.md
+    /// D44). Only the pipeline given is held, not what the substitution makes of it. A bound scalar is a literal
+    /// where the parameter stood, a bound list is literal items beside the list's subject, a pinned clock is a
+    /// literal, and a knot parameter's knots are data: no expression gains a level, and one gains nodes only as
+    /// the items of a list the caller binds, so a bound on the input bounds the result's depth. A test pins it.
+    let bind (bindings: Bindings) (pipeline: Transform list) : Transform list =
+        Reads.require "FoldSplit.bind" pipeline
+        substitute bindings pipeline
 
     let private sourceTable (model: ModelNode) (source: DataSource) : Result<ModelNode * TableSpec, Refusal> =
         match source with
@@ -209,7 +222,7 @@ module FoldSplit =
         : Result<Lowered, Refusal> =
         sourceTable model source
         |> Result.bind (fun (node, spec) ->
-            let bound = bind bindings pipeline
+            let bound = substitute bindings pipeline
             let report = Plan.explain (Model.schemaOf node) bound
 
             // Each operand is bound and planned over its own table's schema, as a pipeline is.
@@ -218,7 +231,7 @@ module FoldSplit =
                 |> List.map (fun o ->
                     let o =
                         { o with
-                            Pipeline = bind bindings o.Pipeline }
+                            Pipeline = substitute bindings o.Pipeline }
 
                     let schema =
                         Model.tryTable o.Table model

@@ -331,12 +331,178 @@ let exprBoundTests =
 
           testCase "a predicate one level past the ceiling does not decode, and the refusal carries the stable code"
           <| fun _ ->
-              let mutable e = Col "channel"
+              // Written as a document: the encoder refuses a predicate past the ceiling (D44), so a text a
+              // reader of an older version wrote is the way to reach the decoder with one.
+              let text =
+                  Canonical.write Rendering.CrossHost (policyDoc (deepDoc ExprBounds.maxDepth))
 
-              for _ in 1 .. ExprBounds.maxDepth do
-                  e <- Not e
-
-              let node = leaf "p:x" (NodeKind.RowPolicy { Name = "x"; Predicate = e })
-              let r = ModelWire.decodeNode (ModelWire.encodeNode node)
+              let r = ModelWire.decodeNode text
               badExpression "one level past" r
               Expect.equal (codeOf r) "DB-WIRE-BAD-EXPRESSION" "the code" ]
+
+// ---- Phase 110: the encoders and the tree are held too (D44) ----
+
+/// `f` run on a small stack, which must raise `ExprBoundsException` carrying `bound`.
+let private raisesExprBound (what: string) (bound: ExprBound) (f: unit -> 'a) =
+    try
+        RulesTests.onSmallStack f |> ignore
+        failtestf "%s: answered" what
+    with :? ExprBoundsException as e ->
+        Expect.equal e.Bound bound (sprintf "%s: the ceiling it crossed" what)
+
+/// `f` run on a small stack, which must raise `ModelTreeBoundsException`.
+let private raisesTreeBound (what: string) (f: unit -> 'a) =
+    try
+        RulesTests.onSmallStack f |> ignore
+        failtestf "%s: answered" what
+    with :? ModelTreeBoundsException as e ->
+        Expect.equal e.Levels ModelWire.maxTreeLevels (sprintf "%s: the ceiling" what)
+
+let private modelSpec: ModelSpec =
+    { Name = "m"
+      Classifications = []
+      Recordable = [] }
+
+/// A tree of `levels` model nodes, each holding the one below, built without recursion.
+let private modelChain (levels: int) : ModelNode =
+    let mutable n =
+        { Id = "n:0"
+          Kind = NodeKind.Model modelSpec
+          Children = [] }
+
+    for i in 2..levels do
+        n <-
+            { Id = sprintf "n:%d" (i - 1)
+              Kind = NodeKind.Model modelSpec
+              Children = [ n ] }
+
+    n
+
+/// The document of `modelChain`, built without recursion.
+let private modelChainDoc (levels: int) : JVal =
+    let nodeDoc (id: string) (children: JVal list) =
+        JObj
+            [ "$type", JStr "model"
+              "id", JStr id
+              "name", JStr "m"
+              "classifications", JArr []
+              "children", JArr children ]
+
+    let mutable d = nodeDoc "n:0" []
+
+    for i in 2..levels do
+        d <- nodeDoc (sprintf "n:%d" (i - 1)) [ d ]
+
+    d
+
+let private withPredicate (predicate: ColExpr) : ModelNode =
+    table "t:x" "x" [ leaf "p:x" (NodeKind.RowPolicy { Name = "x"; Predicate = predicate }) ]
+
+[<Tests>]
+let encoderBoundTests =
+    testList
+        "wire encode bounds (D44)"
+        [ testCase "a predicate past the bounds raises ExprBoundsException at every encoder, on a small stack"
+          <| fun _ ->
+              for what, predicate, bound in
+                  [ "100000 levels",
+                    RulesTests.deepChain RulesTests.deepLevels (Col "channel"),
+                    ExprBound.Depth ExprBounds.maxDepth
+                    "a shared DAG of 2^60 paths",
+                    RulesTests.sharedDag 60 (Col "channel"),
+                    ExprBound.Nodes ExprBounds.maxNodes ] do
+                  let node = withPredicate predicate
+                  let state: ModelState = { Root = node; Retired = Set.empty }
+                  let policy = NodeKind.RowPolicy { Name = "x"; Predicate = predicate }
+
+                  raisesExprBound (what + ": encodeNodeJson") bound (fun () -> ModelWire.encodeNodeJson node)
+                  raisesExprBound (what + ": encodeStateJson") bound (fun () -> ModelWire.encodeStateJson state)
+
+                  raisesExprBound (what + ": encodeOpJson add") bound (fun () ->
+                      ModelWire.encodeOpJson (ModelOp.Add("t:orders", node)))
+
+                  raisesExprBound (what + ": encodeOpJson amend") bound (fun () ->
+                      ModelWire.encodeOpJson (ModelOp.Amend("p:orders.web", policy)))
+
+                  raisesExprBound (what + ": encodeNode") bound (fun () -> ModelWire.encodeNode node)
+                  raisesExprBound (what + ": encodeState") bound (fun () -> ModelWire.encodeState state)
+
+                  raisesExprBound (what + ": encodeOp") bound (fun () ->
+                      ModelWire.encodeOp (ModelOp.Amend("p:orders.web", policy)))
+
+                  raisesExprBound (what + ": streamWitness.Encode") bound (fun () ->
+                      ModelWire.streamWitness.Encode(ModelOp.Add("t:orders", node)))
+
+          testCase "a predicate at the ceiling encodes, and decodes to the value it was"
+          <| fun _ ->
+              let atCeiling = RulesTests.deepChain (ExprBounds.maxDepth - 1) (Col "channel")
+              Expect.equal (ExprBounds.check atCeiling) (Ok()) "the expression sits at the ceiling"
+              let node = withPredicate atCeiling
+              Expect.equal (ModelWire.decodeNode (ModelWire.encodeNode node)) (Ok node) "round trip"
+
+          testCase "a tree nested past the grammar's depth raises ModelTreeBoundsException at every encoder"
+          <| fun _ ->
+              Expect.equal ModelWire.maxTreeLevels 4 "model, source, table, column"
+              let deep = modelChain RulesTests.deepLevels
+              let state: ModelState = { Root = deep; Retired = Set.empty }
+
+              raisesTreeBound "encodeNodeJson" (fun () -> ModelWire.encodeNodeJson deep)
+              raisesTreeBound "encodeStateJson" (fun () -> ModelWire.encodeStateJson state)
+              raisesTreeBound "encodeOpJson" (fun () -> ModelWire.encodeOpJson (ModelOp.Add("n:0", deep)))
+              raisesTreeBound "encodeNode" (fun () -> ModelWire.encodeNode deep)
+              raisesTreeBound "encodeState" (fun () -> ModelWire.encodeState state)
+              raisesTreeBound "encodeOp" (fun () -> ModelWire.encodeOp (ModelOp.Add("n:0", deep)))
+
+              raisesTreeBound "streamWitness.Encode" (fun () ->
+                  ModelWire.streamWitness.Encode(ModelOp.Add("n:0", deep)))
+
+              raisesTreeBound "one level past" (fun () ->
+                  ModelWire.encodeNode (modelChain (ModelWire.maxTreeLevels + 1)))
+
+              let atCeiling = modelChain ModelWire.maxTreeLevels
+
+              Expect.equal
+                  (ModelWire.decodeNode (ModelWire.encodeNode atCeiling))
+                  (Ok atCeiling)
+                  "at the ceiling: round trip"
+
+          testCase "a tree document nested past the grammar's depth is a typed wire error at every decode entry"
+          <| fun _ ->
+              let shapeError what (r: Result<'a, WireError>) =
+                  match r with
+                  | Error(WireError.WrongShape(_, expected)) ->
+                      Expect.stringContains expected "nested at most 4 levels" (what + ": names the ceiling")
+                  | other -> failtestf "%s: expected WrongShape, got %A" what (other |> Result.map ignore)
+
+              let doc = modelChainDoc RulesTests.deepLevels
+
+              RulesTests.onSmallStack (fun () -> ModelWire.decodeNodeJson doc)
+              |> shapeError "decodeNodeJson"
+
+              RulesTests.onSmallStack (fun () -> ModelWire.decodeStateJson (stateOf doc))
+              |> shapeError "decodeStateJson"
+
+              RulesTests.onSmallStack (fun () ->
+                  ModelWire.decodeOpJson (JObj [ "$type", JStr "add"; "parent", JStr "n:0"; "node", doc ]))
+              |> shapeError "decodeOpJson"
+
+              let past = modelChainDoc (ModelWire.maxTreeLevels + 1)
+
+              RulesTests.onSmallStack (fun () -> ModelWire.decodeNode (Canonical.write Rendering.CrossHost past))
+              |> shapeError "decodeNode one level past"
+
+              Expect.equal
+                  (codeOf (ModelWire.decodeNodeJson past))
+                  "DB-WIRE-WRONG-SHAPE"
+                  "the refusal carries the stable code"
+
+              Expect.isOk (ModelWire.decodeNodeJson (modelChainDoc ModelWire.maxTreeLevels)) "at the ceiling it decodes"
+
+          testCase "a tree the reducer builds never nests past the ceiling: a deeper add is refused as an illegal child"
+          <| fun _ ->
+              let state = ModelOps.ofRoot Sample.model
+
+              // `model` under `model` is no legal child, so a chain the reducer admits stops at the grammar.
+              match ModelOps.apply (ModelOp.Add(Sample.model.Id, modelChain 3)) state with
+              | Error(ModelRejection.IllegalChild _) -> ()
+              | other -> failtestf "expected IllegalChild, got %A" (other |> Result.map ignore) ]
