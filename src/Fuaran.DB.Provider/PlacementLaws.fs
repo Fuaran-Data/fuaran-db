@@ -328,7 +328,10 @@ module PlacementLaws =
                   On = "s"
                   Values = "id"
                   Agg = Count } ]
+          // a distinct (DECISIONS.md D45): lowered over the orders when their amount is drawn exact, refused
+          // over a float amount or the touches' weights; over a flag, whose rows repeat
           [ Distinct ]
+          [ Project [ "b", "b" ]; Distinct ]
           // a window whose order no key makes total, which never lowers (DECISIONS.md D39)
           [ Window
                 { PartitionBy = [ "s" ]
@@ -989,6 +992,8 @@ module PlacementLaws =
         let coherentR: string option ref = ref None
         let purityR: string option ref = ref None
         let totalityR: string option ref = ref None
+        let distinctR: string option ref = ref None
+        let distincts = Tally()
 
         sample seed iterations
         |> List.iteri (fun i c ->
@@ -1071,6 +1076,79 @@ module PlacementLaws =
                 match requestTextIn dialect c.Model lowered.Statement with
                 | Some why -> note requestR (sprintf "%s: %s; text: %s" at why lowered.Statement.Text)
                 | None -> ()
+
+                // A distinct (DECISIONS.md D45) lowers only where every column it compares is one the engine
+                // compares as the reference does, and is refused only naming such a column.
+                let unequal (k: int) : (string * ColumnType) option option =
+                    match
+                        reference
+                            { c with
+                                Pipeline = List.take k planned }
+                    with
+                    | Ok t ->
+                        t.Schema
+                        |> List.tryFind (fun f ->
+                            f.Type = FloatType || Option.isSome (dialect.Refuses(Construct.Distinct f.Type)))
+                        |> Option.map (fun f -> f.Name, f.Type)
+                        |> Some
+                    | Error _ -> None
+
+                // The pipeline through the distinct alone, lowered whole, against the reference over the same
+                // steps: what a later step does cannot hide a row the distinct kept or lost.
+                let throughDistinct (k: int) =
+                    let prefix = List.take (k + 1) planned
+
+                    match FoldSplit.lowerUnchecked c.Model dialect c.Operands c.Source prefix c.Bindings None with
+                    | Ok l when List.isEmpty l.Suffix ->
+                        let upTo = { c with Pipeline = prefix }
+
+                        match placed execute upTo l, reference upTo with
+                        | Answered(Ok a), Ok b when ColumnCodec.encode (Embedded a) <> ColumnCodec.encode (Embedded b) ->
+                            note
+                                distinctR
+                                (sprintf
+                                    "%s: the distinct at step %d answered %A; the reference's, %A (pipeline=%A)"
+                                    at
+                                    (k + 1)
+                                    a
+                                    b
+                                    prefix)
+                        | Answered(Ok a), Ok _ when Table.rowCount a > 0 -> bump distincts "distinct over rows"
+                        | _ -> ()
+                    | _ -> ()
+
+                planned
+                |> List.take split.Lowered
+                |> List.indexed
+                |> List.iter (fun (k, step) ->
+                    match step with
+                    | Distinct ->
+                        bump distincts "distinct lowered"
+
+                        match unequal k with
+                        | Some(Some(name, ty)) ->
+                            note distinctR (sprintf "%s: a distinct over column '%s' (%A) was lowered" at name ty)
+                        | _ -> ()
+
+                        throughDistinct k
+                    | _ -> ())
+
+                match split.Boundary with
+                | Some(Refusal.DistinctNotLowered(step, column, _)) ->
+                    bump distincts "distinct refused"
+
+                    match unequal (step - 1) with
+                    | Some(Some(name, _)) when name = column -> ()
+                    | Some other ->
+                        note
+                            distinctR
+                            (sprintf
+                                "%s: a distinct was refused naming '%s'; the first column refused is %A"
+                                at
+                                column
+                                other)
+                    | None -> ()
+                | _ -> ()
 
                 if
                     FoldSplit.lowerUnchecked c.Model dialect c.Operands c.Source c.Pipeline c.Bindings None
@@ -1224,6 +1302,11 @@ module PlacementLaws =
               countR.Value
           LawResult.subject
               family
+              "a distinct lowers only over columns the engine compares as the reference does, and then equals the reference"
+              iterations
+              distinctR.Value
+          LawResult.subject
+              family
               "every statement is built from the model and its parameters alone: no request text"
               iterations
               requestR.Value
@@ -1290,6 +1373,11 @@ module PlacementLaws =
               "count"
               seed
               (tallied countSites [ "count lowered"; "count after a left join"; "count inside a grouped operand" ])
+          SampleAdequacy.reached
+              family
+              "distinct"
+              seed
+              (tallied distincts [ "distinct lowered"; "distinct over rows"; "distinct refused" ])
           SampleAdequacy.reached
               family
               "side of the split"

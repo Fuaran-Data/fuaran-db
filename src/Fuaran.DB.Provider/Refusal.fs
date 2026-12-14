@@ -21,9 +21,9 @@ type Refusal =
     | UnknownSource of table: string * tables: string list
     /// The rows at this step carry no columns, which no statement can select.
     | EmptyRow of step: int
-    /// A verb outside the declared subset (`window`, `unpivot`, `distinct`, `union`, `intersect`,
-    /// `except`, and the verbs a planned pipeline never carries), or a `derive` whose column's type the
-    /// schema does not decide (DECISIONS.md D15).
+    /// A verb outside the declared subset (`unpivot`, `union`, `intersect`, `except`, and the verbs a
+    /// planned pipeline never carries), or a `derive` whose column's type the schema does not decide
+    /// (DECISIONS.md D15).
     | VerbNotLowered of step: int * verb: string
     /// A pivot, which never lowers: it turns data values into identifiers.
     | PivotNeverLowers of step: int
@@ -70,6 +70,10 @@ type Refusal =
     /// depends on how ties in its order fall and the model does not show its order total, or its
     /// function carries an argument the statement's form has no place for. `reason` says which.
     | WindowNotLowered of step: int * fn: WindowFn * reason: string
+    /// A distinct the provider does not lower (DECISIONS.md D45): the engine would compare `column` by an
+    /// equality that is not the reference's. A float, whatever the dialect, or a column whose type the
+    /// dialect refuses to compare for a distinct (`Construct.Distinct`). `reason` says which.
+    | DistinctNotLowered of step: int * column: string * reason: string
 
 /// Reading a refusal.
 [<RequireQualifiedAccess>]
@@ -99,6 +103,7 @@ module Refusal =
         | Refusal.MayRefuse _ -> "mayRefuse"
         | Refusal.Untyped _ -> "untyped"
         | Refusal.WindowNotLowered _ -> "windowNotLowered"
+        | Refusal.DistinctNotLowered _ -> "distinctNotLowered"
 
     /// Every tag, in declaration order.
     let allTags =
@@ -122,7 +127,8 @@ module Refusal =
           "dialectRefuses"
           "mayRefuse"
           "untyped"
-          "windowNotLowered" ]
+          "windowNotLowered"
+          "distinctNotLowered" ]
 
     /// The step the refusal names; 0 for a refusal of the source.
     let step (r: Refusal) : int =
@@ -147,7 +153,8 @@ module Refusal =
         | Refusal.DialectRefuses(s, _, _)
         | Refusal.MayRefuse(s, _)
         | Refusal.Untyped(s, _)
-        | Refusal.WindowNotLowered(s, _, _) -> s
+        | Refusal.WindowNotLowered(s, _, _)
+        | Refusal.DistinctNotLowered(s, _, _) -> s
 
     /// A window function as the pipeline's wire names it (DECISIONS.md D39).
     let windowName (fn: WindowFn) : string =
@@ -197,6 +204,7 @@ module Refusal =
                  |> Option.defaultValue "")
                 (List.length partition)
                 (List.length order)
+        | Construct.Distinct ty -> sprintf "a distinct over a %s column" (ColumnType.tag ty)
 
     /// The refusal as one sentence, naming the rule that placed it.
     let describe (r: Refusal) : string =
@@ -282,6 +290,12 @@ module Refusal =
                 "step %d is a %s window, which the provider does not lower (%s); it runs locally"
                 s
                 (windowName fn)
+                reason
+        | Refusal.DistinctNotLowered(s, column, reason) ->
+            sprintf
+                "step %d is a distinct over column '%s', which the provider does not lower (%s); it runs locally"
+                s
+                column
                 reason
 
     /// Structured, machine-actionable remedy payload for a lowering refusal.
@@ -376,6 +390,14 @@ module Refusal =
                 sprintf
                     "evaluate the %s window in memory (%s), or order it by columns a declared key or a grouping's keys make total"
                     (windowName fn)
+                    reason }
+        | Refusal.DistinctNotLowered(_, column, reason) ->
+            { Code = c
+              Action = RemedyAction.EvaluateInMemory "distinct"
+              Summary =
+                sprintf
+                    "evaluate the distinct on the in-memory side of the fold boundary (column '%s': %s)"
+                    column
                     reason }
 
 /// Why an admitted append lowers to no statement (DECISIONS.md D34). A write has no fold boundary — no

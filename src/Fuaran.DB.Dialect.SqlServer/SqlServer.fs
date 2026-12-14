@@ -340,6 +340,12 @@ module SqlServer =
             else
                 None
         | Construct.Window(fn, reads, partition, order) -> windowRefusal fn reads partition order
+        // A distinct's comparison of a column (DECISIONS.md D45): T-SQL groups strings under the column's
+        // collation, which can fold case, and ignores trailing spaces in any collation.
+        | Construct.Distinct StringType ->
+            Some
+                "T-SQL compares strings under the column's collation, which can fold case, and ignores trailing spaces, so it can keep one row where the reference keeps two"
+        | Construct.Distinct _ -> None
 
     /// A function or an operator over rendered arguments; only what `refuses` admits is reached.
     let rec private render (c: Construct) (args: string list) : string =
@@ -424,7 +430,9 @@ module SqlServer =
         | Construct.Rounding _
         | Construct.EmptyList
         | Construct.Interpolation
-        | Construct.Append _ -> one args
+        | Construct.Append _
+        // Never rendered: a distinct is a grouping on every column (DECISIONS.md D45).
+        | Construct.Distinct _ -> one args
         | Construct.Window(fn, reads, partition, order) -> windowCall fn reads partition order args
 
     /// An aggregate over a rendered column of this type.

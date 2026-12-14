@@ -830,6 +830,32 @@ let private generateCase (seed: int) : FuzzCase =
         steps.Add step
         cols <- cols @ [ "w_fn" ]
 
+    // 5c. A distinct (DECISIONS.md D45) on every fifth seed, under row-level grants only: the SafeAggregate
+    // normal form admits none. Chosen by the seed, not drawn, so the rest of the case is drawn as before. With no
+    // grouping, over a projection of columns that repeat and hold nulls, a decimal or an instant among them on
+    // some seeds, so whole rows repeat; after a grouping, over its keys and aggregates, a float mean among them,
+    // which no dialect lowers. Its rows are unique, so every column orders them totally.
+    if (profile = RowLevelMultiJoin || profile = BoundaryAndTemporal) && seed % 5 = 2 then
+        if not doGroupBy then
+            let wanted =
+                List.item
+                    ((seed / 5) % 4)
+                    [ [ "tag"; "flag" ]
+                      [ "day"; "flag"; "fk" ]
+                      [ "tag"; "amt" ]
+                      [ "fk"; "at_ms"; "tag" ] ]
+
+            let keep =
+                match wanted |> List.filter (fun c -> List.contains c cols) with
+                | [] -> [ "id" ]
+                | present -> present
+
+            steps.Add(Project [ for c in keep -> c, c ])
+            cols <- keep
+
+        steps.Add Distinct
+        tieCols <- cols
+
     // 6. Sort + Limit (or intentional UnorderedLimit with Limit >= 1000 so bag equality holds).
     let unorderedOnly = (profile = BoundaryAndTemporal && below 5 = 0)
 
@@ -1228,7 +1254,7 @@ let tests =
     testList
         "differential fuzzing"
         [ testCase
-              "seeded cases reach multi-way _right_2/_right_3 collisions, MinGroupSize, boundary decimals, temporal ops, Cast, Quotient, Derive, GroupBy, Window, Sort and Limit"
+              "seeded cases reach multi-way _right_2/_right_3 collisions, MinGroupSize, boundary decimals, temporal ops, Cast, Quotient, Derive, GroupBy, Window, Distinct, Sort and Limit"
           <| fun _ ->
               if cases.Length > 1 then
                   let hasMultiJoin2 =
@@ -1281,6 +1307,14 @@ let tests =
                               | _ -> false)
                       )
 
+                  let hasDistinct =
+                      cases
+                      |> List.exists (
+                          hasStep (function
+                              | Distinct -> true
+                              | _ -> false)
+                      )
+
                   let jsonAll =
                       cases |> List.map (fun c -> encodePipelineJson c.Pipeline) |> String.concat "\n"
 
@@ -1294,6 +1328,7 @@ let tests =
                   Expect.isTrue hasSort "generator exercises Sort"
                   Expect.isTrue hasLimit "generator exercises Limit"
                   Expect.isTrue hasWindow "generator exercises Window"
+                  Expect.isTrue hasDistinct "generator exercises Distinct (D45)"
                   Expect.stringContains jsonAll "datePart" "generator exercises DatePart"
                   Expect.stringContains jsonAll "dateDiffDays" "generator exercises DateDiffDays"
                   Expect.stringContains jsonAll "dateTrunc" "generator exercises DateTrunc (D42)"
@@ -1315,6 +1350,21 @@ let tests =
               printfn
                   "differential fuzz (offline): %d seed(s) agreed across DataFrame, ReferenceDialect, SqlServer lowering, and PostgreSql lowering"
                   cases.Length
+
+          testCase "differential parity against in-process DuckDB over the cases that carry a distinct (D45)"
+          <| fun _ ->
+              let withDistinct =
+                  cases
+                  |> List.filter (
+                      hasStep (function
+                          | Distinct -> true
+                          | _ -> false)
+                  )
+
+              DuckDbTests.withInMemoryDb (fun conn ->
+                  runLiveDialectFuzz DuckDb.dialect (DuckDbTests.duckDbHost conn) withDistinct)
+
+              printfn "differential fuzz (distinct, duckdb, in process): %d seed(s) agreed" withDistinct.Length
 
           testCase "capped differential: above its row cap, a case is answered as the reference, trimmed, or refused"
           <| fun _ ->

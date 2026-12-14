@@ -67,6 +67,11 @@ type Construct =
         reads: ColumnType option *
         partition: ColumnType list *
         order: (ColumnType * SortDir) list
+    /// A distinct's comparison of a column of this type (DECISIONS.md D45): the engine keeps one row of
+    /// every set of rows equal in every column, so a column's equality decides which rows are one. Asked
+    /// once per column of the distinct, in order. A distinct renders as a grouping on every column with no
+    /// aggregate, never through `RenderFunction`.
+    | Distinct of ColumnType
 
 /// A scalar expression of the statement, over the columns of the relation it is evaluated in.
 /// There is no literal case: every value is a parameter.
@@ -140,7 +145,8 @@ type Relation =
         on: (string * string) list *
         columns: (Pick * Output) list
     /// One row per distinct key, keys then aggregates. `NonEmpty` drops the one row a keyless
-    /// aggregate over no rows answers in SQL, which the reference evaluator does not answer.
+    /// aggregate over no rows answers in SQL, which the reference evaluator does not answer. A lowered
+    /// `Distinct` is this case keyed by every column of its input, with no aggregate (DECISIONS.md D45).
     | Aggregate of Relation * keys: (string * Output) list * aggregates: (AggFn * string * Output) list * nonEmpty: bool
     /// The input's rows with each output computed from them: a column carried through is a
     /// `Scalar.Column`, a derived one its expression (DECISIONS.md D15). One `SELECT` of expressions.

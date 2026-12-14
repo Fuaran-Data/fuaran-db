@@ -117,6 +117,10 @@ reference evaluator. The conformance kit has a fixture that reaches each one.
 | `CumulMax`, `CumulMin` over a float, a string, a boolean or a timestamp | not measured |
 | `RollingMean` | the reference averages a trailing frame in floating point, summed in its own order; not measured |
 
+A distinct lowers as a grouping on every column (`DECISIONS.md` D45): strings are read under the binary collation, so
+every column type but a float compares as the reference's token does. One over a float column is refused by the provider on every
+dialect, before this one is asked, and runs locally.
+
 ## Every difference it pins
 
 | Difference | How it is pinned | Fixture | On the engine (DuckDB v1.5.6) |

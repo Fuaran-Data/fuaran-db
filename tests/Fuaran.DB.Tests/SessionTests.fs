@@ -2688,9 +2688,13 @@ let private trimmedPipeline: Transform list =
     [ Filter(Binary(StartsWith, Col "channel", Lit(Str "w")))
       Limit(Slot.Lit 1, Slot.Lit 0) ]
 
-/// Read by a distinct, which the reference dialect does not lower and which reads across rows.
+/// Read by a filter the reference dialect does not lower, so the distinct after it is left after the split
+/// too, where it reads across rows (a distinct the dialect can lower leaves nothing to read, D45).
 let private acrossPipeline: Transform list =
-    [ Project [ "channel", "channel" ]; Distinct; Limit(Slot.Lit 2, Slot.Lit 0) ]
+    [ Filter(Binary(StartsWith, Col "channel", Lit(Str "w")))
+      Project [ "channel", "channel" ]
+      Distinct
+      Limit(Slot.Lit 2, Slot.Lit 0) ]
 
 /// A session over the capped shop: `q1` trimmed at the cap, `q2` refused over a cut result.
 let private cappedSession () : Session * Result<Table, RunFailure> * Result<Table, RunFailure> =
@@ -2738,7 +2742,7 @@ let rowCapTests =
 
               match across with
               | Error(RunFailure.RowCapReached r) ->
-                  Expect.equal (r.MaxRows, r.Step, r.Verb) (2, 2, "distinct") "q2: the cap and the distinct"
+                  Expect.equal (r.MaxRows, r.Step, r.Verb) (2, 4, "distinct") "q2: the cap and the distinct"
               | other -> failtestf "q2: %A" other
 
               let q1 = s.State.Requests.["q1"]

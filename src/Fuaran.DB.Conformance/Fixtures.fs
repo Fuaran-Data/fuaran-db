@@ -1392,6 +1392,78 @@ module Fixtures =
               "the Monday that begins each day's week, run after the statement"
               [ Derive("w", trunc "week" (Col "day")) ] ]
 
+    /// The distinct (DECISIONS.md D45): over one column and several, with nulls and with rows equal in every
+    /// column, over no rows, before a filter, after a grouping, under a grouping, and followed by a page; over
+    /// strings that differ only in surrounding white space; and over a float, which no dialect lowers. Where a
+    /// dialect refuses a column's comparison (SQL Server, a string) the distinct runs locally and agrees.
+    let distincts: Fixture list =
+        let project (columns: string list) = Project [ for c in columns -> c, c ]
+
+        [ fixture
+              "distinct-one-column"
+              "the channels, each once: a null is one value"
+              "orders"
+              [ project [ "channel" ]; Distinct ]
+          fixture
+              "distinct-several-columns"
+              "the channel and customer pairs, each once: two orders share a pair, nulls in either column"
+              "orders"
+              [ project [ "channel"; "cust" ]; Distinct ]
+          fixture
+              "distinct-equal-rows"
+              "the day and flag pairs, each once: two pairs repeat whole, one of them null in its flag"
+              "orders"
+              [ project [ "day"; "flag" ]; Distinct ]
+          fixture
+              "distinct-exact-types"
+              "the amount and instant pairs, each once: a decimal and a timestamp compared as values"
+              "orders"
+              [ project [ "amount"; "at"; "qty" ]; Distinct ]
+          fixture
+              "distinct-no-rows"
+              "a distinct over no rows answers none"
+              "orders"
+              [ Filter(gt (Col "qty") (int 100)); project [ "channel"; "cust" ]; Distinct ]
+          fixture
+              "distinct-white-space"
+              "the notes, each once: strings that differ only in white space are distinct, nulls one value"
+              "orders"
+              [ project [ "note" ]; Distinct ]
+          fixture
+              "distinct-then-filter"
+              "the channel and customer pairs, each once, then those of a customer above 1"
+              "orders"
+              [ project [ "channel"; "cust" ]; Distinct; Filter(gt (Col "cust") (int 1)) ]
+          fixture
+              "distinct-after-grouping"
+              "the order counts per customer, each count once"
+              "orders"
+              [ GroupBy([ "cust" ], [ agg "n" Count "id" ]); project [ "n" ]; Distinct ]
+          fixture
+              "distinct-then-grouping"
+              "the customers of each channel, counted once each"
+              "orders"
+              [ project [ "channel"; "cust" ]
+                Distinct
+                GroupBy([ "channel" ], [ agg "customers" Count "cust" ]) ]
+          ordered
+              "distinct-then-page"
+              "the first three channels in order, each once"
+              [ project [ "channel" ]
+                Distinct
+                Sort [ Slot.Lit "channel", Asc ]
+                Limit(Slot.Lit 3, Slot.Lit 0) ]
+          fixture
+              "distinct-float-local"
+              "the readings' weights, each once: a float column is never lowered, so the distinct runs locally"
+              "readings"
+              [ project [ "w" ]; Distinct ]
+          fixture
+              "distinct-whole-row-local"
+              "every order once: the row holds a float, so the distinct runs locally"
+              "orders"
+              [ Distinct ] ]
+
     /// Every fixture of the kit.
     let all: Fixture list =
         subset
@@ -1405,6 +1477,7 @@ module Fixtures =
         @ windows
         @ quotients
         @ calendar
+        @ distincts
 
     // ---- reads above a row cap (DECISIONS.md D36) ----
 
@@ -1450,8 +1523,12 @@ module Fixtures =
               [ Sort [ Slot.Lit "id", Asc ]; running; Limit(Slot.Lit 2, Slot.Lit 0) ]
           read
               "capped-distinct"
-              "a distinct left after the split: reads across the cut rows"
+              "a distinct that lowers (D45): nothing reads across rows after the split, so the closing limit is kept"
               [ Project [ "channel", "channel" ]; Distinct; Limit(Slot.Lit 3, Slot.Lit 0) ]
+          read
+              "capped-distinct-local"
+              "a distinct over a float, which never lowers: left after the split, it reads across the cut rows"
+              [ Project [ "price", "price" ]; Distinct; Limit(Slot.Lit 3, Slot.Lit 0) ]
           read
               "capped-pivot"
               "a pivot left after the split: reads across the cut rows"

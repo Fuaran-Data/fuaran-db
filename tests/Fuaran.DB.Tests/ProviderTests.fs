@@ -3006,9 +3006,160 @@ let writeTests =
 
               Expect.isError (ReferenceDialect.append w Map.empty) "no such table" ]
 
+// ---- Phase 107: a distinct lowered as a grouping on every column (DECISIONS.md D45) ----
+
+/// The in-memory engine over the kit's seed.
+let private seedEngine (s: Statement) : Result<Cell list list, HostFailure> =
+    ReferenceDialect.execute s Fixtures.physical
+    |> Result.mapError HostFailure.Refused
+
+/// The column a fixture's distinct must be refused over through `dialect`, or `None` where it lowers: a
+/// float through every dialect, a string through SQL Server's.
+let private distinctRefusedOver (dialect: Dialect) (f: Fixture) : string option =
+    match f.Id with
+    | "distinct-float-local" -> Some "w"
+    | "distinct-whole-row-local" -> Some "price"
+    | _ when dialect.Name <> SqlServer.dialect.Name -> None
+    | "distinct-one-column"
+    | "distinct-several-columns"
+    | "distinct-no-rows"
+    | "distinct-then-filter"
+    | "distinct-then-grouping"
+    | "distinct-then-page" -> Some "channel"
+    | "distinct-white-space" -> Some "note"
+    | _ -> None
+
+let private shippedDialects =
+    [ d; SqlServer.dialect; PostgreSql.dialect; DuckDb.dialect ]
+
+[<Tests>]
+let distinctTests =
+    testList
+        "a distinct lowered as a grouping on every column (Phase 107)"
+        [ testCase "each distinct fixture agrees with the reference through every shipped dialect, lowered or not"
+          <| fun _ ->
+              for dialect in shippedDialects do
+                  for f in Fixtures.distincts do
+                      let r = Kit.runFixture dialect seedEngine f
+                      Expect.equal r.Verdict Verdict.Agreed (sprintf "%s through %s" f.Id dialect.Name)
+
+                      match distinctRefusedOver dialect f, r.Boundary with
+                      | Some column, Some(Refusal.DistinctNotLowered(_, named, why)) ->
+                          Expect.equal named column (sprintf "%s through %s: the column named" f.Id dialect.Name)
+                          Expect.isNonEmpty why "a reason is given"
+                      | Some column, other ->
+                          failtestf
+                              "%s through %s: expected a refusal naming '%s', got %A"
+                              f.Id
+                              dialect.Name
+                              column
+                              other
+                      | None, Some(Refusal.DistinctNotLowered _ as refused) ->
+                          failtestf "%s through %s: refused %A" f.Id dialect.Name refused
+                      | None, _ -> ()
+
+          testCase "an admitted distinct lowers to one statement with no step left, and carries no request text"
+          <| fun _ ->
+              for dialect in shippedDialects do
+                  for f in Fixtures.distincts do
+                      if Option.isNone (distinctRefusedOver dialect f) then
+                          // The fixture without the kit's closing limit, which an unordered read leaves local.
+                          let pipeline =
+                              match List.rev f.Pipeline with
+                              | Limit _ :: rest when not f.Ordered -> List.rev rest
+                              | _ -> f.Pipeline
+
+                          match
+                              FoldSplit.lowerUnchecked Fixtures.model dialect [] (Ref f.Source) pipeline f.Bindings None
+                          with
+                          | Error r -> failtestf "%s through %s: %s" f.Id dialect.Name (Refusal.describe r)
+                          | Ok l ->
+                              Expect.isEmpty l.Suffix (sprintf "%s through %s: nothing left" f.Id dialect.Name)
+
+                              Expect.isNone
+                                  (PlacementLaws.requestTextIn dialect Fixtures.model l.Statement)
+                                  (sprintf "%s through %s: no request text" f.Id dialect.Name)
+
+                              if dialect.Name = d.Name then
+                                  Expect.isNone
+                                      (textOffence Fixtures.model l.Statement)
+                                      (f.Id + ": the text writes no value")
+
+          testCase "a distinct renders as a grouping on every column, with no aggregate and no HAVING"
+          <| fun _ ->
+              let l = lower [ Project [ "s", "s"; "b", "b" ]; Distinct ] Bindings.none
+              Expect.isEmpty l.Suffix "nothing left"
+
+              match l.Statement.Form with
+              | Relation.Aggregate(Relation.Select(_, columns), keys, [], false) ->
+                  Expect.equal (keys |> List.map snd) (columns |> List.map snd) "keyed by every column, in order"
+              | other -> failtestf "the form: %A" other
+
+              Expect.stringContains l.Statement.Text "GROUP BY" "a grouping"
+              Expect.isFalse (l.Statement.Text.Contains "HAVING") "no HAVING: a distinct over no rows answers none"
+
+          testCase "a refused distinct names its column and reason, never a bare verb, and its remedy runs it locally"
+          <| fun _ ->
+              let refusal =
+                  match
+                      FoldSplit.lowerUnchecked
+                          Fixtures.model
+                          SqlServer.dialect
+                          []
+                          (Ref "orders")
+                          [ Project [ "cust", "cust"; "channel", "channel" ]; Distinct ]
+                          Bindings.none
+                          None
+                  with
+                  | Ok l -> l.Split.Boundary
+                  | Error r -> failtestf "%A" r
+
+              match refusal with
+              | Some(Refusal.DistinctNotLowered(2, "channel", why) as r) ->
+                  Expect.stringContains why "collation" "SQL Server's reason"
+                  Expect.stringContains (Refusal.describe r) "'channel'" "the description names the column"
+                  Expect.equal (Refusal.tag r) "distinctNotLowered" "its own tag"
+
+                  match (Refusal.remedy r).Action with
+                  | RemedyAction.EvaluateInMemory "distinct" -> ()
+                  | other -> failtestf "the remedy: %A" other
+              | other -> failtestf "the boundary: %A" other
+
+              for dialect in [ PostgreSql.dialect; DuckDb.dialect; d ] do
+                  Expect.isNone
+                      (dialect.Refuses(Construct.Distinct StringType))
+                      (dialect.Name + " compares strings exactly")
+
+              for dialect in shippedDialects do
+                  for ty in [ IntType; DecimalType; BoolType; DateType; TimestampType TimeUnit.Seconds ] do
+                      Expect.isNone
+                          (dialect.Refuses(Construct.Distinct ty))
+                          (sprintf "%s compares a %A as the reference does" dialect.Name ty)
+
+          testCase "the distinct law goes red over an engine whose grouping keeps every row (its falsifier)"
+          <| fun _ ->
+              let keepAll =
+                  rewrite (fun r ->
+                      match r with
+                      | Relation.Aggregate(input, keys, [], _) -> Relation.Select(input, keys)
+                      | other -> other)
+
+              let duplicating: PlacementLaws.Executor =
+                  fun statement tables ->
+                      ReferenceDialect.execute
+                          { statement with
+                              Form = keepAll statement.Form }
+                          tables
+
+              let law =
+                  PlacementLaws.laws d duplicating seed iterations
+                  |> List.find (fun r -> r.Law.StartsWith "a distinct lowers only over columns")
+
+              Expect.isFalse law.Passed "a duplicate row kept is caught" ]
+
 // ---- Phase 103: a step left over that reads across rows, over a row-capped statement (DECISIONS.md D36) ----
 
-/// The seven pipelines over a 1,000-row table inserted in shuffled order, under a declared `MaxRows`
+/// The eight pipelines over a 1,000-row table inserted in shuffled order, under a declared `MaxRows`
 /// of 100: `cat = id % 3`, `k = id % 250`, `tag` one of two, `v = (id * 37) % 101 + 1`. Every pipeline
 /// starts with a filter that lowers and keeps 667 rows.
 module private RowCap =
@@ -3097,14 +3248,22 @@ module private RowCap =
 
     let page (n: int) = Limit(Slot.Lit n, Slot.Lit 0)
 
-    /// The seven cases: id, pipeline, and whether the split leaves a step that reads across rows.
+    /// The eight cases: id, pipeline, and whether the split leaves a step that reads across rows. A distinct
+    /// over an exact column lowers (DECISIONS.md D45), so 3 and 3b leave none; over a float it does not (3c).
     let cases: (string * Transform list * bool) list =
         [ "1 sort, running sum, limit", [ kept; Sort [ Slot.Lit "id", Asc ]; running; page 10 ], true
           "2 running sum, sort, limit", [ kept; running; Sort [ Slot.Lit "id", Asc ]; page 10 ], true
           "2b running sum, sort descending, limit", [ kept; running; Sort [ Slot.Lit "id", Desc ]; page 10 ], true
-          "3 project, distinct, limit", [ kept; Project [ "k", "k" ]; Distinct; page 100 ], true
+          "3 project, distinct, limit", [ kept; Project [ "k", "k" ]; Distinct; page 100 ], false
           "3b project, distinct, sort, limit",
           [ kept; Project [ "k", "k" ]; Distinct; Sort [ Slot.Lit "k", Asc ]; page 20 ],
+          false
+          "3c a float, distinct, limit",
+          [ kept
+            Derive("f", Cast(FloatType, Col "k"))
+            Project [ "f", "f" ]
+            Distinct
+            page 100 ],
           true
           "4 control: sort, limit", [ kept; Sort [ Slot.Lit "id", Asc ]; page 10 ], false
           "5 pivot, limit",
@@ -3374,8 +3533,7 @@ let rowCapTests =
             [ "1 sort, running sum, limit", (2, "sort")
               "2 running sum, sort, limit", (2, "window")
               "2b running sum, sort descending, limit", (2, "window")
-              "3 project, distinct, limit", (4, "distinct")
-              "3b project, distinct, sort, limit", (4, "distinct")
+              "3c a float, distinct, limit", (6, "distinct")
               "5 pivot, limit", (3, "pivot") ]
 
     testList
@@ -3478,7 +3636,7 @@ let rowCapTests =
               | PlacementLaws.CutVerdict.Broken _ -> ()
               | other -> failtestf "an ordered limit answered with other rows: %A" other
 
-          testCase "the seven pipelines over 1,000 rows take the cut law's verdict"
+          testCase "the eight pipelines over 1,000 rows take the cut law's verdict"
           <| fun _ ->
               for id, pipeline, across in RowCap.cases do
                   let l = RowCap.lowered d pipeline

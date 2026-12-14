@@ -736,7 +736,8 @@ let tests =
               Expect.equal
                   (verdicts |> List.map (fun (id, v) -> id, kind v))
                   [ "capped-sort-window", "refused at 1 (sort)"
-                    "capped-distinct", "refused at 2 (distinct)"
+                    "capped-distinct", "agreed"
+                    "capped-distinct-local", "refused at 2 (distinct)"
                     "capped-pivot", "refused at 1 (pivot)"
                     "capped-row-by-row", "trimmed"
                     "capped-short", "refused at 2 (limit)"

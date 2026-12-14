@@ -1,5 +1,67 @@
 # Fuaran.DB — decisions (newest first)
 
+## 2026-12-14 — D45: a distinct lowers as a grouping on every column, where each column compares as the token does (Phase 107)
+
+D4 left `Distinct` unlowered: the reference's identity is the canonical token, which SQL's does not share, and it was
+not measured. This entry measures it column type by column type, lowers a distinct where every column it compares is
+one the engine compares as the token does, and names the column where one is not. Breaking, in the `0.9.0` draft slot:
+`Construct` gains `Distinct of ColumnType` and `Refusal` gains `DistinctNotLowered of step * column * reason`.
+
+1. **What the reference computes.** Read from `Fuaran.Compute` `0.52.0`: `Distinct` keeps the first row of every
+   set of rows whose cells are equal by `cellToken`, in the order they first appear. `GroupBy` partitions on the same
+   token in the same order, so a distinct is the grouping keyed by every column, in order, with no aggregate: the
+   same rows. That is the route it lowers through: `Relation.Aggregate(input, every column, [], false)`, rendered
+   `SELECT … GROUP BY …` with no `HAVING`. It is not keyless, so over no rows SQL answers none, as the reference
+   does. No new relation case, and no change to any dialect's rendering, was needed.
+2. **The equality rule, per type.** The token is type-tagged (a column holds one type), so the question is whether
+   two cells of one column the engine holds equal are the cells the token holds equal.
+   - *Integer, boolean, date:* exact on every engine; a date column holds canonical days.
+   - *Decimal:* the token is the canonical text, under which `1.50` and `1.5` are one value; the engines compare
+     `numeric` / `DECIMAL` by value. The same rule.
+   - *Timestamp:* a column holds canonical instants, stored as a second and a fraction; equal instants are equal
+     tokens, and the engines compare instants. The same rule.
+   - *String:* the token is the exact string. PostgreSQL reads every string column under `COLLATE "C"` and DuckDB
+     under `COLLATE "POSIX"`, so equality there is byte equality: the same rule. SQL Server groups under the
+     column's collation, which can fold case, and ignores trailing spaces in any collation: **refused**, reason
+     "T-SQL compares strings under the column's collation, which can fold case, and ignores trailing spaces, so it
+     can keep one row where the reference keeps two".
+   - *Float:* the token holds every NaN as one value and `-0.0` as `0.0`; an engine's float equality is its own,
+     and which of two equal floats it keeps is too. **Refused on every dialect**, by the provider before a dialect
+     is asked (the test `uniqueSets` already uses: a float cannot show rows apart).
+   The dialect is asked `Construct.Distinct ty` once per column, in order; the first column refused is the one
+   named.
+3. **The positions that lower.** Wherever the grouping can stand in the lowered prefix: over a scan, a filter, a
+   projection, a derive, a join or a grouping, and under a filter, a grouping, a window or a page. A sort and a
+   limit after a distinct lower as the page over it (`Relation.Ordered` over the aggregate); nothing lowers after a
+   page, as before. The statement's rows carry no order, so the kit compares a lowered distinct as a bag unless a
+   page ends it.
+4. **Each refusal.** `Refusal.DistinctNotLowered(step, column, reason)`, tag `distinctNotLowered`, remedy
+   `EvaluateInMemory "distinct"`: a float column, with the reason in item 2, and on SQL Server a string column, with
+   the dialect's reason. Never a bare `VerbNotLowered`. The distinct and every step after it run locally and answer
+   as they did before this entry.
+5. **The row cap (D36).** A lowered distinct leaves no step to read across rows, so the cut never reaches it: the
+   kit's `capped-distinct` (a projection, a distinct and a limit of three, under a ceiling of three) now agrees,
+   where it was refused. A refused distinct still meets the cut by name: `capped-distinct-local`, over a float, is
+   refused at the distinct as before.
+6. **The evidence.** Twelve kit fixtures (`distinct-*`), over one column and several, with nulls and with rows
+   equal in every column, over no rows, before a filter, after a grouping, under a grouping, followed by a page,
+   over strings that differ only in white space, and over a float, re-emitted under `conformance/`; each agrees
+   with the reference through the reference dialect and the three shipped dialects, and over the in-process DuckDB
+   engine. A placement law: a distinct lowers only over columns the engine compares as the reference does, the
+   prefix through it equals the reference's, and a refusal names a column that is refused; an engine whose
+   grouping keeps every row makes it go red. The differential fuzzer draws a distinct on every fifth seed under
+   row-level grants, over repeating columns with nulls, and runs those cases against in-process DuckDB too.
+7. **The value lookup (D37.6).** D37 declined `Distinct` for the lookup because no dialect lowered it, and named a
+   dialect lowering it as a reason to reopen. Considered, and not taken: the lookup reads a text column, and on SQL
+   Server a distinct over a string is refused where `GroupBy([column], [])` lowers. The grouping it uses is the
+   same statement on the other engines, so the change would make nothing simpler and the SQL Server read local.
+8. **Not changed, and said so.** `GroupBy`'s keys are not held to this rule: the grouping lowers float, decimal and
+   timestamp keys on every dialect and string keys on SQL Server without a key-equality test, the last a declared
+   pinned difference (the SQL Server collation row). This entry decides the distinct only.
+
+*Reopen* when SQL Server's leg can state a binary collation per column, so its string comparison is the token's;
+or when a dialect shows a float equality and representative that are the reference's.
+
 ## 2026-12-14 — D43: every public entry that walks an expression holds it to the bounds first (Phase 108)
 
 D35 put `ExprBounds` (64 levels, 1024 nodes counted per path) in front of admission and named two paths it left
@@ -2898,7 +2960,8 @@ each with what would reopen it.
      order is shown total, or a rank, lowers where the dialect computes its function as the reference does.*
      `Distinct`: its identity is the
      canonical token (`Int 1` is not `Float 1.0`, NaN is one value), which SQL's does not share; not
-     measured. `Unpivot` and the set operations grow or combine rows and were not lowered by the recipe.
+     measured. *Reopened 2026-12-14 by D45: a distinct lowers as a grouping on every column where each column
+     is one the engine compares as the token does — never a float, and never a string on SQL Server.* `Unpivot` and the set operations grow or combine rows and were not lowered by the recipe.
    - **A `Limit` with no `Sort` before it, a `Sort` with no `Limit` after it, and any step after a page do
      not lower**: "row order (a relation is unordered)", 10 lines (`gen-1021`), and "an order-sensitive local
      step after an unordered statement", 3 lines (`probe-order-sensitive-suffix`); the recipe's split stopped

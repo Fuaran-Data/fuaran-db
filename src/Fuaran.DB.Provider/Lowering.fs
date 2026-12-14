@@ -1158,6 +1158,9 @@ module internal Lowering =
         | Count
         | CountDistinct -> false
 
+    /// A float cannot show rows apart: two floats the reference orders as equal can be stored as two.
+    let private provesDistinct (o: Output) : bool = o.Type <> FloatType
+
     /// A `GroupBy` over the relation built so far.
     let private groupBy
         (d: Dialect)
@@ -1240,6 +1243,31 @@ module internal Lowering =
                     Columns = keyCols @ (aggCols |> List.map (fun (_, _, c) -> c))
                     Next = b.Next + List.length aggs }
 
+    /// A `Distinct` over the relation built so far (DECISIONS.md D45): the grouping on every column, in
+    /// order, with no aggregate. The reference keeps one row of every set of rows whose cells are equal by
+    /// their canonical token, and a grouping on every column keeps exactly those rows, so it lowers where
+    /// the engine's equality on each column is the token's: never over a float, and over another type
+    /// unless the dialect refuses to compare it (`Construct.Distinct`). The first column refused is named.
+    let private distinct (d: Dialect) (step: int) (b: Built) : Result<Built, Refusal> =
+        let refused =
+            b.Columns
+            |> List.tryPick (fun c ->
+                if not (provesDistinct c.Output) then
+                    Some(
+                        Refusal.DistinctNotLowered(
+                            step,
+                            c.Output.Name,
+                            "a float column: the reference holds every NaN as one value and -0.0 as 0.0, and which of two equal floats an engine keeps is its own"
+                        )
+                    )
+                else
+                    d.Refuses(Construct.Distinct c.Output.Type)
+                    |> Option.map (fun why -> Refusal.DistinctNotLowered(step, c.Output.Name, why)))
+
+        match refused with
+        | Some r -> Error r
+        | None -> groupBy d step b (b.Columns |> List.map _.Output.Name, [])
+
     // ---- windows (DECISIONS.md D39) ----
 
     /// Does the window function read the column its spec names? The row number, the three ranks and
@@ -1276,9 +1304,6 @@ module internal Lowering =
         | CumulMin
         | RollingSum
         | RollingMean -> true
-
-    /// A float cannot show rows apart: two floats the reference orders as equal can be stored as two.
-    let private provesDistinct (o: Output) : bool = o.Type <> FloatType
 
     /// Sets of a relation's aliases no two of its rows share values on, as the model and the statement's
     /// own steps show them: a table's declared key, followed through filters, renames, pass-through
@@ -1569,7 +1594,7 @@ module internal Lowering =
                 | Derive(name, e) -> next (derive d step b (name, e)) rest
                 | Window spec -> next (window d model step b spec) rest
                 | Unpivot _ -> b, lowered, Some(Refusal.VerbNotLowered(step, "unpivot"))
-                | Distinct -> b, lowered, Some(Refusal.VerbNotLowered(step, "distinct"))
+                | Distinct -> next (distinct d step b) rest
                 | Union _ -> b, lowered, Some(Refusal.VerbNotLowered(step, "union"))
                 | Intersect _ -> b, lowered, Some(Refusal.VerbNotLowered(step, "intersect"))
                 | Except _ -> b, lowered, Some(Refusal.VerbNotLowered(step, "except"))

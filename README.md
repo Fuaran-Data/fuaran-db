@@ -27,7 +27,7 @@ what it can check.
   ([`DECISIONS.md`](DECISIONS.md) D37).
 - **No answer is read across rows the row ceiling cut.** A statement never returns more than one row past the
   declared `MaxRows`; when steps are left to run locally over it, that extra row says the rows were cut. A step
-  that reads across rows (a sort, a window, a distinct, a pivot, a grouping, a join, a set operation) is then
+  that reads across rows (a sort, a window, a distinct left local, a pivot, a grouping, a join, a set operation) is then
   refused by name, never answered over the rows kept ([`DECISIONS.md`](DECISIONS.md) D36).
 - **What passed over a connection is recorded** as its own op-stream, so a published figure can name the
   statement, the schema and the moment it came from.
@@ -80,7 +80,7 @@ things: an answer read from the first `MaxRows` rows (`Answer.TrimmedAt`), given
 by row up to a closing limit those rows fill; or `Unanswered.RowCapReached` (`DB-ROW-CAP-REACHED`), naming the cap and
 the first step that reads across rows, or the closing limit the rows kept could not fill. `FoldSplit.acrossRows` names
 that step before anything runs. The two remedies: raise the declared row limit, or reduce the rows before that step
-with steps that lower (a filter, a grouping, a page), so the statement carries them
+with steps that lower (a filter, a grouping, a distinct, a page), so the statement carries them
 ([`DECISIONS.md`](DECISIONS.md) D36). A session records the cap with the statement and the refusal by its code, and
 a verification bundle states a trim.
 A window lowers where the engine's answer equals the reference's ([`DECISIONS.md`](DECISIONS.md) D39): a rank
@@ -92,6 +92,10 @@ An exact quotient (`Quotient`, `Rounded`) lowers where the dialect divides the o
 exact quotient once, at the scale and under the mode the pipeline names ([`DECISIONS.md`](DECISIONS.md) D41):
 every mode on DuckDB at up to ten places and on PostgreSQL at every scale the reference admits. SQL Server refuses
 each by name, and the quotient runs locally there, as every quotient did before.
+A distinct lowers as a grouping on every column, with no aggregate, where each column is one the engine compares as
+the reference's token does ([`DECISIONS.md`](DECISIONS.md) D45): never a float, on any dialect, and on SQL Server
+never a string, which it compares under the column's collation. A distinct refused names the column and the reason
+(`distinctNotLowered`) and runs locally, as every distinct did before.
 A table outside the engine's default schema is read by stating it: the host that builds the dialect states each
 such table's schema and name, and the provider names it in two parts wherever a statement names a table, each quoted
 by the dialect (`SchemaTables.state`, [`STABILITY.md`](STABILITY.md) 0.6.1). Nothing infers a schema by splitting a

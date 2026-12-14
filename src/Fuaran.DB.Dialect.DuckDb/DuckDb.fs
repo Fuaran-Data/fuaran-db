@@ -424,6 +424,9 @@ module DuckDb =
         // ceiling on their number or on a VALUES list's rows.
         | Construct.Append _ -> None
         | Construct.Window(fn, reads, _, order) -> windowRefusal fn reads order
+        // A distinct's comparison of a column (DECISIONS.md D45): strings are read under the binary
+        // collation, so every type the provider asks about compares as the reference compares it.
+        | Construct.Distinct _ -> None
 
     /// A function or an operator over rendered arguments; only what `refuses` admits is reached.
     let rec private render (c: Construct) (args: string list) : string =
@@ -491,7 +494,9 @@ module DuckDb =
         | Construct.Parameter _
         | Construct.EmptyList
         | Construct.Interpolation
-        | Construct.Append _ -> one args
+        | Construct.Append _
+        // Never rendered: a distinct is a grouping on every column (DECISIONS.md D45).
+        | Construct.Distinct _ -> one args
         | Construct.Window(fn, reads, partition, order) -> windowCall fn reads partition order args
 
     /// An aggregate over a rendered column of this type.

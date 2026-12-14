@@ -134,9 +134,13 @@ evaluator. The conformance kit has a fixture reaching each one.
 | an empty `IN` list | T-SQL cannot spell `IN ()` |
 | an append of more than 1000 rows or 2098 parameters | the engine's ceilings: 1000 row value lists in one `INSERT`, and 2100 parameters less the two a parameterised call spends (`DECISIONS.md` D34) |
 | a window partitioned or ordered by a string | T-SQL compares, partitions and orders strings under the column's collation, which can fold case |
+| a distinct over a string column | T-SQL compares strings under the column's collation, which can fold case, and ignores trailing spaces, so it can keep one row where the reference keeps two (`DECISIONS.md` D45) |
 | `CumulSum`, `RollingSum` over an `int` or a `float` | the reference totals them in floating point, row by row, where T-SQL sums a frame exactly or in its own order |
 | `CumulMax`, `CumulMin` over a `float`, a string, a `bit` or a `datetime2` | not measured |
 | `RollingMean` | the reference averages a trailing frame in floating point, summed in its own order; not measured |
+
+A distinct over columns of any other type lowers as a grouping on every column (`DECISIONS.md` D45). One over a float
+column is refused by the provider on every dialect, before this one is asked, and runs locally.
 
 `Lower`, `Upper`, `Length`, `Median`, `StdDev`, `First`, `Last`, every cast but the four it admits, the
 exact roundings and the empty list are also outside the provider's own declared subset, which refuses them

@@ -112,6 +112,26 @@ and the stream reads (Phase 101, DECISIONS.md D40), and for a window lowered whe
 D41), and for every public entry that walks an expression held to the expression bounds first (Phase 108,
 DECISIONS.md D43), and for an instant's day and a calendar truncation lowered (Phase 99, DECISIONS.md D42).
 
+The slot also carries a distinct lowered as a grouping on every column (Phase 107, DECISIONS.md D45):
+
+- **Breaking — `Construct` gains `Distinct of ColumnType`, last (Phase 107, DECISIONS.md D45).** A case added to a
+  closed union breaks every exhaustive match a consumer has written: a dialect written outside this repository must
+  decide it in `Refuses` (whether its engine compares a column of that type as the reference's token does) and in
+  its renderer, which never reaches it, since a distinct renders as a grouping. The three shipped dialects decide it:
+  SQL Server refuses a string column, PostgreSQL and DuckDB admit every type asked.
+- **Breaking — `Refusal` gains `DistinctNotLowered of step: int * column: string * reason: string`, last, tag
+  `distinctNotLowered` (Phase 107, DECISIONS.md D45).** A distinct the provider does not lower names the first
+  column it would compare by another equality and says why; it replaces `VerbNotLowered(step, "distinct")`, which a
+  distinct no longer answers.
+- **Behavioural — a distinct lowers (Phase 107, DECISIONS.md D45).** Where no column is a float, and on SQL Server
+  none is a string, `Distinct` lowers as `GROUP BY` every column with no aggregate, at any position the grouping
+  lowers at, and a sort and a limit after it lower as the page over it. A read above its row ceiling that ends in
+  such a distinct and a limit is answered where it was refused (`RowCapReached`). `PlacementLaws.laws` gains the
+  distinct law and its sample adequacy.
+- **Corpus (Phase 107).** The kit gains `Fixtures.distincts`, twelve fixtures (`distinct-*`), and the capped read
+  `capped-distinct-local`; `conformance/` is re-emitted with them. `capped-distinct` keeps its id and pipeline and
+  now agrees.
+
 - **Breaking — `Fuaran.Compute` moves to `0.52.0`, whose `ScalarFn` gains `DateTrunc` (Phase 99, DECISIONS.md
   D42).** A case added to a closed union is breaking by the rule, though it arrives through the dependency: every
   exhaustive match a consumer writes over `ScalarFn` decides the new case, and a dialect written outside this
