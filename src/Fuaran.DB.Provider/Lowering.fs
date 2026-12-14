@@ -504,6 +504,8 @@ module internal Lowering =
         | Relation.Aggregate(input, keys, aggregates, nonEmpty) ->
             Relation.Aggregate(renumber f input, keys, aggregates, nonEmpty)
         | Relation.Ordered(input, keys, limit, offset) -> Relation.Ordered(renumber f input, keys, f limit, f offset)
+        | Relation.Window(input, fn, reads, partition, order, output) ->
+            Relation.Window(renumber f input, fn, reads, partition, order, output)
 
     /// Append one hoisted temporary column via `Relation.Derive` onto `b`.
     let private appendHoisted
@@ -1154,6 +1156,223 @@ module internal Lowering =
                     Columns = keyCols @ (aggCols |> List.map (fun (_, _, c) -> c))
                     Next = b.Next + List.length aggs }
 
+    // ---- windows (DECISIONS.md D39) ----
+
+    /// Does the window function read the column its spec names? The row number, the three ranks and
+    /// the bucket number are computed from the order alone.
+    let private windowReads (fn: WindowFn) : bool =
+        match fn with
+        | RowNumber
+        | Rank
+        | DenseRank
+        | CompetitionRank
+        | NTile _ -> false
+        | Lag
+        | Lead
+        | CumulSum
+        | CumulMax
+        | CumulMin
+        | RollingSum
+        | RollingMean -> true
+
+    /// Does the function's answer depend on how ties in its order fall? The three ranks read only the
+    /// order keys' values, so a tied block shares one rank in whatever order its rows fall; every other
+    /// function reads the rows in sequence.
+    let tieSensitive (fn: WindowFn) : bool =
+        match fn with
+        | Rank
+        | DenseRank
+        | CompetitionRank -> false
+        | RowNumber
+        | NTile _
+        | Lag
+        | Lead
+        | CumulSum
+        | CumulMax
+        | CumulMin
+        | RollingSum
+        | RollingMean -> true
+
+    /// A float cannot show rows apart: two floats the reference orders as equal can be stored as two.
+    let private provesDistinct (o: Output) : bool = o.Type <> FloatType
+
+    /// Sets of a relation's aliases no two of its rows share values on, as the model and the statement's
+    /// own steps show them: a table's declared key, followed through filters, renames, pass-through
+    /// derives and joins that cannot repeat a row; a grouping's keys; and the empty set for a keyless
+    /// grouping, which answers at most one row. A set holding a float column is never one.
+    let rec private uniqueSets (model: ModelNode) (r: Relation) : Set<string> list =
+        let through (pairs: (string * string) list) (sets: Set<string> list) =
+            sets
+            |> List.choose (fun s ->
+                let mapped =
+                    s
+                    |> Set.toList
+                    |> List.map (fun a -> pairs |> List.tryFind (fun (src, _) -> src = a) |> Option.map snd)
+
+                if mapped |> List.forall Option.isSome then
+                    Some(mapped |> List.map Option.get |> Set.ofList)
+                else
+                    None)
+
+        match r with
+        | Relation.Scan(physical, columns) ->
+            Model.tables model
+            |> List.tryFind (fun (_, spec) -> spec.Physical = physical)
+            |> Option.bind (fun (node, _) ->
+                Model.keyOf node
+                |> Option.bind (fun (_, key) ->
+                    let aliases =
+                        key.ColumnIds
+                        |> List.map (fun id ->
+                            Model.columns node
+                            |> List.tryFind (fun (c, _) -> c.Id = id)
+                            |> Option.bind (fun (_, spec) ->
+                                columns
+                                |> List.tryFind (fun (p, o) -> p = spec.Physical && provesDistinct o)
+                                |> Option.map (fun (_, o) -> o.Alias)))
+
+                    if not (List.isEmpty aliases) && aliases |> List.forall Option.isSome then
+                        Some(aliases |> List.map Option.get |> Set.ofList)
+                    else
+                        None))
+            |> Option.toList
+        | Relation.Where(input, _)
+        | Relation.Ordered(input, _, _, _)
+        | Relation.Window(input, _, _, _, _, _) -> uniqueSets model input
+        | Relation.Select(input, columns) ->
+            uniqueSets model input
+            |> through (columns |> List.map (fun (src, o) -> src, o.Alias))
+        | Relation.Derive(input, columns) ->
+            uniqueSets model input
+            |> through (
+                columns
+                |> List.choose (fun (s, o) ->
+                    match s with
+                    | Scalar.Column src -> Some(src, o.Alias)
+                    | _ -> None)
+            )
+        | Relation.Aggregate(_, [], _, _) -> [ Set.empty ]
+        | Relation.Aggregate(_, keys, _, _) ->
+            if keys |> List.forall (snd >> provesDistinct) then
+                [ keys |> List.map (fun (_, o) -> o.Alias) |> Set.ofList ]
+            else
+                []
+        | Relation.Join(left, right, kind, on, columns) ->
+            let lefts =
+                uniqueSets model left
+                |> through (
+                    columns
+                    |> List.choose (fun (p, o) ->
+                        match p with
+                        | Pick.Left a -> Some(a, o.Alias)
+                        | Pick.Right _ -> None)
+                )
+
+            let rightKeys = on |> List.map snd |> Set.ofList
+
+            match kind with
+            | Semi
+            | Anti -> lefts
+            // A left row meets at most one right row when the right side holds one row per join key.
+            | Inner
+            | Left when uniqueSets model right |> List.exists (fun s -> Set.isSubset s rightKeys) -> lefts
+            | Inner
+            | Left
+            | Right
+            | Outer -> []
+
+    /// A `Window` over the relation built so far (DECISIONS.md D39): lowered when its columns resolve, its
+    /// output names a new column, its function's answer does not depend on how ties fall or its order is
+    /// total over each partition, and the dialect computes it as the reference does.
+    let private window
+        (d: Dialect)
+        (model: ModelNode)
+        (step: int)
+        (b: Built)
+        (spec: WindowSpec)
+        : Result<Built, Refusal> =
+        let reads = windowReads spec.Fn
+        let keys = spec.PartitionBy @ (spec.OrderBy |> List.map fst)
+
+        let check =
+            firstError
+                [ fun () ->
+                      ((if reads then [ spec.Of ] else []) @ keys)
+                      |> List.tryFind (fun c -> Option.isNone (tryCol c b.Columns))
+                      |> Option.map (fun c -> Refusal.UnknownColumn(step, c, members b.Columns))
+                  fun () ->
+                      tryCol spec.As b.Columns
+                      |> Option.map (fun _ -> Refusal.RepeatedName(step, spec.As))
+                  fun () ->
+                      match spec.Fn with
+                      | NTile _ ->
+                          Some(
+                              Refusal.WindowNotLowered(
+                                  step,
+                                  spec.Fn,
+                                  "its bucket count is a value, and a window's form binds no parameter for one"
+                              )
+                          )
+                      | _ -> None
+                  fun () ->
+                      let ordered =
+                          keys
+                          |> List.map (fun k -> (tryCol k b.Columns).Value.Output.Alias)
+                          |> Set.ofList
+
+                      if
+                          tieSensitive spec.Fn
+                          && not (uniqueSets model b.Relation |> List.exists (fun s -> Set.isSubset s ordered))
+                      then
+                          Some(
+                              Refusal.WindowNotLowered(
+                                  step,
+                                  spec.Fn,
+                                  "its answer depends on how ties in its order fall, and no key the model declares and no grouping's keys lie among its partition and order columns, so its order is not shown total"
+                              )
+                          )
+                      else
+                          None ]
+
+        match check with
+        | Some r -> Error r
+        | None ->
+            let col (name: string) = (tryCol name b.Columns).Value.Output
+            let readsCol = if reads then Some(col spec.Of) else None
+
+            let call =
+                Construct.Window(
+                    spec.Fn,
+                    readsCol |> Option.map _.Type,
+                    spec.PartitionBy |> List.map (fun k -> (col k).Type),
+                    spec.OrderBy |> List.map (fun (k, dir) -> (col k).Type, dir)
+                )
+
+            match d.Refuses call with
+            | Some why -> Error(Refusal.DialectRefuses(step, call, why))
+            | None ->
+                // The column's field is the reference's own: its type and its unit, as it types the step.
+                match DataFrame.windowStep (schemaOf b.Columns) [] spec with
+                | Error e -> Error(Refusal.MayRefuse(step, sprintf "the reference refuses the window: %A" e))
+                | Ok(schema, _) ->
+                    let output =
+                        { Alias = mint b.Next
+                          Field = List.last schema }
+
+                    Ok
+                        { b with
+                            Relation =
+                                Relation.Window(
+                                    b.Relation,
+                                    spec.Fn,
+                                    readsCol |> Option.map _.Alias,
+                                    spec.PartitionBy |> List.map (fun k -> (col k).Alias),
+                                    spec.OrderBy |> List.map (fun (k, dir) -> (col k).Alias, dir),
+                                    output
+                                )
+                            Columns = b.Columns @ [ { Output = output; Origin = None } ]
+                            Next = b.Next + 1 }
+
     /// A scalar slot's value, or why it has none.
     let private slot (env: Map<string, Cell>) (step: int) (what: string) (s: Slot<'T>) : Result<'T, Refusal> =
         match s with
@@ -1264,7 +1483,7 @@ module internal Lowering =
                 | Limit _ -> b, lowered, Some(Refusal.UnorderedLimit step)
                 | Pivot _ -> b, lowered, Some(Refusal.PivotNeverLowers step)
                 | Derive(name, e) -> next (derive d step b (name, e)) rest
-                | Window _ -> b, lowered, Some(Refusal.VerbNotLowered(step, "window"))
+                | Window spec -> next (window d model step b spec) rest
                 | Unpivot _ -> b, lowered, Some(Refusal.VerbNotLowered(step, "unpivot"))
                 | Distinct -> b, lowered, Some(Refusal.VerbNotLowered(step, "distinct"))
                 | Union _ -> b, lowered, Some(Refusal.VerbNotLowered(step, "union"))

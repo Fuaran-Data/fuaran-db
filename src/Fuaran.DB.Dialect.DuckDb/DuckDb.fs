@@ -136,6 +136,68 @@ module DuckDb =
         | [ a ] -> a
         | _ -> String.concat ", " args
 
+    // ---- windows (DECISIONS.md D39) ----
+
+    /// Why a window function is not lowered, or `None` where DuckDB computes it as the reference does:
+    /// each function on its own conformance fixture.
+    let private windowRefusal (fn: WindowFn) (reads: ColumnType option) (order: (ColumnType * SortDir) list) =
+        if order |> List.exists (fun (ty, _) -> ty = StringType) then
+            Some "DuckDB orders strings by code point, where the reference orders them by UTF-16 code unit"
+        else
+            match fn, reads with
+            | (RowNumber | Rank | DenseRank | CompetitionRank | Lag | Lead), _ -> None
+            | (CumulSum | RollingSum), Some DecimalType -> None
+            | (CumulSum | RollingSum), _ ->
+                Some
+                    "the reference totals an integer or float column in floating point, row by row, where DuckDB sums a frame exactly or in its own order"
+            | (CumulMax | CumulMin), Some(IntType | DecimalType | DateType) -> None
+            | (CumulMax | CumulMin), _ ->
+                Some "not measured: no fixture shows DuckDB's running extreme agree with the reference over this type"
+            | RollingMean, _ ->
+                Some "the reference averages a trailing frame in floating point, summed in its own order; not measured"
+            | NTile _, _ -> Some "the bucket count is a value, which the provider binds no parameter for"
+
+    /// A window function over its rendered operands: the column it reads, then its partition and order
+    /// keys, ordered with nulls last in either direction, over the reference's own frame.
+    let private windowCall
+        (fn: WindowFn)
+        (reads: ColumnType option)
+        (partition: ColumnType list)
+        (order: (ColumnType * SortDir) list)
+        (args: string list)
+        : string =
+        let value, parts, keys = WindowOperands.split reads partition order args
+        let v = Option.defaultValue "" value
+
+        let over =
+            [ if not (List.isEmpty parts) then
+                  "PARTITION BY " + String.concat ", " parts
+              if not (List.isEmpty keys) then
+                  "ORDER BY "
+                  + (keys
+                     |> List.map (fun (k, dir) -> k + (if dir = Asc then " ASC" else " DESC") + " NULLS LAST")
+                     |> String.concat ", ")
+              yield! Option.toList (WindowOperands.frame fn) ]
+            |> String.concat " "
+
+        let call name = name + " OVER (" + over + ")"
+
+        match fn with
+        | RowNumber -> call "row_number()"
+        | Rank
+        | DenseRank -> call "dense_rank()"
+        | CompetitionRank -> call "rank()"
+        | Lag -> call ("lag(" + v + ")")
+        | Lead -> call ("lead(" + v + ")")
+        // The reference's running total starts from zero, so a prefix of nulls totals zero, not null.
+        | CumulSum -> "COALESCE(" + call ("sum(" + v + ")") + ", 0)"
+        | RollingSum -> call ("sum(" + v + ")")
+        | CumulMax -> call ("max(" + v + ")")
+        | CumulMin -> call ("min(" + v + ")")
+        // Refused above; spelled for totality only, and never reached.
+        | RollingMean -> call ("avg(" + v + ")")
+        | NTile _ -> call "ntile()"
+
     /// Why each construct the dialect does not lower is refused. `None`: it lowers.
     let rec refuses (c: Construct) : string option =
         match c with
@@ -262,6 +324,7 @@ module DuckDb =
         // The one write (DECISIONS.md D34): DuckDB binds a statement's parameters in process, with no
         // ceiling on their number or on a VALUES list's rows.
         | Construct.Append _ -> None
+        | Construct.Window(fn, reads, _, order) -> windowRefusal fn reads order
 
     /// A function or an operator over rendered arguments; only what `refuses` admits is reached.
     let rec private render (c: Construct) (args: string list) : string =
@@ -324,6 +387,7 @@ module DuckDb =
         | Construct.EmptyList
         | Construct.Interpolation
         | Construct.Append _ -> one args
+        | Construct.Window(fn, reads, partition, order) -> windowCall fn reads partition order args
 
     /// An aggregate over a rendered column of this type.
     let private aggregate (fn: AggFn) (ty: ColumnType) (arg: string) : string =

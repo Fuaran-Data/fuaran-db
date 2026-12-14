@@ -54,6 +54,15 @@ type Construct =
     /// value a parameter. Asked once per write, so an engine with a ceiling on a statement's parameters
     /// or on a `VALUES` list's rows refuses an append above it by name.
     | Append of rows: int * columns: int
+    /// A window function (DECISIONS.md D39): the function, the type of the column it reads (`None` for
+    /// one computed from its order alone), and the types of its partition keys and of its order keys
+    /// with their directions. Its frame is the function's own. Rendered through `RenderFunction` over
+    /// the rendered column it reads, if any, then each partition key, then each order key, in order.
+    | Window of
+        fn: WindowFn *
+        reads: ColumnType option *
+        partition: ColumnType list *
+        order: (ColumnType * SortDir) list
 
 /// A scalar expression of the statement, over the columns of the relation it is evaluated in.
 /// There is no literal case: every value is a parameter.
@@ -132,6 +141,17 @@ type Relation =
     /// The input ordered by the keys — nulls last in either direction, as the reference orders them —
     /// then `offset` rows skipped and `limit` taken, both parameter ordinals.
     | Ordered of Relation * keys: (string * SortDir) list * limit: int * offset: int
+    /// The input's columns, then one computed by a window function (DECISIONS.md D39): over the column
+    /// `reads` names, if any, in partitions of equal `partition` values, each in `order` with nulls last
+    /// in either direction. One `SELECT` over the input, so a window over a grouping, and a filter or a
+    /// page over a window, nest as any other step does.
+    | Window of
+        Relation *
+        fn: WindowFn *
+        reads: string option *
+        partition: string list *
+        order: (string * SortDir) list *
+        output: Output
 
 /// One bound parameter of a statement.
 type Parameter =
@@ -216,6 +236,7 @@ module Relation =
         | Relation.Aggregate(_, keys, aggregates, _) ->
             (keys |> List.map snd) @ (aggregates |> List.map (fun (_, _, o) -> o))
         | Relation.Ordered(input, _, _, _) -> outputs input
+        | Relation.Window(input, _, _, _, _, output) -> outputs input @ [ output ]
 
     /// Every physical identifier a relation names — its scanned tables and their columns — in order.
     let rec physicalIdentifiers (r: Relation) : string list =
@@ -225,7 +246,8 @@ module Relation =
         | Relation.Select(input, _)
         | Relation.Derive(input, _)
         | Relation.Aggregate(input, _, _, _)
-        | Relation.Ordered(input, _, _, _) -> physicalIdentifiers input
+        | Relation.Ordered(input, _, _, _)
+        | Relation.Window(input, _, _, _, _, _) -> physicalIdentifiers input
         | Relation.Join(left, right, _, _, _) -> physicalIdentifiers left @ physicalIdentifiers right
 
     let rec private scalarAliases (s: Scalar) : string list =
@@ -267,6 +289,8 @@ module Relation =
                 @ (keys |> List.map fst)
                 @ (aggregates |> List.map (fun (_, a, _) -> a))
             | Relation.Ordered(input, keys, _, _) -> aliases input @ (keys |> List.map fst)
+            | Relation.Window(input, _, reads, partition, order, _) ->
+                aliases input @ Option.toList reads @ partition @ (order |> List.map fst)
 
         minted @ read
 
@@ -292,7 +316,8 @@ module Relation =
         | Relation.Scan _ -> []
         | Relation.Where(input, p) -> parameters input @ scalarParameters p
         | Relation.Select(input, _)
-        | Relation.Aggregate(input, _, _, _) -> parameters input
+        | Relation.Aggregate(input, _, _, _)
+        | Relation.Window(input, _, _, _, _, _) -> parameters input
         // The computed columns are rendered before the select they read from.
         | Relation.Derive(input, columns) -> (columns |> List.collect (fst >> scalarParameters)) @ parameters input
         | Relation.Join(left, right, _, _, _) -> parameters left @ parameters right

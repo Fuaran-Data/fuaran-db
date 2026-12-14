@@ -48,6 +48,30 @@ let private render (c: Construct) (args: string list) : string =
     | Construct.Aggregate fn, _ -> call ((sprintf "%A" fn).ToUpperInvariant())
     | Construct.Function f, _ -> call ((sprintf "%A" f).ToUpperInvariant())
     | Construct.Cast ty, [ a ] -> "CAST(" + a + " AS " + ColumnType.tag ty + ")"
+    // A window (DECISIONS.md D39), in the standard's spelling: the function, then its partition, its
+    // order with a null flag ahead of each key, and its frame.
+    | Construct.Window(fn, reads, partition, order), _ ->
+        let value, parts, keys = WindowOperands.split reads partition order args
+
+        let over =
+            [ if not (List.isEmpty parts) then
+                  "PARTITION BY " + String.concat ", " parts
+              if not (List.isEmpty keys) then
+                  "ORDER BY "
+                  + (keys
+                     |> List.collect (fun (k, dir) ->
+                         [ "CASE WHEN " + k + " IS NULL THEN 1 ELSE 0 END"
+                           k + (if dir = Asc then " ASC" else " DESC") ])
+                     |> String.concat ", ")
+              yield! Option.toList (WindowOperands.frame fn) ]
+            |> String.concat " "
+
+        (Refusal.windowName fn).ToUpperInvariant()
+        + "("
+        + Option.defaultValue "" value
+        + ") OVER ("
+        + over
+        + ")"
     | _ -> call "UNRENDERABLE"
 
 /// The reference dialect: double-quoted identifiers, `@pN` markers, nulls-last ordering spelled with
@@ -332,6 +356,23 @@ let rec private run
                     ordered
                     |> List.skip (min (count offset) ordered.Length)
                     |> List.truncate (count limit) })
+    // A window (DECISIONS.md D39), computed by the reference's own window over the input's rows taken in
+    // REVERSE: SQL leaves the order of tied rows to the engine, and this engine breaks every tie the other
+    // way from the reference, so a window whose order is not total answers differently here.
+    | Relation.Window(input, fn, reads, partition, order, o) ->
+        go input
+        |> Result.bind (fun rows ->
+            let spec: WindowSpec =
+                { PartitionBy = partition
+                  OrderBy = order
+                  Fn = fn
+                  Of = Option.defaultValue "" reads
+                  As = o.Alias }
+
+            DataFrame.windowStep rows.Schema (rows.Rows |> List.rev |> List.map List.ofArray) spec
+            |> Result.map (fun (_, out) ->
+                { Schema = rows.Schema @ schemaOf [ o ]
+                  Rows = out |> List.rev |> List.map List.toArray }))
 
 /// Run a statement's form over tables keyed and named physically, departing from SQL's meaning as `wrong`
 /// says: its rows, positionally.

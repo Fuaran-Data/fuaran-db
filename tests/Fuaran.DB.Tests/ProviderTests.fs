@@ -299,6 +299,210 @@ let tests =
               census "PlacementLaws (reference dialect)" results
               Expect.isEmpty (failed results) "every placement law holds"
 
+          testCase "the window laws hold over the reference dialect, reaching lowered and refused windows (D39)"
+          <| fun _ ->
+              let results = PlacementLaws.windowLaws d ReferenceDialect.execute seed iterations
+              census "the window laws (reference dialect)" results
+              Expect.isEmpty (failed results) "every window law holds"
+
+          testCase "the window laws hold through every shipped dialect's lowering, over the reference engine"
+          <| fun _ ->
+              for dialect in [ SqlServer.dialect; PostgreSql.dialect; DuckDb.dialect ] do
+                  let results =
+                      PlacementLaws.windowLaws dialect ReferenceDialect.execute seed iterations
+
+                  census (sprintf "the window laws (%s, reference engine)" dialect.Name) results
+                  Expect.isEmpty (failed results) (dialect.Name + ": every window law holds")
+
+          testCase
+              "the window parity law goes red over an engine that orders a window's keys the other way (its falsifier)"
+          <| fun _ ->
+              let flip (s: Statement) =
+                  let rec go (r: Relation) =
+                      match r with
+                      | Relation.Window(input, fn, reads, partition, order, o) ->
+                          let other (dir: SortDir) = if dir = Asc then Desc else Asc
+
+                          Relation.Window(
+                              go input,
+                              fn,
+                              reads,
+                              partition,
+                              order |> List.map (fun (k, dir) -> k, other dir),
+                              o
+                          )
+                      | Relation.Where(input, p) -> Relation.Where(go input, p)
+                      | Relation.Select(input, columns) -> Relation.Select(go input, columns)
+                      | Relation.Derive(input, columns) -> Relation.Derive(go input, columns)
+                      | Relation.Aggregate(input, keys, aggregates, nonEmpty) ->
+                          Relation.Aggregate(go input, keys, aggregates, nonEmpty)
+                      | Relation.Ordered(input, keys, limit, offset) -> Relation.Ordered(go input, keys, limit, offset)
+                      | Relation.Join(left, right, kind, on, columns) ->
+                          Relation.Join(go left, go right, kind, on, columns)
+                      | Relation.Scan _ -> r
+
+                  { s with Form = go s.Form }
+
+              let backwards: PlacementLaws.Executor =
+                  fun statement tables -> ReferenceDialect.execute (flip statement) tables
+
+              let results = PlacementLaws.windowLaws d backwards seed iterations
+              Expect.isFalse (results |> List.head |> _.Passed) "a window ordered the other way is caught"
+
+          testCase
+              "the tie law goes red over a lowering that takes a window's order for total when it is not (its falsifier)"
+          <| fun _ ->
+              // The window over the sampled orders by their channel: many rows share one. Its statement,
+              // built by hand as a lowering that skipped the order rule would build it, is caught by the
+              // rows its input returns.
+              let total =
+                  lower
+                      [ GroupBy(
+                            [ "s" ],
+                            [ { Name = "n"
+                                Fn = Count
+                                Of = "id"
+                                Weight = None } ]
+                        )
+                        Window
+                            { PartitionBy = []
+                              OrderBy = [ "s", Asc ]
+                              Fn = RowNumber
+                              Of = "s"
+                              As = "pos" } ]
+                      Bindings.none
+
+              let rec ungroup (r: Relation) =
+                  match r with
+                  | Relation.Window(Relation.Aggregate(input, keys, _, _), fn, reads, partition, order, o) ->
+                      Relation.Window(Relation.Select(input, keys), fn, reads, partition, order, o)
+                  | Relation.Window(input, fn, reads, partition, order, o) ->
+                      Relation.Window(ungroup input, fn, reads, partition, order, o)
+                  | Relation.Select(input, columns) -> Relation.Select(ungroup input, columns)
+                  | other -> other
+
+              let untotal =
+                  { total.Statement with
+                      Form = ungroup total.Statement.Form }
+
+              let tables =
+                  PlacementLaws.sample seed 40
+                  |> List.map (fun c -> PlacementLaws.physicalTables c.Model c.Tables)
+
+              for t in tables do
+                  Expect.isNone
+                      (PlacementLaws.tiedWindow d ReferenceDialect.execute total.Statement t)
+                      "a window ordered by a grouping's keys never ties"
+
+              let caught =
+                  tables
+                  |> List.choose (PlacementLaws.tiedWindow d ReferenceDialect.execute untotal)
+
+              Expect.isNonEmpty caught "a window ordered by a column rows share is caught"
+              Expect.stringContains (List.head caught) "tie on its partition and order" "the rows that tie are named"
+
+          testCase "a window over a grouping's keys lowers whole: no suffix, no boundary (D39)"
+          <| fun _ ->
+              for fn in
+                  [ RowNumber
+                    Lag
+                    Lead
+                    CumulSum
+                    RollingSum
+                    CumulMax
+                    CumulMin
+                    DenseRank
+                    CompetitionRank ] do
+                  let l =
+                      lower
+                          [ GroupBy(
+                                [ "fk" ],
+                                [ { Name = "t"
+                                    Fn = Sum
+                                    Of = "amt"
+                                    Weight = None } ]
+                            )
+                            Window
+                                { PartitionBy = []
+                                  OrderBy = [ "fk", Desc ]
+                                  Fn = fn
+                                  Of = "t"
+                                  As = "w" } ]
+                          Bindings.none
+
+                  Expect.isEmpty l.Suffix (sprintf "%A: nothing is left to run locally" fn)
+                  Expect.isNone l.Split.Boundary (sprintf "%A: no boundary" fn)
+
+                  match l.Statement.Form with
+                  | Relation.Window(Relation.Aggregate _, f, _, [], [ _, Desc ], _) -> Expect.equal f fn "the function"
+                  | other -> failtestf "%A: not a window over the grouping: %A" fn other
+
+          testCase "a window the provider does not lower is refused by name and reason, never as an unlowered verb"
+          <| fun _ ->
+              let win fn order over =
+                  Window
+                      { PartitionBy = [ "s" ]
+                        OrderBy = order
+                        Fn = fn
+                        Of = over
+                        As = "w" }
+
+              let refused =
+                  [ [ win RowNumber [ "d", Asc ] "id" ], "rowNumber", "not shown total"
+                    [ win (NTile 4) [ "id", Asc ] "id" ], "ntile", "bucket count"
+                    [ win CumulSum [ "amt", Asc ] "amt" ], "cumulSum", "not shown total" ]
+
+              for pipeline, name, why in refused do
+                  let l = lower pipeline Bindings.none
+
+                  match l.Split.Boundary with
+                  | Some(Refusal.WindowNotLowered(1, fn, reason) as r) ->
+                      Expect.equal (Refusal.windowName fn) name "the function, by name"
+                      Expect.stringContains reason why "the reason"
+                      Expect.stringContains (Refusal.describe r) name "the description names the function"
+                      Expect.equal (Refusal.tag r) "windowNotLowered" "the tag"
+                  | other -> failtestf "%s: %A" name other
+
+                  Expect.equal (List.length l.Suffix) 1 (name + ": the window runs locally")
+
+              // A rank reads no tie: it lowers over any order.
+              let ranked = lower [ win CompetitionRank [ "d", Asc ] "id" ] Bindings.none
+              Expect.isEmpty ranked.Suffix "a rank lowers over an order rows share"
+
+          testCase "a window's function is refused by the dialect where its engine answers otherwise"
+          <| fun _ ->
+              let call fn reads partition order =
+                  Construct.Window(fn, reads, partition, order)
+
+              for dialect in [ SqlServer.dialect; PostgreSql.dialect; DuckDb.dialect ] do
+                  let admits c = dialect.Refuses c = None
+
+                  Expect.isTrue
+                      (admits (call RowNumber None [ IntType ] [ IntType, Asc ]))
+                      (dialect.Name + ": row number")
+
+                  Expect.isTrue
+                      (admits (call CumulSum (Some DecimalType) [] [ DateType, Asc ]))
+                      (dialect.Name + ": decimal running total")
+
+                  Expect.isFalse
+                      (admits (call CumulSum (Some IntType) [] [ IntType, Asc ]))
+                      (dialect.Name + ": integer running total")
+
+                  Expect.isFalse
+                      (admits (call RollingMean (Some DecimalType) [] [ IntType, Asc ]))
+                      (dialect.Name + ": rolling mean")
+
+                  Expect.isFalse (admits (call RowNumber None [] [ StringType, Asc ])) (dialect.Name + ": string order")
+
+              Expect.isFalse
+                  (SqlServer.dialect.Refuses(call RowNumber None [ StringType ] [ IntType, Asc ]) = None)
+                  "SQL Server: a string partition, under the column's collation"
+
+              Expect.isTrue
+                  (DuckDb.dialect.Refuses(call RowNumber None [ StringType ] [ IntType, Asc ]) = None)
+                  "DuckDB: a string partition, compared as bytes"
+
           testCase "a repeated output name is refused by the lowering and by the reference alike"
           <| fun _ ->
               // The two samples that reach `repeatedName` in the placement laws. The reference has
@@ -383,6 +587,8 @@ let tests =
                   | Relation.Aggregate(input, keys, aggregates, nonEmpty) ->
                       Relation.Aggregate(skew input, keys, aggregates, nonEmpty)
                   | Relation.Ordered(input, keys, limit, offset) -> Relation.Ordered(skew input, keys, limit, offset)
+                  | Relation.Window(input, fn, reads, partition, order, o) ->
+                      Relation.Window(skew input, fn, reads, partition, order, o)
                   | Relation.Join(left, right, kind, on, columns) ->
                       Relation.Join(skew left, skew right, kind, on, columns)
                   | Relation.Scan _ -> r
@@ -2800,6 +3006,79 @@ let rowCapTests =
                           (Kit.agrees false (Ok a.Table) (RowCap.reference table pipeline))
                           (id + ": agrees with the reference over the whole table")
                   | other, _ -> failtestf "%s: %A" id other
+
+          testCase "a running sum over the table's declared key lowers whole, so its cap is never met (D39)"
+          <| fun _ ->
+              // The events keyed by id: the running sum's order is total, so it lowers, nothing is left
+              // after the split, and the cut never reaches it.
+              let keyed =
+                  let rec add (n: ModelNode) =
+                      match n.Kind with
+                      | NodeKind.Table _ ->
+                          { n with
+                              Children =
+                                  n.Children
+                                  @ [ { Id = "k:events"
+                                        Kind =
+                                          NodeKind.Key(
+                                              { Name = "event"
+                                                ColumnIds = [ "c:id" ] }
+                                              : KeySpec
+                                          )
+                                        Children = [] } ] }
+                      | _ ->
+                          { n with
+                              Children = n.Children |> List.map add }
+
+                  add RowCap.model
+
+              let running =
+                  Window
+                      { PartitionBy = []
+                        OrderBy = [ "id", Asc ]
+                        Fn = RowNumber
+                        Of = "id"
+                        As = "pos" }
+
+              let pipeline = [ RowCap.kept; running; Sort [ Slot.Lit "id", Asc ]; RowCap.page 10 ]
+
+              let admitted =
+                  match Policy.admit keyed RowCap.subject (Ref "events") pipeline with
+                  | Ok a -> a
+                  | Error r -> failtestf "admit: %s" (Policy.describe r)
+
+              for dialect in [ d; SqlServer.dialect; PostgreSql.dialect; DuckDb.dialect ] do
+                  match FoldSplit.lower admitted dialect Bindings.none with
+                  | Error r -> failtestf "%s: %s" dialect.Name (Refusal.describe r)
+                  | Ok l ->
+                      Expect.isEmpty l.Suffix (dialect.Name + ": the window lowers")
+                      Expect.equal (FoldSplit.acrossRows l) None (dialect.Name + ": no step reads across a cut")
+
+              let l =
+                  match FoldSplit.lower admitted d Bindings.none with
+                  | Ok l -> l
+                  | Error r -> failtestf "%s" (Refusal.describe r)
+
+              let physical = PlacementLaws.physicalTables keyed (Map.ofList [ "events", table ])
+
+              match ReferenceDialect.execute l.Statement physical with
+              | Error e -> failtestf "execute: %A" e
+              | Ok rows ->
+                  match FoldSplit.answer l RowCap.unresolved Bindings.none rows with
+                  | Ok a ->
+                      let whole =
+                          PlacementLaws.reference
+                              { Model = keyed
+                                Source = Ref "events"
+                                Pipeline = pipeline
+                                Operands = []
+                                Bindings = Bindings.none
+                                Tables = Map.ofList [ "events", table ] }
+
+                      Expect.isTrue
+                          (Kit.agrees true (Ok a.Table) whole)
+                          "agrees with the reference over the whole table"
+                  | Error e -> failtestf "the lowered window met the cap: %A" e
 
           testCase "the reader that does not know of the cut refuses the cut result, rather than handing it back"
           <| fun _ ->

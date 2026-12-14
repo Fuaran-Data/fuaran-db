@@ -120,6 +120,81 @@ module SqlServer =
     /// `sp_executesql` spends two on the statement text and its parameter declarations (DECISIONS.md D34).
     let maxParameters = 2098
 
+    // ---- windows (DECISIONS.md D39) ----
+
+    /// Why a window function is not lowered, or `None` where SQL Server computes it as the reference
+    /// does: each function on its own conformance fixture.
+    let private windowRefusal
+        (fn: WindowFn)
+        (reads: ColumnType option)
+        (partition: ColumnType list)
+        (order: (ColumnType * SortDir) list)
+        =
+        if (partition @ (order |> List.map fst)) |> List.contains StringType then
+            Some "T-SQL compares, partitions and orders strings under the column's collation, which can fold case"
+        else
+            match fn, reads with
+            | (RowNumber | Rank | DenseRank | CompetitionRank | Lag | Lead), _ -> None
+            | (CumulSum | RollingSum), Some DecimalType -> None
+            | (CumulSum | RollingSum), _ ->
+                Some
+                    "the reference totals an integer or float column in floating point, row by row, where T-SQL sums a frame exactly or in its own order"
+            | (CumulMax | CumulMin), Some(IntType | DecimalType | DateType) -> None
+            | (CumulMax | CumulMin), _ ->
+                Some "not measured: no fixture shows T-SQL's running extreme agree with the reference over this type"
+            | RollingMean, _ ->
+                Some "the reference averages a trailing frame in floating point, summed in its own order; not measured"
+            | NTile _, _ -> Some "the bucket count is a value, which the provider binds no parameter for"
+
+    /// A window function over its rendered operands: the column it reads, then its partition and order
+    /// keys, ordered with nulls last in either direction by a null flag (T-SQL sorts nulls first), over
+    /// the reference's own frame. T-SQL requires an order for every function here; with no order key the
+    /// order is a constant, under which every row is a peer.
+    let private windowCall
+        (fn: WindowFn)
+        (reads: ColumnType option)
+        (partition: ColumnType list)
+        (order: (ColumnType * SortDir) list)
+        (args: string list)
+        : string =
+        let value, parts, keys = WindowOperands.split reads partition order args
+        let v = Option.defaultValue "" value
+
+        let ordering =
+            match keys with
+            | [] -> "(SELECT NULL)"
+            | _ ->
+                keys
+                |> List.collect (fun (k, dir) ->
+                    [ "CASE WHEN " + k + " IS NULL THEN 1 ELSE 0 END"
+                      k + (if dir = Asc then " ASC" else " DESC") ])
+                |> String.concat ", "
+
+        let over =
+            [ if not (List.isEmpty parts) then
+                  "PARTITION BY " + String.concat ", " parts
+              "ORDER BY " + ordering
+              yield! Option.toList (WindowOperands.frame fn) ]
+            |> String.concat " "
+
+        let call name = name + " OVER (" + over + ")"
+
+        match fn with
+        | RowNumber -> call "ROW_NUMBER()"
+        | Rank
+        | DenseRank -> call "DENSE_RANK()"
+        | CompetitionRank -> call "RANK()"
+        | Lag -> call ("LAG(" + v + ")")
+        | Lead -> call ("LEAD(" + v + ")")
+        // The reference's running total starts from zero, so a prefix of nulls totals zero, not null.
+        | CumulSum -> "COALESCE(" + call ("SUM(" + v + ")") + ", 0)"
+        | RollingSum -> call ("SUM(" + v + ")")
+        | CumulMax -> call ("MAX(" + v + ")")
+        | CumulMin -> call ("MIN(" + v + ")")
+        // Refused above; spelled for totality only, and never reached.
+        | RollingMean -> call ("AVG(" + v + ")")
+        | NTile _ -> call "NTILE()"
+
     /// Why each construct the dialect does not lower is refused. `None`: it lowers.
     let rec refuses (c: Construct) : string option =
         match c with
@@ -253,6 +328,7 @@ module SqlServer =
                 )
             else
                 None
+        | Construct.Window(fn, reads, partition, order) -> windowRefusal fn reads partition order
 
     /// A function or an operator over rendered arguments; only what `refuses` admits is reached.
     let rec private render (c: Construct) (args: string list) : string =
@@ -312,6 +388,7 @@ module SqlServer =
         | Construct.EmptyList
         | Construct.Interpolation
         | Construct.Append _ -> one args
+        | Construct.Window(fn, reads, partition, order) -> windowCall fn reads partition order args
 
     /// An aggregate over a rendered column of this type.
     let private aggregate (fn: AggFn) (ty: ColumnType) (arg: string) : string =

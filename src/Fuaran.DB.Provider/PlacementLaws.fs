@@ -329,6 +329,7 @@ module PlacementLaws =
                   Values = "id"
                   Agg = Count } ]
           [ Distinct ]
+          // a window whose order no key makes total, which never lowers (DECISIONS.md D39)
           [ Window
                 { PartitionBy = [ "s" ]
                   OrderBy = [ "id", Asc ]
@@ -645,6 +646,7 @@ module PlacementLaws =
             | Relation.Derive(input, _)
             | Relation.Aggregate(input, _, _, _)
             | Relation.Ordered(input, _, _, _) -> own @ outputNames input
+            | Relation.Window(input, _, _, _, _, _) -> own @ outputNames input
             | Relation.Join(left, right, _, _, _) -> own @ outputNames left @ outputNames right
 
         let foreignPhysical =
@@ -695,6 +697,57 @@ module PlacementLaws =
         | Relation.Aggregate(input, keys, _, _) ->
             (if List.isEmpty keys then "keyless groupBy" else "groupBy") :: verbsOf input
         | Relation.Ordered(input, _, _, _) -> "sort-limit page" :: verbsOf input
+        | Relation.Window(input, _, _, _, _, _) -> "window" :: verbsOf input
+
+    /// Every window the statement computes: its function, its input, and the aliases it partitions
+    /// and orders by.
+    let rec private windowsIn (r: Relation) : (WindowFn * Relation * string list) list =
+        match r with
+        | Relation.Scan _ -> []
+        | Relation.Window(input, fn, _, partition, order, _) ->
+            (fn, input, partition @ (order |> List.map fst)) :: windowsIn input
+        | Relation.Where(input, _)
+        | Relation.Select(input, _)
+        | Relation.Derive(input, _)
+        | Relation.Aggregate(input, _, _, _)
+        | Relation.Ordered(input, _, _, _) -> windowsIn input
+        | Relation.Join(left, right, _, _, _) -> windowsIn left @ windowsIn right
+
+    /// Why a statement computes a window whose answer depends on how ties fall over rows that tie
+    /// (DECISIONS.md D39), or `None`: each such window's input is run through `execute`, and no two of
+    /// its rows may share their partition and order values. Read from the rows, not from the lowering's
+    /// own proof, so a lowering that took an order for total when it is not is caught where the rows
+    /// show it.
+    let tiedWindow (dialect: Dialect) (execute: Executor) (s: Statement) (tables: Map<string, Table>) : string option =
+        windowsIn s.Form
+        |> List.tryPick (fun (fn, input, keys) ->
+            if not (Lowering.tieSensitive fn) then
+                None
+            else
+                let outputs = Relation.outputs input
+
+                let sub =
+                    { s with
+                        Form = input
+                        Text = Render.text dialect (s.Parameters |> List.map _.Type) input
+                        Columns = outputs
+                        RowCap = None }
+
+                match execute sub tables with
+                | Error e -> Some(sprintf "the input of the %s window could not be run: %A" (Refusal.windowName fn) e)
+                | Ok rows ->
+                    let at =
+                        keys |> List.map (fun k -> outputs |> List.findIndex (fun o -> o.Alias = k))
+
+                    rows
+                    |> List.countBy (fun row -> at |> List.map (fun i -> Cell.token (List.item i row)))
+                    |> List.tryFind (fun (_, n) -> n > 1)
+                    |> Option.map (fun (key, n) ->
+                        sprintf
+                            "the %s window was lowered over %d rows that tie on its partition and order (%A)"
+                            (Refusal.windowName fn)
+                            n
+                            key))
 
     /// The aliases of a relation's columns whose values a lowered derive computed, followed through
     /// selects, joins and grouping keys.
@@ -703,6 +756,7 @@ module PlacementLaws =
         | Relation.Scan _ -> Set.empty
         | Relation.Where(input, _)
         | Relation.Ordered(input, _, _, _) -> computed input
+        | Relation.Window(input, _, _, _, _, _) -> computed input
         | Relation.Select(input, columns) ->
             let c = computed input
 
@@ -749,6 +803,7 @@ module PlacementLaws =
         | Relation.Select(input, _)
         | Relation.Derive(input, _)
         | Relation.Ordered(input, _, _, _) -> groupsByDerivedKey input
+        | Relation.Window(input, _, _, _, _, _) -> groupsByDerivedKey input
         | Relation.Join(left, right, _, _, _) -> groupsByDerivedKey left || groupsByDerivedKey right
 
     /// Is the relation a grouping, under any filter or projection of it: the form a grouped operand
@@ -762,6 +817,7 @@ module PlacementLaws =
         | Relation.Derive _
         | Relation.Join _
         | Relation.Ordered _ -> false
+        | Relation.Window _ -> false
 
     /// The kind of every join in the statement whose right side is a grouping: a grouped operand that
     /// lowered with its join.
@@ -777,6 +833,7 @@ module PlacementLaws =
         | Relation.Derive(input, _)
         | Relation.Aggregate(input, _, _, _)
         | Relation.Ordered(input, _, _, _) -> groupedJoins input
+        | Relation.Window(input, _, _, _, _, _) -> groupedJoins input
 
     /// Is the relation a grouping under any filter, projection or derive of it: the left side of a join
     /// placed after a grouping (DECISIONS.md D19)?
@@ -789,6 +846,7 @@ module PlacementLaws =
         | Relation.Scan _
         | Relation.Join _
         | Relation.Ordered _ -> false
+        | Relation.Window _ -> false
 
     /// The kind of every join in the statement whose LEFT side is a grouping.
     let rec private groupedLeftJoins (r: Relation) : JoinKind list =
@@ -803,6 +861,7 @@ module PlacementLaws =
         | Relation.Derive(input, _)
         | Relation.Aggregate(input, _, _, _)
         | Relation.Ordered(input, _, _, _) -> groupedLeftJoins input
+        | Relation.Window(input, _, _, _, _, _) -> groupedLeftJoins input
 
     /// Does a join among the lowered steps read a left key a projection renamed before it?
     let private joinsOnRenamedKey (lowered: Transform list) : bool =
@@ -831,6 +890,7 @@ module PlacementLaws =
         | Relation.Derive(input, _)
         | Relation.Aggregate(input, _, _, _)
         | Relation.Ordered(input, _, _, _) -> leftJoined input
+        | Relation.Window(input, _, _, _, _, _) -> leftJoined input
 
     /// Where the statement counts: every grouping carrying a `Count`, one fed by a left join, and one
     /// inside a grouped operand.
@@ -860,6 +920,7 @@ module PlacementLaws =
         | Relation.Select(input, _)
         | Relation.Derive(input, _)
         | Relation.Ordered(input, _, _, _) -> countsIn input
+        | Relation.Window(input, _, _, _, _, _) -> countsIn input
 
     /// The laws, over `iterations` cases drawn from `seed`, with `dialect` lowering and `execute`
     /// running its statements.
@@ -1216,6 +1277,134 @@ module PlacementLaws =
               "refused placement"
               seed
               (counts errors [ "reference refused"; "statement refused" ]) ]
+
+    // ---- the window laws, generated (DECISIONS.md D39) ----
+
+    /// The window pipelines the window laws draw: windows ordered by a grouping's keys, which no two rows
+    /// share; a keyless grouping's one row; a rank, which reads no tie; a filter over a window; and
+    /// windows whose order nothing shows total, which never lower. Each over the sampled tables, with
+    /// nulls in every key and ties in every column a window does not prove distinct.
+    let private windowTemplates: Transform list list =
+        let win partition order fn over name =
+            Window
+                { PartitionBy = partition
+                  OrderBy = order
+                  Fn = fn
+                  Of = over
+                  As = name }
+
+        [ [ GroupBy([ "fk" ], [ agg "w_n" Count "id" ])
+            win [] [ "fk", Desc ] RowNumber "fk" "w_pos" ]
+          [ GroupBy([ "d" ], [ agg "w_n" Count "id" ])
+            win [] [ "d", Asc ] Lag "w_n" "w_prev" ]
+          [ GroupBy([ "d" ], [ agg "w_n" Count "id" ])
+            win [] [ "d", Desc ] Lead "w_n" "w_next" ]
+          [ GroupBy([ "fk"; "b" ], [ agg "w_s" Sum "amt" ])
+            win [ "b" ] [ "fk", Asc ] CumulSum "w_s" "w_run" ]
+          [ GroupBy([ "fk"; "b" ], [ agg "w_s" Sum "amt" ])
+            win [ "b" ] [ "fk", Asc ] RollingSum "w_s" "w_trail" ]
+          [ GroupBy([ "fk" ], [ agg "w_m" Max "amt" ])
+            win [] [ "fk", Asc ] CumulMax "w_m" "w_hi" ]
+          [ GroupBy([ "fk" ], [ agg "w_m" Min "amt" ])
+            win [] [ "fk", Asc ] CumulMin "w_m" "w_lo" ]
+          [ GroupBy([], [ agg "w_n" Count "id" ]); win [] [] RowNumber "w_n" "w_pos" ]
+          [ win [ "b" ] [ "amt", Desc ] CompetitionRank "amt" "w_rank" ]
+          [ win [ "fk" ] [ "d", Asc; "amt", Asc ] DenseRank "amt" "w_dense" ]
+          [ GroupBy([ "fk" ], [ agg "w_m" Max "amt" ])
+            win [] [ "w_m", Desc; "fk", Asc ] RowNumber "w_m" "w_pos"
+            Filter(Binary(Le, Col "w_pos", Lit(Int 2))) ]
+          [ win [ "s" ] [ "id", Asc ] RowNumber "id" "w_pos" ]
+          [ win [ "fk" ] [ "amt", Asc ] CumulSum "amt" "w_run" ] ]
+
+    /// The window laws, over `iterations` cases drawn from `seed`, each a window template over the
+    /// sampled tables, with `dialect` lowering and `execute` running its statements: a lowered window's
+    /// answer equals the reference's over the same rows, compared as a bag; a window whose answer depends
+    /// on how ties fall is lowered only over rows that never tie on its partition and order; and a window
+    /// the provider does not lower is refused by name and still answered as the reference answers it.
+    let windowLaws (dialect: Dialect) (execute: Executor) (seed: int) (iterations: int) : LawResult list =
+        let reached = System.Collections.Generic.Dictionary<string, int>()
+
+        let bump (k: string) =
+            reached[k] <-
+                (match reached.TryGetValue k with
+                 | true, n -> n + 1
+                 | _ -> 1)
+
+        let note (slot: string option ref) (text: string) =
+            if slot.Value.IsNone then
+                slot.Value <- Some text
+
+        let parityR: string option ref = ref None
+        let tiedR: string option ref = ref None
+
+        let bag (t: Table) =
+            [ for i in 0 .. Table.rowCount t - 1 -> t.Columns |> List.map (Column.cell i) |> sprintf "%A" ]
+            |> List.sort
+
+        sample seed iterations
+        |> List.iteri (fun i c0 ->
+            let at = sprintf "seed=%d iter=%d" seed i
+
+            let c =
+                { c0 with
+                    Source = Ref "orders"
+                    Pipeline = List.item (i % List.length windowTemplates) windowTemplates }
+
+            match FoldSplit.lowerUnchecked c.Model dialect c.Operands c.Source c.Pipeline c.Bindings None with
+            | Error r -> note parityR (sprintf "%s: the window case was refused whole: %s" at (Refusal.describe r))
+            | Ok lowered ->
+                match lowered.Split.Boundary with
+                | Some(Refusal.WindowNotLowered _ as r) -> bump (Refusal.tag r)
+                | Some(Refusal.DialectRefuses(_, Construct.Window _, _) as r) -> bump (Refusal.tag r)
+                | _ -> ()
+
+                windowsIn lowered.Statement.Form
+                |> List.iter (fun (fn, _, _) -> bump (Refusal.windowName fn))
+
+                match tiedWindow dialect execute lowered.Statement (physicalTables c.Model c.Tables) with
+                | Some why -> note tiedR (sprintf "%s: %s (pipeline=%A)" at why c.Pipeline)
+                | None -> ()
+
+                let agree =
+                    match placed execute c lowered, reference c with
+                    | Answered(Ok a), Ok b -> a.Schema = b.Schema && bag a = bag b
+                    | Answered(Error a), Error b -> a = b
+                    | _ -> false
+
+                if not agree then
+                    note
+                        parityR
+                        (sprintf
+                            "%s: split %A, reference %A (pipeline=%A boundary=%A)"
+                            at
+                            (placed execute c lowered)
+                            (reference c)
+                            c.Pipeline
+                            lowered.Split.Boundary))
+
+        let counts (keys: string list) =
+            keys
+            |> List.map (fun k ->
+                k,
+                (match reached.TryGetValue k with
+                 | true, n -> n
+                 | _ -> 0))
+
+        [ LawResult.subject
+              family
+              "a window, lowered or refused, answers as the reference's window over the same rows"
+              iterations
+              parityR.Value
+          LawResult.subject
+              family
+              "a window whose answer depends on how ties fall is lowered only over rows that never tie on its partition and order"
+              iterations
+              tiedR.Value
+          SampleAdequacy.reached
+              family
+              "window"
+              seed
+              (counts [ "rowNumber"; "lag"; "lead"; "competitionRank"; "windowNotLowered" ]) ]
 
     // ---- the cut law, generated ----
 

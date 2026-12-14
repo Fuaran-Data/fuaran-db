@@ -182,6 +182,49 @@ module ParameterTypes =
         | :? ValueTypeMap as v -> v.MapParameter ty value
         | _ -> d.MapType ty
 
+/// What a dialect reads off a window construct (DECISIONS.md D39): its operands, as the provider passes
+/// them to `RenderFunction`, and the frame the reference computes the function over.
+[<RequireQualifiedAccess>]
+module WindowOperands =
+
+    /// The rendered operands of `Construct.Window(_, reads, partition, order)` split: the column it
+    /// reads, if any, then the partition keys, then the order keys, each with its direction.
+    let split
+        (reads: ColumnType option)
+        (partition: ColumnType list)
+        (order: (ColumnType * SortDir) list)
+        (args: string list)
+        : string option * string list * (string * SortDir) list =
+        let value, rest =
+            match reads, args with
+            | Some _, v :: rest -> Some v, rest
+            | _ -> None, args
+
+        let parts = List.truncate (List.length partition) rest
+
+        let keyArgs =
+            List.skip (List.length parts) rest |> List.truncate (List.length order)
+
+        value, parts, List.zip keyArgs (order |> List.truncate (List.length keyArgs) |> List.map snd)
+
+    /// The frame the reference computes a function over, in the standard's spelling: every row from
+    /// the partition's first to the current one for a running total or extreme, the current row and the
+    /// two before it for a trailing total or mean, and none for a function that reads no frame.
+    let frame (fn: WindowFn) : string option =
+        match fn with
+        | CumulSum
+        | CumulMax
+        | CumulMin -> Some "ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW"
+        | RollingSum
+        | RollingMean -> Some "ROWS BETWEEN 2 PRECEDING AND CURRENT ROW"
+        | RowNumber
+        | Rank
+        | DenseRank
+        | CompetitionRank
+        | NTile _
+        | Lag
+        | Lead -> None
+
 /// Rendering a statement's abstract form through a dialect: nested selects, one per relation.
 [<RequireQualifiedAccess>]
 module Render =
@@ -285,8 +328,11 @@ module Render =
                             else
                                 let mapped = pairs |> List.map (fun (la, ra) -> la, Map.find ra keyMap)
                                 walk true mapped input
+                    // A window reads every row of its partition, so a semi-join pushed beneath it would
+                    // change what it computes (DECISIONS.md D39).
                     | Relation.Join _
-                    | Relation.Ordered _ -> None
+                    | Relation.Ordered _
+                    | Relation.Window _ -> None
 
                 walk false on right
 
@@ -297,7 +343,8 @@ module Render =
         | Relation.Select(input, _)
         | Relation.Derive(input, _)
         | Relation.Aggregate(input, _, _, _)
-        | Relation.Ordered(input, _, _, _) -> hasPushableGroupedJoin input
+        | Relation.Ordered(input, _, _, _)
+        | Relation.Window(input, _, _, _, _, _) -> hasPushableGroupedJoin input
         | Relation.Join(left, right, kind, on, _) ->
             Option.isSome (trySemiJoinScanPairs kind on right)
             || hasPushableGroupedJoin left
@@ -583,6 +630,34 @@ module Render =
                 + " "
                 + d.RenderPaging (keys |> List.map (fun (a, dir) -> q a, dir)) (marker limit) (marker offset),
                 None
+            // The window's column is the dialect's spelling of the function over its operands: the
+            // column it reads, then the partition keys, then the order keys (DECISIONS.md D39).
+            | Relation.Window(input, fn, reads, partition, order, o) ->
+                // No semi-join is pushed beneath a window: it would change the rows the window reads.
+                let src, _ = from None input
+
+                let typeOf (a: string) =
+                    (Relation.outputs input |> List.find (fun x -> x.Alias = a)).Type
+
+                let call =
+                    Construct.Window(
+                        fn,
+                        reads |> Option.map typeOf,
+                        partition |> List.map typeOf,
+                        order |> List.map (fun (a, dir) -> typeOf a, dir)
+                    )
+
+                let operands = Option.toList reads @ partition @ (order |> List.map fst)
+
+                "SELECT "
+                + columnsOf input
+                + ", "
+                + d.RenderFunction call (operands |> List.map q)
+                + " AS "
+                + q o.Alias
+                + " FROM "
+                + src,
+                None
 
         let finalSelect, _ = bodyOf None root
 
@@ -603,7 +678,8 @@ module Render =
         | Relation.Select(input, _)
         | Relation.Derive(input, _)
         | Relation.Aggregate(input, _, _, _)
-        | Relation.Ordered(input, _, _, _) -> 1 + relationDepth input
+        | Relation.Ordered(input, _, _, _)
+        | Relation.Window(input, _, _, _, _, _) -> 1 + relationDepth input
         | Relation.Join(left, right, _, _, _) -> 1 + max (relationDepth left) (relationDepth right)
 
     /// The statement text of a form, through a dialect, its parameters typed by `parameterTypes` in

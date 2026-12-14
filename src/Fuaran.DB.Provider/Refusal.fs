@@ -66,6 +66,10 @@ type Refusal =
     /// A type the statement needs and the expression does not decide (a predicate that is not
     /// statically boolean, a null whose type nothing around it fixes, join keys of two types).
     | Untyped of step: int * detail: string
+    /// A window the provider does not lower, whatever the dialect (DECISIONS.md D39): its answer
+    /// depends on how ties in its order fall and the model does not show its order total, or its
+    /// function carries an argument the statement's form has no place for. `reason` says which.
+    | WindowNotLowered of step: int * fn: WindowFn * reason: string
 
 /// Reading a refusal.
 [<RequireQualifiedAccess>]
@@ -94,6 +98,7 @@ module Refusal =
         | Refusal.DialectRefuses _ -> "dialectRefuses"
         | Refusal.MayRefuse _ -> "mayRefuse"
         | Refusal.Untyped _ -> "untyped"
+        | Refusal.WindowNotLowered _ -> "windowNotLowered"
 
     /// Every tag, in declaration order.
     let allTags =
@@ -116,7 +121,8 @@ module Refusal =
           "constructExcluded"
           "dialectRefuses"
           "mayRefuse"
-          "untyped" ]
+          "untyped"
+          "windowNotLowered" ]
 
     /// The step the refusal names; 0 for a refusal of the source.
     let step (r: Refusal) : int =
@@ -140,7 +146,24 @@ module Refusal =
         | Refusal.ConstructExcluded(s, _)
         | Refusal.DialectRefuses(s, _, _)
         | Refusal.MayRefuse(s, _)
-        | Refusal.Untyped(s, _) -> s
+        | Refusal.Untyped(s, _)
+        | Refusal.WindowNotLowered(s, _, _) -> s
+
+    /// A window function as the pipeline's wire names it (DECISIONS.md D39).
+    let windowName (fn: WindowFn) : string =
+        match fn with
+        | RowNumber -> "rowNumber"
+        | Rank -> "rank"
+        | DenseRank -> "denseRank"
+        | CompetitionRank -> "competitionRank"
+        | NTile _ -> "ntile"
+        | Lag -> "lag"
+        | Lead -> "lead"
+        | CumulSum -> "cumulSum"
+        | CumulMax -> "cumulMax"
+        | CumulMin -> "cumulMin"
+        | RollingSum -> "rollingSum"
+        | RollingMean -> "rollingMean"
 
     /// A construct as a reader would name it.
     let describeConstruct (c: Construct) : string =
@@ -158,6 +181,15 @@ module Refusal =
             sprintf "the decimal operator %A over decimal(%d,%d) and decimal(%d,%d)" op lp ls rp rs
         | Construct.Append(rows, columns) ->
             sprintf "an append of %d row(s) of %d value(s) each (%d parameters)" rows columns (rows * columns)
+        | Construct.Window(fn, reads, partition, order) ->
+            sprintf
+                "the window function %s%s, partitioned by %d key(s) and ordered by %d"
+                (windowName fn)
+                (reads
+                 |> Option.map (fun ty -> " over a " + ColumnType.tag ty + " column")
+                 |> Option.defaultValue "")
+                (List.length partition)
+                (List.length order)
 
     /// The refusal as one sentence, naming the rule that placed it.
     let describe (r: Refusal) : string =
@@ -238,6 +270,12 @@ module Refusal =
         | Refusal.MayRefuse(s, detail) ->
             sprintf "step %d can refuse at evaluation (%s); it runs locally, where the reference reports it" s detail
         | Refusal.Untyped(s, detail) -> sprintf "step %d needs a type the expression does not decide (%s)" s detail
+        | Refusal.WindowNotLowered(s, fn, reason) ->
+            sprintf
+                "step %d is a %s window, which the provider does not lower (%s); it runs locally"
+                s
+                (windowName fn)
+                reason
 
     /// Structured, machine-actionable remedy payload for a lowering refusal.
     let remedy (r: Refusal) : RefusalRemedy =
@@ -324,6 +362,14 @@ module Refusal =
             { Code = c
               Action = RemedyAction.RewritePipeline(sprintf "add an explicit Cast or typed literal (%s)" detail)
               Summary = sprintf "fix expression typing (%s)" detail }
+        | Refusal.WindowNotLowered(_, fn, reason) ->
+            { Code = c
+              Action = RemedyAction.EvaluateInMemory(windowName fn + " window")
+              Summary =
+                sprintf
+                    "evaluate the %s window in memory (%s), or order it by columns a declared key or a grouping's keys make total"
+                    (windowName fn)
+                    reason }
 
 /// Why an admitted append lowers to no statement (DECISIONS.md D34). A write has no fold boundary — no
 /// evaluator finishes a write locally — so a refusal refuses the whole write, before any statement exists.
