@@ -1,5 +1,78 @@
 # Fuaran.DB — decisions (newest first)
 
+## 2026-12-14 — D43: every public entry that walks an expression holds it to the bounds first (Phase 108)
+
+D35 put `ExprBounds` (64 levels, 1024 nodes counted per path) in front of admission and named two paths it left
+outside it (item 4 there): the pipeline check called directly, and template registration. Reading the sources for
+every public entry that walks an expression found two more in `Fuaran.DB`, the model rules and the wire decode. Each
+walk recurses once per level of an expression, so one nested far enough ends the process, and nothing a caller does
+catches a stack overflow. This entry closes the four, and lists every entry of `Fuaran.DB` and `Fuaran.DB.Provider`
+with the bound that covers it. Breaking in the `0.9.0` draft slot. The ceilings keep their values.
+
+1. **The audit, and the bound that covers each entry.**
+
+   | Public entry | Walks an expression through | Bound |
+   |---|---|---|
+   | `PipelineCheck.check`, `PipelineCheck.checkWith` | `Reads.ofStep`, `DataFrame.resolveUnits` (Compute) | `PipelineCheck.withinBounds`, first (this entry); was none |
+   | `Policy.admit`, `admitWith`, `admitMode`, `admitWithMode`, `Policy.columns` | the pipeline check, `exprLins`, `deriveUses`, `ColExpr.substitute` | `PipelineCheck.withinBounds` before the pipeline check (D35); `PolicyFloor.bound` for each row-policy predicate before it is substituted into (D35) |
+   | `ModelProjection.admits` | `Policy.columnsWithheld` | the same `withinBounds`, through `authorise` (D35) |
+   | `ValueLookup.admit` | `Policy.admit` over a pipeline of literals | as `Policy.admit` |
+   | `TemplateRegistry.registerWith`, `register` | `PipelineQuery.check` (Compute), then the pipeline check | `PipelineCheck.withinBounds` before the first call into Compute (this entry); was none |
+   | `TemplateRegistry.admit`, `dispatch` | Compute's `dispatch` substitution over a registered template, then `Policy.admitWithMode` | the template was held at registration (this entry), the bound pipeline again by admission (D35) |
+   | `ModelRules.check`, `ModelRules.registry` | `Reads.ofExpr` over each row policy's predicate | `ExprBounds.check` per predicate, before `Reads.ofExpr` (this entry); was none. It is the only rule that reads a predicate |
+   | `ModelWire.decodeNodeJson`, `decodeStateJson`, `decodeOpJson`, `decodeNode`, `decodeState`, `decodeOp`, `streamWitness.Decode` | `DataFrameCodec.decodeExpr` (Compute) over a row policy's predicate | the document and the decoded expression, item 4 below (this entry); was none for a `JVal` |
+   | `FoldSplit.lower`, `FoldSplit.explain` | the lowering | `Admitted`, which only `Policy.admit*` constructs (D35), and the lowering's own check of each expression (D27) |
+   | `ModelWire.encodeNodeJson`, `encodeStateJson`, `encodeOpJson`, `encodeNode`, `encodeState`, `encodeOp`, `streamWitness.Encode` | `DataFrameCodec.encodeExpr` (Compute) over a row policy's predicate | **none**; see item 6 |
+   | `Reads.ofExpr`, `Reads.ofStep`, `Reads.ofPredictModel` | the expression, whole | **none, by contract**: public readers a caller holds to `ExprBounds.check` first; every caller in `Fuaran.DB` and `Fuaran.DB.Provider` does, and `Reads.ofExpr` says so |
+   | `FoldSplit.bind` (`Fuaran.DB.Provider`) | `Transform.substitute`, `substituteListParams`, `substituteNow` (Compute) | **none**; see item 6 |
+
+   `ExprBounds.check` holds at most 65 frames and makes at most 1025 visits whatever it is given, so it is the only
+   walk of an expression an entry may make before it has held the expression to the bounds. `ExprBounds.children`,
+   `Reads.exprsOf` and `Reads.operandOf` do not recurse. `AiTools`, `Append`, `Drift` and `Fingerprint` read no
+   expression: a row policy is described by its name.
+
+2. **One walker, one refusal per layer.** `PipelineCheck.withinBounds` (internal) is the one walk of a pipeline's
+   expressions against the ceilings: each written step's, each grouped operand's at the step that joins it, counted
+   from 1. It replaces `PolicyAdmit.withinExprBounds`, which is removed. Admission, the pipeline check and template
+   registration each call it, and each answers in its own union: `PolicyRefusal.ExpressionTooLarge` (`DB-EXPR-BOUND`),
+   `PipelineRefusal.ExpressionTooLarge` (`FDB-PIPE-EXPR-BOUND`) and `TemplateRegistrationError.ExpressionTooLarge`.
+   Admission still asks before the pipeline check, so a request refused for size before this entry is refused for
+   size after it, with the same case, the same site, the same ceiling and the same code; a test pins it over every
+   admission entry, on a small thread stack.
+
+3. **The pipeline check refuses for size before it reads any step.** An expression past the bounds at step 3 is
+   refused ahead of an unknown column at step 1: the first walk that recurses through an expression is the first
+   step's read, so the bound cannot wait for the step.
+
+4. **The wire decode.** Read from `Fuaran.Compute` `0.51.0` and `Fuaran.Core` `0.47.1`: `decodeExpr` recurses once
+   per level of its document and checks nothing, and the text reader caps a document at 512 levels of nesting
+   (`Json.defaultMaxDepth`), a limit a `JVal` handed to `decodeNodeJson` never meets. Nothing in this package bounded
+   a decoded predicate. Two things matter. A document is held first: at most `3 * 64 + 4` levels (an expression opens
+   at most three per level of its own, in a `Case`) and `16 * 1024` values counted per path, so a document sharing one
+   sub-document at every level is stopped as an expression is. And the decoded expression is held after: the variadic
+   `and` / `or` of three JSON levels folds into a tree as deep as it is wide, so a document within every JSON limit
+   decodes to one 5000 levels deep. Either refusal is `WireError.BadExpression` at `<path>.predicate`
+   (`DB-WIRE-BAD-EXPRESSION`), a case and a code that already exist. A model written before this entry whose
+   predicate passed 64 levels no longer decodes; admission refused a pipeline over its table, so it was never read.
+   The rule below reports the same predicate where a model was built in code.
+
+5. **The model rules.** `DB-POLICY-EXPR-BOUND` is one defect per row policy past the bounds, at the policy node and
+   related to its table, and the policy is not read: `DB-POLICY-COLUMN` is silent about it, since the columns it names
+   are unknown. `ModelRules.codes` lists it.
+
+6. **Not closed here, and why.** (a) `ModelWire.encode*` returns a value, with no error channel, so a typed answer
+   would change every signature; a predicate past the bounds reaches an encoder only from a model built in code, since
+   the decode refuses it and the reducer adds none. (b) `FoldSplit.bind` is public and takes any pipeline; its file is
+   another phase's. (c) `Fuaran.DB.Session`, a separate package, holds three: `Recording.redactExpr`, `Recording.reads`
+   (`Reads.ofExpr` over an applied predicate) and `SessionWire`'s decode of a recorded predicate through
+   `decodeExpr`. Each is reported to the owner of its file and none is changed here. Compute's own walkers are
+   fuaran-core#807's; every call into one made from this package is after the bound.
+
+7. **Tests.** Each runs on a thread with a 256 KiB stack, over an expression 100 000 levels deep built without
+   recursion, or a shared DAG of 2^60 paths: the pipeline check and every step kind that carries an expression, a
+   grouped operand, template registration, the model rules, every `JVal` and text decode entry. Written first, each
+   ended the test process with a stack overflow.
+
 ## 2026-12-14 — D42: an instant's day and a calendar truncation lower, with the reference's week kept local (Phase 99)
 
 D27.8 left `Cast(DateType, Timestamp _)` excluded at lowering, because the reference refused it, and the algebra

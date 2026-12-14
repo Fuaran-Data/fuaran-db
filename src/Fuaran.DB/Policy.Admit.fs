@@ -92,31 +92,6 @@ module internal PolicyAdmit =
             (Ok [])
         |> Result.map List.rev
 
-    /// Every expression of the pipeline within `ExprBounds` (DECISIONS.md D35): each written step's, and
-    /// each grouped operand's, at the step that brings it in. It runs before the pipeline check, the first
-    /// walk that recurses through an expression whole.
-    let withinExprBounds (operands: Operand list) (pipeline: Transform list) : Result<unit, PolicyRefusal> =
-        let operandExprs (step: Transform) =
-            match Reads.operandOf step with
-            | Some(Ref name) ->
-                Operand.tryFind name operands
-                |> Option.map (fun o -> o.Pipeline |> List.collect Reads.exprsOf)
-                |> Option.defaultValue []
-            | Some(Embedded _)
-            | None -> []
-
-        pipeline
-        |> List.indexed
-        |> List.tryPick (fun (i, step) ->
-            Reads.exprsOf step @ operandExprs step
-            |> List.tryPick (fun e ->
-                match ExprBounds.check e with
-                | Error b -> Some(PolicyRefusal.ExpressionTooLarge(ExprSite.Step(i + 1), b))
-                | Ok() -> None))
-        |> function
-            | Some r -> Error r
-            | None -> Ok()
-
     /// The column authorisation, the first half of admission: grants held, the expression bounds, the
     /// pipeline against the model, then the column grants step by step and the result. `Ok` carries
     /// the source table, every column admitted with its level, the grouping steps that need a floor,
@@ -132,7 +107,10 @@ module internal PolicyAdmit =
         if List.isEmpty subject.Grants then
             Error(PolicyRefusal.NoGrants subject.Principal)
         else
-            withinExprBounds operands pipeline
+            // Every expression within `ExprBounds` (DECISIONS.md D35), before the pipeline check, as the pipeline
+            // check itself asks it (D43): the refusal a subject sees is admission's own, with its own code.
+            PipelineCheck.withinBounds operands pipeline
+            |> Result.mapError (fun (step, bound) -> PolicyRefusal.ExpressionTooLarge(ExprSite.Step step, bound))
             |> Result.bind (fun () ->
                 PipelineCheck.checkWith model operands source pipeline
                 |> Result.mapError PolicyRefusal.Pipeline)

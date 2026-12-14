@@ -40,6 +40,10 @@ type PipelineRefusal =
     /// (DECISIONS.md D19): `resolved` says what the key resolved to — a derivation, an aggregate (a
     /// grouping that did not keep the column as a key), or a step after which no column carries one.
     | UnresolvedJoinKey of step: int * table: string * key: string * resolved: string
+    /// An expression of the step is past `ExprBounds`, a depth of `maxDepth` or `maxNodes` nodes counted per
+    /// path (DECISIONS.md D43). It is answered before the pipeline's first expression is read, so a pipeline
+    /// carrying one is refused whole; a grouped operand's expression is placed at the step that joins it.
+    | ExpressionTooLarge of step: int * bound: ExprBound
 
 /// A grouped operand (DECISIONS.md D16): a named sub-pipeline over one modelled table, which a `Join`
 /// brings in as its right side by naming it, `Join(Ref name, on, kind)`. The transform algebra's
@@ -173,6 +177,7 @@ module PipelineCheck =
             sprintf "step %d sorts by param '%s', bound at run time; substitute it and check again" s p
         | PipelineRefusal.UnitMismatch(s, at, l, r) ->
             sprintf "step %d: unit mismatch in %s: %s against %s; convert one side explicitly" s at l r
+        | PipelineRefusal.ExpressionTooLarge(s, b) -> sprintf "step %d carries an expression %s" s (ExprBounds.past b)
 
     /// Stable code identifying the pipeline refusal case.
     let rec code (r: PipelineRefusal) : string =
@@ -187,6 +192,7 @@ module PipelineCheck =
         | PipelineRefusal.Operand(_, inner) -> code inner
         | PipelineRefusal.OperandMisused _ -> "FDB-PIPE-OPERAND-MISUSED"
         | PipelineRefusal.UnresolvedJoinKey _ -> "FDB-PIPE-UNRESOLVED-JOIN-KEY"
+        | PipelineRefusal.ExpressionTooLarge _ -> "FDB-PIPE-EXPR-BOUND"
 
     /// Structured, machine-actionable remedy payload for a pipeline refusal.
     let rec remedy (r: PipelineRefusal) : RefusalRemedy =
@@ -228,6 +234,16 @@ module PipelineCheck =
             { Code = code r
               Action = RemedyAction.RewritePipeline(sprintf "join '%s' on an unmodified model key column" t)
               Summary = sprintf "use an unmodified model column as join key '%s' on '%s' (%s)" key t resolved }
+        | PipelineRefusal.ExpressionTooLarge(s, _) ->
+            { Code = code r
+              Action =
+                RemedyAction.RewritePipeline "split the expression across Derive steps within the expression bounds"
+              Summary =
+                sprintf
+                    "split the expression of step %d across Derive steps, at most %d levels deep and %d nodes"
+                    s
+                    ExprBounds.maxDepth
+                    ExprBounds.maxNodes }
 
     /// A declared relation as the column-name pairs a pipeline would write, oriented so the
     /// joined (right) table is `right`. `None` when the relation does not involve `right` and
@@ -748,10 +764,34 @@ module PipelineCheck =
                         | Some _
                         | None -> walk.Tables })
 
-    /// Check `pipeline` over `source` against `model`, its joins bringing in `operands` by name
-    /// (DECISIONS.md D16). `Ok` carries the walked output knowledge; `Error` the first refusal, in
-    /// step order. Nothing is lowered or evaluated.
-    let rec checkWith
+    /// Every expression of the pipeline within `ExprBounds` (DECISIONS.md D35, D43): each written step's, and
+    /// each grouped operand's, at the step that brings it in, counted from 1. `Error` carries that step and the
+    /// ceiling the first expression crossed. It is the one walk of the bound over a pipeline: the pipeline
+    /// check, admission and template registration each run it before the first walk that recurses through an
+    /// expression whole.
+    let internal withinBounds (operands: Operand list) (pipeline: Transform list) : Result<unit, int * ExprBound> =
+        let operandExprs (step: Transform) =
+            match Reads.operandOf step with
+            | Some(Ref name) ->
+                Operand.tryFind name operands
+                |> Option.map (fun o -> o.Pipeline |> List.collect Reads.exprsOf)
+                |> Option.defaultValue []
+            | Some(Embedded _)
+            | None -> []
+
+        pipeline
+        |> List.indexed
+        |> List.tryPick (fun (i, step) ->
+            Reads.exprsOf step @ operandExprs step
+            |> List.tryPick (fun e ->
+                match ExprBounds.check e with
+                | Error b -> Some(i + 1, b)
+                | Ok() -> None))
+        |> function
+            | Some refusal -> Error refusal
+            | None -> Ok()
+
+    let rec private walk
         (model: ModelNode)
         (operands: Operand list)
         (source: DataSource)
@@ -767,7 +807,7 @@ module PipelineCheck =
                 | None -> None
 
             match named with
-            | Some o -> checkOperandStep model sources operands (checkWith model []) w (i, t) o
+            | Some o -> checkOperandStep model sources operands (walk model []) w (i, t) o
             | None -> checkStep model sources w (i, t)
 
         operandTable model sourceStep source
@@ -781,6 +821,21 @@ module PipelineCheck =
             |> List.mapi (fun i t -> i + 1, t)
             |> List.fold (fun acc st -> acc |> Result.bind (fun w -> step w st)) (Ok start)
             |> Result.map _.Knowledge)
+
+    /// Check `pipeline` over `source` against `model`, its joins bringing in `operands` by name
+    /// (DECISIONS.md D16). `Ok` carries the walked output knowledge; `Error` the first refusal, in
+    /// step order, except that an expression past `ExprBounds` anywhere in the pipeline or its operands is
+    /// refused first, as `ExpressionTooLarge`, before any expression is read (DECISIONS.md D43). Nothing is
+    /// lowered or evaluated.
+    let checkWith
+        (model: ModelNode)
+        (operands: Operand list)
+        (source: DataSource)
+        (pipeline: Transform list)
+        : Result<SchemaKnowledge, PipelineRefusal> =
+        withinBounds operands pipeline
+        |> Result.mapError PipelineRefusal.ExpressionTooLarge
+        |> Result.bind (fun () -> walk model operands source pipeline)
 
     /// Check `pipeline` over `source` against `model`, with no grouped operand. `Ok` carries the walked
     /// output knowledge; `Error` the first refusal, in step order. Nothing is lowered or evaluated.

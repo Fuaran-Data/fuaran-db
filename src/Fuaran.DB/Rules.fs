@@ -41,6 +41,12 @@ module ModelRules =
     [<Literal>]
     let PolicyColumn = "DB-POLICY-COLUMN"
 
+    /// A row policy's predicate is nested deeper than `ExprBounds.maxDepth` or reaches more than
+    /// `ExprBounds.maxNodes` nodes, shared sub-expressions counted per path (DECISIONS.md D43). No rule
+    /// reads such a predicate, so `DB-POLICY-COLUMN` is silent about it.
+    [<Literal>]
+    let PolicyExprBound = "DB-POLICY-EXPR-BOUND"
+
     /// A column classified outside the model's declared set.
     [<Literal>]
     let ClassificationUndeclared = "DB-CLASSIFICATION-UNDECLARED"
@@ -128,6 +134,7 @@ module ModelRules =
           MeasureDangling
           MeasureType
           PolicyColumn
+          PolicyExprBound
           ClassificationUndeclared
           RecordableUndeclared
           LimitNonPositive
@@ -455,20 +462,33 @@ module ModelRules =
                 |> List.collect (fun p ->
                     match p.Kind with
                     | NodeKind.RowPolicy rp ->
-                        Reads.ofExpr rp.Predicate
-                        |> List.distinct
-                        |> List.filter (fun c -> not (List.contains c names))
-                        |> List.map (fun c ->
-                            defect
-                                PolicyColumn
-                                (sprintf
-                                    "row policy '%s' reads column '%s', which table '%s' lacks; its columns are: %s"
-                                    rp.Name
-                                    c
-                                    spec.Name
-                                    (String.concat ", " names))
-                                p.Id
-                                [ t.Id ])
+                        // The bounds first (DECISIONS.md D43): no rule reads a predicate it has not held to them.
+                        match ExprBounds.check rp.Predicate with
+                        | Error bound ->
+                            [ defect
+                                  PolicyExprBound
+                                  (sprintf
+                                      "row policy '%s' on table '%s' holds a predicate %s; it is not read, and admission refuses a pipeline over the table"
+                                      rp.Name
+                                      spec.Name
+                                      (ExprBounds.past bound))
+                                  p.Id
+                                  [ t.Id ] ]
+                        | Ok() ->
+                            Reads.ofExpr rp.Predicate
+                            |> List.distinct
+                            |> List.filter (fun c -> not (List.contains c names))
+                            |> List.map (fun c ->
+                                defect
+                                    PolicyColumn
+                                    (sprintf
+                                        "row policy '%s' reads column '%s', which table '%s' lacks; its columns are: %s"
+                                        rp.Name
+                                        c
+                                        spec.Name
+                                        (String.concat ", " names))
+                                    p.Id
+                                    [ t.Id ])
                     | NodeKind.Key _
                     | NodeKind.Lookup _
                     | NodeKind.AppendOnly _

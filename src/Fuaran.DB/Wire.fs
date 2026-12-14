@@ -375,6 +375,64 @@ module ModelWire =
                     )
         }
 
+    /// The JSON levels a predicate document may open. An expression opens at most three per level of its
+    /// own (an object, a `cases` array, a pair), so a document within `ExprBounds.maxDepth` levels of
+    /// expression sits within this; Compute's decoder recurses once per level of the document, and a `JVal`
+    /// reaches it with no cap of the text reader's.
+    let private predicateJsonDepth = 3 * ExprBounds.maxDepth + 4
+
+    /// The JSON values a predicate document may hold, counted per path: sixteen for each node an expression
+    /// may reach, so a document sharing one sub-document at every level is stopped in a bounded number of
+    /// visits, as `ExprBounds.check` stops an expression.
+    let private predicateJsonValues = 16 * ExprBounds.maxNodes
+
+    /// Whether `doc` opens no more than `predicateJsonDepth` levels and holds no more than
+    /// `predicateJsonValues` values. It makes at most `predicateJsonValues` visits and holds at most
+    /// `predicateJsonDepth` frames, whatever it is given.
+    let private withinPredicateDocument (doc: JVal) : bool =
+        let visited = ref 0
+
+        let rec go (depth: int) (v: JVal) : bool =
+            if depth > predicateJsonDepth then
+                false
+            else
+                visited.Value <- visited.Value + 1
+
+                if visited.Value > predicateJsonValues then
+                    false
+                else
+                    match v with
+                    | JObj members -> members |> List.forall (fun (_, m) -> go (depth + 1) m)
+                    | JArr items -> items |> List.forall (go (depth + 1))
+                    | JStr _
+                    | JInt _
+                    | JBool _
+                    | JFloat _ -> true
+
+        go 1 doc
+
+    /// A row policy's predicate from its document, held to `ExprBounds` before anything walks it
+    /// (DECISIONS.md D43): the document first, since Compute's decoder recurses through it whole, then the
+    /// expression it decodes to, since a variadic `and` / `or` of three JSON levels folds into a tree as
+    /// deep as it is wide.
+    let private predicateOf (path: string) (doc: JVal) : Result<ColExpr, WireError> =
+        let bounds (what: string) =
+            sprintf
+                "%s is past the expression bounds: at most %d levels deep, reaching at most %d nodes"
+                what
+                ExprBounds.maxDepth
+                ExprBounds.maxNodes
+
+        if not (withinPredicateDocument doc) then
+            Error(WireError.BadExpression(path, bounds "the document"))
+        else
+            match DataFrameCodec.decodeExpr doc with
+            | Error e -> Error(WireError.BadExpression(path, sprintf "%A" e))
+            | Ok expr ->
+                match ExprBounds.check expr with
+                | Ok() -> Ok expr
+                | Error _ -> Error(WireError.BadExpression(path, bounds "the expression"))
+
     let private kindOf (path: string) (tag: string) fs : Result<NodeKind, WireError> =
         match tag with
         | "model" ->
@@ -480,10 +538,7 @@ module ModelWire =
                 let! name = str path "name" fs
                 let! pred = field path "predicate" fs
 
-                let! expr =
-                    DataFrameCodec.decodeExpr pred
-                    |> Result.mapError (fun e -> WireError.BadExpression(path + ".predicate", sprintf "%A" e))
-
+                let! expr = predicateOf (path + ".predicate") pred
                 return NodeKind.RowPolicy { Name = name; Predicate = expr }
             }
         | "limit" ->

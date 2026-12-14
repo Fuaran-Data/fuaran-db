@@ -276,6 +276,16 @@ let private agg (name: string) (fn: AggFn) (over: string) : Agg =
 
 let private onDept = [ "dept", "dept" ]
 
+/// A registration refusal in one line. Written as a closed match, so a case the union gains stops this
+/// build, and no registration test reaches one through a wildcard.
+let private registrationSaid (e: TemplateRegistrationError) : string =
+    match e with
+    | TemplateRegistrationError.PipelineQuery q -> sprintf "the query was refused: %A" q
+    | TemplateRegistrationError.SourceSchemaMismatch(table, why) -> sprintf "source '%s' disagrees: %s" table why
+    | TemplateRegistrationError.ModelCheck r -> "the model check refused it: " + PipelineCheck.describe r
+    | TemplateRegistrationError.ExpressionTooLarge(step, bound) ->
+        sprintf "an expression of step %d is past the bounds: %A" step bound
+
 /// An expression exactly `depth` levels deep: `Not` around one comparison (two levels) (D35).
 let private nested (depth: int) : ColExpr =
     let rec go d =
@@ -2489,7 +2499,7 @@ let tests =
               let reg =
                   match TemplateRegistry.empty model |> TemplateRegistry.register scaledDeptTemplate with
                   | Ok r -> r
-                  | Error e -> failtestf "valid template registration failed: %A" e
+                  | Error e -> failtestf "valid template registration failed: %s" (registrationSaid e)
 
               Expect.isSome (TemplateRegistry.tryFind "dept-scaled-salary" reg) "template registered"
               Expect.equal (TemplateRegistry.enumerate reg |> List.length) 1 "one template enumerated"
@@ -2498,7 +2508,8 @@ let tests =
               match TemplateRegistry.register scaledDeptTemplate reg with
               | Error(TemplateRegistrationError.PipelineQuery(PipelineQueryError.QueryRefused(QueryError.DuplicateQuery _))) ->
                   ()
-              | other -> failtestf "duplicate id: expected DuplicateQuery, got %A" other
+              | Error e -> failtestf "duplicate id: expected DuplicateQuery, got %s" (registrationSaid e)
+              | Ok _ -> failtest "duplicate id: registered twice"
 
               // Registration refuses PipelineQueryError (undeclared parameter)
               let badParamTemplate =
@@ -2510,7 +2521,8 @@ let tests =
 
               match TemplateRegistry.register badParamTemplate reg with
               | Error(TemplateRegistrationError.PipelineQuery(PipelineQueryError.ParamUndeclared("min_id", _))) -> ()
-              | other -> failtestf "undeclared param: expected ParamUndeclared, got %A" other
+              | Error e -> failtestf "undeclared param: expected ParamUndeclared, got %s" (registrationSaid e)
+              | Ok _ -> failtest "undeclared param: registered"
 
               // Registration refuses SourceSchemaMismatch (forged schema disagreeing with DatasetModel)
               let forgedSchemaTemplate =
@@ -2523,7 +2535,8 @@ let tests =
               match TemplateRegistry.register forgedSchemaTemplate reg with
               | Error(TemplateRegistrationError.SourceSchemaMismatch("staff", _))
               | Error(TemplateRegistrationError.PipelineQuery _) -> ()
-              | other -> failtestf "forged schema: expected refusal, got %A" other
+              | Error e -> failtestf "forged schema: expected a schema refusal, got %s" (registrationSaid e)
+              | Ok _ -> failtest "forged schema: registered"
 
               // Dispatch refuses unknown template id and missing/mistyped params via PipelineQueryRegistry.dispatch
               match TemplateRegistry.admit reg "no-such-template" analyst [] with
@@ -2779,6 +2792,118 @@ let exprBoundTests =
               match (Policy.remedyPayload r).Action with
               | RemedyAction.RewritePipeline _ -> ()
               | other -> failtestf "remedied as %A" other ]
+
+// ── Phase 108: every public entry that walks an expression holds it to the bounds first (DECISIONS.md D43) ──
+
+/// A template over `staff` whose pipeline is `pipeline`, declaring nothing the pipeline needs bound.
+let private templateOf (id: string) (pipeline: Transform list) : PipelineQuery =
+    { Query =
+        { Id = id
+          Source = Ref "staff"
+          Params = []
+          ResultSchema = [ Field.create "staff_id" IntType ]
+          Effect =
+            { Host = ReadsHost
+              Determinism = Effect.network }
+          TimeoutMs = None
+          PageSize = None
+          Where = []
+          OrderBy = [] }
+      Pipeline = pipeline
+      Sources = Model.schemas model }
+
+[<Tests>]
+let registrationBoundTests =
+    testList
+        "policy entries hold an expression to the bounds first (D43)"
+        [ testCase "template registration answers a typed refusal for an expression past the bounds, on a small stack"
+          <| fun _ ->
+              let deep = RulesTests.deepChain RulesTests.deepLevels (Col "staff_id")
+              let bomb = RulesTests.sharedDag 60 (Col "staff_id")
+
+              for what, pipeline, bound in
+                  [ "a filter 100000 levels deep",
+                    [ Filter deep; Project [ "staff_id", "staff_id" ] ],
+                    ExprBound.Depth ExprBounds.maxDepth
+                    "a derive of 2^60 paths", [ Derive("x", bomb); Project [ "staff_id", "staff_id" ] ], nodesCrossed
+                    "a bomb at the second step", [ page 5; Filter bomb ], nodesCrossed ] do
+                  let step =
+                      pipeline
+                      |> List.findIndex (fun t -> not (List.isEmpty (Reads.exprsOf t)))
+                      |> (+) 1
+
+                  match
+                      RulesTests.onSmallStack (fun () ->
+                          TemplateRegistry.empty model
+                          |> TemplateRegistry.register (templateOf "bomb" pipeline))
+                  with
+                  | Error(TemplateRegistrationError.ExpressionTooLarge(s, b)) ->
+                      Expect.equal (s, b) (step, bound) (sprintf "%s: the step and the ceiling crossed" what)
+                  | Error e -> failtestf "%s: refused another way: %s" what (registrationSaid e)
+                  | Ok _ -> failtestf "%s: registered" what
+
+          testCase
+              "a grouped operand's expression past the bounds is refused at registration, at the step that joins it"
+          <| fun _ ->
+              let bombed =
+                  { payroll with
+                      Name = "bombed"
+                      Pipeline =
+                          Filter(Binary(Gt, RulesTests.sharedDag 60 (Col "salary"), Lit(Int 0)))
+                          :: payroll.Pipeline }
+
+              let template =
+                  templateOf
+                      "joined"
+                      [ Project [ "dept", "dept" ]
+                        Join(Ref "bombed", onDept, Inner)
+                        Project [ "dept", "dept" ] ]
+
+              match
+                  RulesTests.onSmallStack (fun () ->
+                      TemplateRegistry.empty model
+                      |> TemplateRegistry.registerWith [ bombed ] template)
+              with
+              | Error(TemplateRegistrationError.ExpressionTooLarge(2, b)) -> Expect.equal b nodesCrossed "the ceiling"
+              | Error e -> failtestf "expected a refusal at the join, got %s" (registrationSaid e)
+              | Ok _ -> failtest "registered"
+
+          testCase "a template within the bounds registers as before"
+          <| fun _ ->
+              match
+                  TemplateRegistry.empty model
+                  |> TemplateRegistry.register (
+                      templateOf "ok" [ Filter(nested ExprBounds.maxDepth); Project [ "staff_id", "staff_id" ] ]
+                  )
+              with
+              | Ok reg -> Expect.isSome (TemplateRegistry.tryFind "ok" reg) "registered"
+              | Error e -> failtestf "refused at the ceiling: %s" (registrationSaid e)
+
+          testCase "every admission entry still refuses what it refused before, with the same code, on a small stack"
+          <| fun _ ->
+              let deep = RulesTests.deepChain RulesTests.deepLevels (Col "staff_id")
+              let bomb = RulesTests.sharedDag 60 (Col "staff_id")
+
+              let entries: (string * (Transform list -> Result<unit, PolicyRefusal>)) list =
+                  [ "Policy.admit", fun p -> Policy.admit model hr (Ref "staff") p |> Result.map ignore
+                    "Policy.admitWith", fun p -> Policy.admitWith model hr [] (Ref "staff") p |> Result.map ignore
+                    "Policy.admitMode",
+                    fun p -> Policy.admitMode AdmitMode.AdHoc model hr (Ref "staff") p |> Result.map ignore
+                    "Policy.admitWithMode",
+                    fun p ->
+                        Policy.admitWithMode AdmitMode.RegisteredTemplate model hr [] (Ref "staff") p
+                        |> Result.map ignore
+                    "Policy.columns", fun p -> Policy.columns model hr (Ref "staff") p |> Result.map ignore ]
+
+              for entry, run in entries do
+                  for what, expr, bound in
+                      [ "a chain", deep, ExprBound.Depth ExprBounds.maxDepth
+                        "a DAG", bomb, nodesCrossed ] do
+                      match RulesTests.onSmallStack (fun () -> run [ Derive("x", expr); page 5 ]) with
+                      | Error(PolicyRefusal.ExpressionTooLarge(ExprSite.Step 1, b) as r) ->
+                          Expect.equal b bound (sprintf "%s over %s: the ceiling" entry what)
+                          Expect.equal (Policy.code r) "DB-EXPR-BOUND" (sprintf "%s over %s: the code" entry what)
+                      | other -> failtestf "%s over %s: expected the bound refusal, got %A" entry what other ]
 
 // ── Phase 74: F* PolicyNoninterference differential (Proofs.Oracle) & claims ladder (Proofs.Ladder) ──
 

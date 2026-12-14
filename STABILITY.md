@@ -48,7 +48,7 @@ public feed, names one contract and is never repacked: a change after that point
   purpose, as above.
 - **The closed unions are closed on purpose.** A case added to `NodeKind`, `ModelOp`,
   `ModelRejection`, `PipelineRefusal`, `WireError`, `TableDrift`, `GrantLevel`, `PolicySite`,
-  `PolicyRefusal`, `PolicyRule`, `ProjectionRefusal`, `ProjectionChange`, `FingerprintMethod`, `FingerprintKind`, `FingerprintReading`,
+  `PolicyRefusal`, `TemplateRegistrationError`, `PolicyRule`, `ProjectionRefusal`, `ProjectionChange`, `FingerprintMethod`, `FingerprintKind`, `FingerprintReading`,
   `FingerprintVerdict`, `ResultDigest`, `WithheldPart`, `SessionOp`, `Verdict`, `Recorded`, `Outcome`,
   `SessionRejection`, `SessionReadFault`, `RunFailure`, `ReplayVerdict`, `BundleReplayVerdict`, `Construct`, `Scalar`, `Relation`, `Pick`, `Refusal`, `Probe`, `ProbeRefusal`, `AppendRefusal`, `WriteRefusal`, `AppendVerdict`, `Unanswered` or `PlacementLaws.CutVerdict` breaks every exhaustive match a consumer has written, so it is a breaking change,
   never an additive one, whatever it looks like. A function added to the `Dialect` record breaks every
@@ -109,7 +109,8 @@ and for the value lookup a table declares per column (Phase 39, DECISIONS.md D37
 the row ceiling cut (Phase 103, DECISIONS.md D36), and for an append-only table's creation, the typed key conflict
 and the stream reads (Phase 101, DECISIONS.md D40), and for a window lowered where its order is shown total (Phase
 104, DECISIONS.md D39), and for an exact quotient lowered where the engine rounds it once (Phase 105, DECISIONS.md
-D41).
+D41), and for every public entry that walks an expression held to the expression bounds first (Phase 108,
+DECISIONS.md D43), and for an instant's day and a calendar truncation lowered (Phase 99, DECISIONS.md D42).
 
 - **Breaking — `Fuaran.Compute` moves to `0.52.0`, whose `ScalarFn` gains `DateTrunc` (Phase 99, DECISIONS.md
   D42).** A case added to a closed union is breaking by the rule, though it arrives through the dependency: every
@@ -124,6 +125,10 @@ D41).
   `conformance/` is re-emitted with them.
 
 - **Breaking — `PolicyRefusal` gains `ExpressionTooLarge of site: ExprSite * bound: ExprBound`, and `Policy.codes` gains `"DB-EXPR-BOUND"` (Phase 98, DECISIONS.md D35).** Adding a case to the closed union `PolicyRefusal` breaks exhaustive matches written by consumers. `Policy.admit`, `Policy.admitWith`, `Policy.admitMode`, `Policy.admitWithMode`, `Policy.columns` and `TemplateRegistry.admit` now refuse, fail-closed and before any other walk reads it, every pipeline expression (a filter's predicate, a derive's expression, a definition's body, a fit's or a prediction's terms and offset, a clustering's features; a grouped operand's at the step that joins it) and every row-policy predicate nested more than 64 levels deep or reaching more than 1024 nodes, a shared sub-expression counted per path. They admitted such pipelines before; a pipeline within both ceilings is admitted exactly as before.
+- **Breaking — `PipelineRefusal` and `TemplateRegistrationError` each gain `ExpressionTooLarge of step: int * bound: ExprBound`, last (Phase 108, DECISIONS.md D43).** Adding a case to a closed union breaks every exhaustive match a consumer has written; the surface guard classes both as breaking, and the change rides the `0.9.0` draft slot. `PipelineCheck.check` and `PipelineCheck.checkWith` now refuse, before they read any step, a pipeline carrying an expression nested more than 64 levels deep or reaching more than 1024 nodes (a shared sub-expression counted per path), a grouped operand's at the step that joins it: `FDB-PIPE-EXPR-BOUND`. `TemplateRegistry.register` and `registerWith` refuse the same before they call Compute, as `TemplateRegistrationError.ExpressionTooLarge`. Neither answered before: each walked such an expression whole, and a deep enough one ended the process. A request admission refused for size before is refused with the same case, site, ceiling and code (`DB-EXPR-BOUND`).
+- **Additive — the model rules gain `DB-POLICY-EXPR-BOUND` (`ModelRules.PolicyExprBound`), listed in `ModelRules.codes` (Phase 108, DECISIONS.md D43).** One defect per row policy whose predicate is past the bounds, at the policy node and related to its table; the predicate is not read, so `DB-POLICY-COLUMN` is silent about it. A model whose predicates are within the bounds is checked exactly as before.
+- **Breaking — the model wire decode refuses a row policy's predicate past the expression bounds, as `WireError.BadExpression` (`DB-WIRE-BAD-EXPRESSION`) at `<path>.predicate` (Phase 108, DECISIONS.md D43).** `ModelWire.decodeNodeJson`, `decodeStateJson`, `decodeOpJson`, `decodeNode`, `decodeState`, `decodeOp` and `streamWitness.Decode` hold the predicate's document to 196 JSON levels and 16384 values, and the decoded expression to 64 levels and 1024 nodes. They decoded such a predicate before, or ended the process on a deep `JVal`; a predicate within the bounds decodes exactly as before. The wire format and its vectors are unchanged.
+- **Not changed, and said so.** `ModelWire.encode*` holds no bound (it returns a value, with no error channel), and neither do `FoldSplit.bind` and the `Fuaran.DB.Session` entries that read a predicate; the list is in DECISIONS.md D43.
 - **Additive — `Fuaran.DB` gains `ExprBound` (`Depth of ceiling | Nodes of ceiling`), `ExprSite` (`Step of int | RowPolicy of table * policy`), the `ExprBounds` module (`maxDepth`, `maxNodes`, `children`, `check`) and `Reads.exprsOf` (Phase 98, DECISIONS.md D35).** `ExprBound` and `ExprSite` are closed unions, closed on purpose: a case added to either is breaking.
 - **Corpus.** Conformance fixtures under `conformance/` are re-emitted at kit `0.9.0`; only the `kit` stamp moves.
 - **Breaking — `NodeKind` gains `Key of KeySpec` and `AppendOnly of AppendOnlySpec`, both leaves a `table` may hold

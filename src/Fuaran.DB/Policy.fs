@@ -37,6 +37,9 @@ type TemplateRegistrationError =
     | SourceSchemaMismatch of table: string * reason: string
     /// `PipelineCheck.checkWith` refused the template's pipeline against the `DatasetModel`.
     | ModelCheck of PipelineRefusal
+    /// An expression of the template's pipeline, or of a grouped operand it joins, is past `ExprBounds`
+    /// (DECISIONS.md D43). `step` counts from 1; an operand's expression is placed at the step that joins it.
+    | ExpressionTooLarge of step: int * bound: ExprBound
 
 /// Why dispatching a Tier 1 registered template failed at runtime (DECISIONS.md D29).
 [<RequireQualifiedAccess>]
@@ -80,7 +83,8 @@ module TemplateRegistry =
     let enumerate (r: TemplateRegistry) : PipelineQuery list =
         PipelineQueryRegistry.enumerate r.registry
 
-    /// Register a `PipelineQuery` template with optional grouped `operands`. Validates `pq` via
+    /// Register a `PipelineQuery` template with optional grouped `operands`. Holds every expression of the
+    /// pipeline, and of each operand it joins, to `ExprBounds` (DECISIONS.md D43), then validates `pq` via
     /// `PipelineQuery.check`, verifies every non-operand source schema in `pq.Sources` agrees with
     /// `r.model`, validates the pipeline against `r.model` via `PipelineCheck.checkWith`, and adds
     /// `pq` to the underlying `PipelineQueryRegistry`.
@@ -120,8 +124,13 @@ module TemplateRegistry =
                             | Some _ -> Ok()))
                 (Ok())
 
-        PipelineQuery.check pq
-        |> Result.mapError TemplateRegistrationError.PipelineQuery
+        // The bounds first (DECISIONS.md D43): `PipelineQuery.check` and `PipelineCheck.checkWith` both recurse
+        // through every expression, and the first of them is Compute's.
+        PipelineCheck.withinBounds operands pq.Pipeline
+        |> Result.mapError TemplateRegistrationError.ExpressionTooLarge
+        |> Result.bind (fun () ->
+            PipelineQuery.check pq
+            |> Result.mapError TemplateRegistrationError.PipelineQuery)
         |> Result.bind (fun () -> checkSources)
         |> Result.bind (fun () ->
             PipelineCheck.checkWith r.model operands pq.Query.Source pq.Pipeline
