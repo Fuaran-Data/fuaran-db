@@ -1,5 +1,6 @@
 module Fuaran.DB.Tests.RulesTests
 
+open System
 open Expecto
 open Fuaran.Core
 open Fuaran.Compute
@@ -11,6 +12,60 @@ let private codes (root: ModelNode) =
 
 let private expectOnly (code: string) (node: string) (root: ModelNode) =
     Expect.equal (codes root) [ code, Some node ] (sprintf "exactly one %s at %s" code node)
+
+// ---- the small-stack harness every Phase 108 test runs under (DECISIONS.md D43) ----
+
+/// A thread stack small enough that a walk recursing once per level of an expression nested a hundred
+/// thousand deep ends the process: a stack overflow is not catchable, so a missing bound is a dead test
+/// run, never an exception to assert on.
+let smallStackBytes = 256 * 1024
+
+/// `f`'s answer, run on a thread whose stack is `smallStackBytes`.
+let onSmallStack (f: unit -> 'a) : 'a =
+    let answer = ref None
+    let failure = ref None
+
+    let worker =
+        Threading.Thread(
+            (fun () ->
+                try
+                    answer.Value <- Some(f ())
+                with e ->
+                    failure.Value <- Some e),
+            smallStackBytes
+        )
+
+    worker.Start()
+    worker.Join()
+
+    match failure.Value, answer.Value with
+    | Some e, _ ->
+        Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(e).Throw() |> ignore
+        failwith "unreachable"
+    | None, Some a -> a
+    | None, None -> failwith "the worker gave no answer"
+
+/// An expression `levels` deep that is far past the nesting ceiling, built without recursion. Never
+/// compared, hashed or printed whole: each of those would recurse through it.
+let deepChain (levels: int) (leaf: ColExpr) : ColExpr =
+    let mutable e = leaf
+
+    for _ in 1..levels do
+        e <- Not e
+
+    e
+
+/// How deep the chains of these tests go: far past any stack, past the ceiling by five orders.
+let deepLevels = 100_000
+
+/// A shared-reference expression of `depth` levels, each naming the one below it twice: 2^depth paths.
+let sharedDag (depth: int) (leaf: ColExpr) : ColExpr =
+    let mutable e = leaf
+
+    for _ in 1..depth do
+        e <- Binary(And, e, e)
+
+    e
 
 [<Tests>]
 let tests =
@@ -139,6 +194,69 @@ let tests =
                   Expect.stringContains d.Message "sales_channel" "names the column"
                   Expect.stringContains d.Message "channel" "names the members"
               | other -> failtestf "expected one defect, got %A" other
+
+          testCase
+              "a row policy whose predicate is past the bounds is one defect with its own code, and is not walked (D43)"
+          <| fun _ ->
+              let over (predicate: ColExpr) =
+                  model
+                  |> replace "p:orders.web" (fun n ->
+                      { n with
+                          Kind =
+                              NodeKind.RowPolicy
+                                  { Name = "web-only"
+                                    Predicate = predicate } })
+
+              let atCeiling = over (deepChain (ExprBounds.maxDepth - 1) (Col "channel"))
+              Expect.isEmpty (ModelRules.check atCeiling) "a predicate at the ceiling reads clean"
+
+              for what, predicate, bound in
+                  [ "one level past the depth ceiling",
+                    deepChain ExprBounds.maxDepth (Col "channel"),
+                    ExprBound.Depth ExprBounds.maxDepth
+                    "a chain of 100000 levels",
+                    deepChain deepLevels (Col "channel"),
+                    ExprBound.Depth ExprBounds.maxDepth
+                    "a shared DAG of 2^60 paths", sharedDag 60 (Col "channel"), ExprBound.Nodes ExprBounds.maxNodes ] do
+                  let defects = onSmallStack (fun () -> ModelRules.check (over predicate))
+
+                  match defects with
+                  | [ d ] ->
+                      Expect.equal d.Code ModelRules.PolicyExprBound (sprintf "%s: the code" what)
+                      Expect.equal d.Node (Some "p:orders.web") (sprintf "%s: the policy node" what)
+                      Expect.equal d.Related [ "t:orders" ] (sprintf "%s: the table" what)
+                      Expect.stringContains d.Message "web-only" (sprintf "%s: names the policy" what)
+
+                      match bound with
+                      | ExprBound.Depth c ->
+                          Expect.stringContains
+                              d.Message
+                              (sprintf "deeper than %d levels" c)
+                              (sprintf "%s: the ceiling" what)
+                      | ExprBound.Nodes c ->
+                          Expect.stringContains
+                              d.Message
+                              (sprintf "more than %d nodes" c)
+                              (sprintf "%s: the ceiling" what)
+                  | other -> failtestf "%s: expected one defect, got %d" what (List.length other)
+
+              Expect.contains ModelRules.codes ModelRules.PolicyExprBound "a listed code"
+              Expect.equal ModelRules.PolicyExprBound "DB-POLICY-EXPR-BOUND" "the spelling is a contract"
+
+          testCase "a policy past the bounds reports no column defect, though it names a column the table lacks"
+          <| fun _ ->
+              let defects =
+                  model
+                  |> replace "p:orders.web" (fun n ->
+                      { n with
+                          Kind =
+                              NodeKind.RowPolicy
+                                  { Name = "web-only"
+                                    Predicate = deepChain deepLevels (Col "no_such_column") } })
+                  |> ModelRules.check
+                  |> fun ds -> ds |> List.map _.Code
+
+              Expect.equal defects [ ModelRules.PolicyExprBound ] "only the bound: the predicate is not read"
 
           testCase "a classification outside the declared set is refused"
           <| fun _ ->

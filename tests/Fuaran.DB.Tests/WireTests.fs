@@ -1,7 +1,9 @@
 module Fuaran.DB.Tests.WireTests
 
+open System
 open Expecto
 open Fuaran.Core
+open Fuaran.Compute
 open Fuaran.DB
 open Fuaran.DB.Tests.Sample
 
@@ -185,3 +187,156 @@ let tests =
           <| fun _ ->
               for op in sampleOps do
                   Expect.equal (ModelWire.streamWitness.Decode(ModelWire.streamWitness.Encode op)) (Ok op) "round trip" ]
+
+// ---- Phase 108: a decoded predicate is held to the expression bounds before anything walks it (D43) ----
+
+let private channel = JObj [ "$type", JStr "col"; "name", JStr "channel" ]
+
+/// A predicate document `levels` JSON levels deep, built without recursion.
+let private deepDoc (levels: int) : JVal =
+    let mutable v = channel
+
+    for _ in 1..levels do
+        v <- JObj [ "$type", JStr "not"; "expr", v ]
+
+    v
+
+/// A predicate document three JSON levels deep that decodes to a left-nested tree `width` levels deep:
+/// the decoder folds a variadic `or` into nested binaries.
+let private wideOr (width: int) : JVal =
+    JObj [ "$type", JStr "or"; "exprs", JArr(List.replicate width channel) ]
+
+let private policyDoc (predicate: JVal) : JVal =
+    JObj
+        [ "$type", JStr "rowPolicy"
+          "id", JStr "p:x"
+          "name", JStr "x"
+          "predicate", predicate ]
+
+let private stateOf (node: JVal) : JVal =
+    JObj
+        [ "$type", JStr "datasetModel"
+          "version", JInt 1
+          "root", node
+          "retired", JArr [] ]
+
+let private badExpression (what: string) (r: Result<'a, WireError>) =
+    match r with
+    | Error(WireError.BadExpression(path, detail)) ->
+        Expect.stringContains path "predicate" (sprintf "%s: names the predicate" what)
+        Expect.stringContains detail "expression bounds" (sprintf "%s: names the bounds" what)
+    | Error other -> failtestf "%s: refused another way: %s" what (ModelWire.describe other)
+    | Ok _ -> failtestf "%s: decoded" what
+
+[<Tests>]
+let exprBoundTests =
+    testList
+        "wire decode expression bounds (D43)"
+        [ testCase "a predicate document 100000 levels deep is a typed wire error on a small stack, at every JVal entry"
+          <| fun _ ->
+              let doc = policyDoc (deepDoc RulesTests.deepLevels)
+
+              let add = JObj [ "$type", JStr "add"; "parent", JStr "t:orders"; "node", doc ]
+
+              let amend =
+                  JObj
+                      [ "$type", JStr "amend"
+                        "id", JStr "p:orders.web"
+                        "kind",
+                        JObj
+                            [ "$type", JStr "rowPolicy"
+                              "name", JStr "x"
+                              "predicate", deepDoc RulesTests.deepLevels ] ]
+
+              RulesTests.onSmallStack (fun () -> ModelWire.decodeNodeJson doc)
+              |> badExpression "decodeNodeJson"
+
+              RulesTests.onSmallStack (fun () -> ModelWire.decodeStateJson (stateOf doc))
+              |> badExpression "decodeStateJson"
+
+              RulesTests.onSmallStack (fun () -> ModelWire.decodeOpJson add)
+              |> badExpression "decodeOpJson add"
+
+              RulesTests.onSmallStack (fun () -> ModelWire.decodeOpJson amend)
+              |> badExpression "decodeOpJson amend"
+
+          testCase
+              "a variadic or three levels deep that folds to a tree 5000 deep is refused, in the JVal and the text entries"
+          <| fun _ ->
+              let doc = policyDoc (wideOr 5000)
+
+              RulesTests.onSmallStack (fun () -> ModelWire.decodeNodeJson doc)
+              |> badExpression "decodeNodeJson"
+
+              let text = Canonical.write Rendering.CrossHost doc
+
+              RulesTests.onSmallStack (fun () -> ModelWire.decodeNode text)
+              |> badExpression "decodeNode"
+
+              RulesTests.onSmallStack (fun () ->
+                  ModelWire.decodeState (Canonical.write Rendering.CrossHost (stateOf doc)))
+              |> badExpression "decodeState"
+
+              let op = JObj [ "$type", JStr "add"; "parent", JStr "t:orders"; "node", doc ]
+
+              RulesTests.onSmallStack (fun () -> ModelWire.decodeOp (Canonical.write Rendering.CrossHost op))
+              |> badExpression "decodeOp"
+
+              RulesTests.onSmallStack (fun () -> ModelWire.streamWitness.Decode(Canonical.write Rendering.CrossHost op))
+              |> function
+                  | Error said -> Expect.stringContains said "expression bounds" "the witness names the bounds"
+                  | Ok _ -> failtest "the witness decoded it"
+
+          testCase "a document that shares one sub-document 60 levels deep is refused, not walked per path"
+          <| fun _ ->
+              let mutable shared = channel
+
+              for _ in 1..60 do
+                  shared <- JObj [ "$type", JStr "and"; "left", shared; "right", shared ]
+
+              let clock = Diagnostics.Stopwatch.StartNew()
+
+              RulesTests.onSmallStack (fun () -> ModelWire.decodeNodeJson (policyDoc shared))
+              |> badExpression "the shared document"
+
+              Expect.isLessThan clock.ElapsedMilliseconds 5000L "answered inside the test's time bound"
+
+          testCase "text nested past Core's parse ceiling is still refused as not JSON, before the predicate is read"
+          <| fun _ ->
+              let levels = 600
+              let opens = String.replicate levels "{\"$type\":\"not\",\"expr\":"
+
+              let text =
+                  "{\"$type\":\"rowPolicy\",\"id\":\"p\",\"name\":\"x\",\"predicate\":"
+                  + opens
+                  + "{\"$type\":\"col\",\"name\":\"c\"}"
+                  + String.replicate levels "}"
+                  + "}"
+
+              match RulesTests.onSmallStack (fun () -> ModelWire.decodeNode text) with
+              | Error(WireError.NotJson _) -> ()
+              | other -> failtestf "expected NotJson, got %A" (other |> Result.map ignore)
+
+          testCase "a predicate at the nesting ceiling, written with the widest form, decodes and round-trips"
+          <| fun _ ->
+              // `Case` opens three JSON levels per expression level: object, `cases`, the pair.
+              let mutable e = Col "channel"
+
+              for _ in 2 .. ExprBounds.maxDepth do
+                  e <- Case([ Lit(Int 1), Lit(Int 1) ], e)
+
+              Expect.equal (ExprBounds.check e) (Ok()) "the expression sits at the ceiling"
+              let node = leaf "p:x" (NodeKind.RowPolicy { Name = "x"; Predicate = e })
+              Expect.equal (ModelWire.decodeNode (ModelWire.encodeNode node)) (Ok node) "round trip"
+
+          testCase "a predicate one level past the ceiling does not decode, and the refusal carries the stable code"
+          <| fun _ ->
+              let mutable e = Col "channel"
+
+              for _ in 1 .. ExprBounds.maxDepth do
+                  e <- Not e
+
+              let node = leaf "p:x" (NodeKind.RowPolicy { Name = "x"; Predicate = e })
+              let r = ModelWire.decodeNode (ModelWire.encodeNode node)
+              badExpression "one level past" r
+              Expect.equal (codeOf r) "DB-WIRE-BAD-EXPRESSION" "the code" ]

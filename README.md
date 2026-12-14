@@ -45,7 +45,9 @@ Pre-release, on the `0.x` line. 0.1.0, 0.2.0, 0.3.0, 0.4.0, 0.5.0, 0.6.0, 0.6.1,
 
 `Fuaran.DB` holds the dataset model: its node kinds and op vocabulary, the model rules, the
 check of a pipeline against a model (which follows each join key through renames, joins and the groupings that
-keep it to the model column it came from, and matches the declared relation on model columns), seeding and drift
+keep it to the model column it came from, and matches the declared relation on model columns, after holding every
+expression to a depth of 64 levels and 1024 nodes, as every entry that walks one does: the pipeline check, template
+registration, admission, the model rules and the wire decode), seeding and drift
 against a reported schema, a canonical wire codec with its conformance corpus in [`wire-fixtures/`](wire-fixtures/), and an AI-tools surface. It also holds the
 policy: for a subject the host supplies, column grants, row policies, cost limits and a minimum group size
 (which drops a group for too few contributors to a classified aggregate input, never for none) decide on the

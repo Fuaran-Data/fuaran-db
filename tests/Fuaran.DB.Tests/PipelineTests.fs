@@ -5,6 +5,7 @@ open Fuaran.Core
 open Fuaran.Compute
 open Fuaran.DB
 open Fuaran.DB.Tests.Sample
+open Fuaran.DB.Tests.RulesTests
 
 let private check source pipeline =
     PipelineCheck.check model source pipeline
@@ -13,6 +14,17 @@ let private refused (r: Result<SchemaKnowledge, PipelineRefusal>) : PipelineRefu
     match r with
     | Error e -> e
     | Ok k -> failtestf "expected a refusal, the walk closed on %A" (SchemaWalk.names k)
+
+/// The pipeline check refused for the size of the expression at `step`, by `bound`.
+let private tooLarge (step: int) (bound: ExprBound) (what: string) (r: Result<SchemaKnowledge, PipelineRefusal>) =
+    match r with
+    | Error(PipelineRefusal.ExpressionTooLarge(s, b)) ->
+        Expect.equal (s, b) (step, bound) (sprintf "%s: the step and the ceiling crossed" what)
+    | Error other -> failtestf "%s: refused by another rule first: %s" what (PipelineCheck.describe other)
+    | Ok _ -> failtestf "%s: the check passed" what
+
+let private depthCrossed = ExprBound.Depth ExprBounds.maxDepth
+let private nodesCrossed = ExprBound.Nodes ExprBounds.maxNodes
 
 [<Tests>]
 let tests =
@@ -462,3 +474,101 @@ let tests =
                   KMeans(KMeansSpec.create [ "weight", Binary(Add, Col "kg", Convert(Col "lb", unitOf "kg")) ] 2 7L)
 
               Expect.isOk (PipelineCheck.check freight (Ref "parcels") [ converted ]) "one unit" ]
+
+
+[<Tests>]
+let exprBoundTests =
+    testList
+        "pipeline check expression bounds (D43)"
+        [ testCase "a direct check over an expression 100000 levels deep answers a typed refusal on a small stack"
+          <| fun _ ->
+              onSmallStack (fun () ->
+                  check (Ref "orders") [ Filter(deepChain deepLevels (Binary(Eq, Col "channel", Lit(Str "web")))) ])
+              |> tooLarge 1 depthCrossed "the filter"
+
+          testCase "a direct check over a shared DAG of 2^60 paths answers at the node ceiling, on a small stack"
+          <| fun _ ->
+              onSmallStack (fun () -> check (Ref "orders") [ Derive("x", sharedDag 60 (Col "revenue")) ])
+              |> tooLarge 1 nodesCrossed "the derive"
+
+          testCase "every expression a step carries is held to the bounds, at the step that carries it"
+          <| fun _ ->
+              let deep = deepChain deepLevels (Col "revenue")
+              let bomb = sharedDag 60 (Col "revenue")
+              let fn: FnDef = { Name = "f"; Params = []; Body = deep }
+
+              for what, step, bound in
+                  [ "a filter's predicate", Filter deep, depthCrossed
+                    "a derive's expression", Derive("x", deep), depthCrossed
+                    "a definition's body", Define fn, depthCrossed
+                    "a fit's term", Fit(FitSpec.ols "revenue" [ "t", bomb ]), nodesCrossed
+                    "a clustering's feature", KMeans(KMeansSpec.create [ "f", bomb ] 2 7L), nodesCrossed ] do
+                  onSmallStack (fun () -> check (Ref "orders") [ Limit(Slot.Lit 5, Slot.Lit 0); step ])
+                  |> tooLarge 2 bound what
+
+          testCase
+              "the bounds are held before any step is read: a later bomb is refused ahead of an earlier unknown column"
+          <| fun _ ->
+              onSmallStack (fun () ->
+                  check
+                      (Ref "orders")
+                      [ Filter(Binary(Eq, Col "no_such_column", Lit(Int 1)))
+                        Derive("x", deepChain deepLevels (Col "revenue")) ])
+              |> tooLarge 2 depthCrossed "the second step"
+
+          testCase "a grouped operand's expression past the bounds is refused at the join that brings it in"
+          <| fun _ ->
+              let bombed =
+                  { Name = "bombed"
+                    Table = "order_lines"
+                    Pipeline =
+                      [ Filter(Binary(Gt, deepChain deepLevels (Col "qty"), Lit(Int 0)))
+                        GroupBy(
+                            [ "order_id" ],
+                            [ { Name = "n"
+                                Fn = Count
+                                Of = "qty"
+                                Weight = None } ]
+                        ) ] }
+
+              onSmallStack (fun () ->
+                  PipelineCheck.checkWith
+                      model
+                      [ bombed ]
+                      (Ref "orders")
+                      [ Limit(Slot.Lit 5, Slot.Lit 0)
+                        Join(Ref "bombed", [ "order_id", "order_id" ], Inner) ])
+              |> tooLarge 2 depthCrossed "the operand"
+
+          testCase "an expression at the ceiling is read as before, and one past it is refused"
+          <| fun _ ->
+              let chain (levels: int) =
+                  deepChain (levels - 2) (Binary(Eq, Col "channel", Lit(Str "web")))
+
+              Expect.equal (ExprBounds.check (chain ExprBounds.maxDepth)) (Ok()) "the chain sits at the ceiling"
+
+              match check (Ref "orders") [ Filter(chain ExprBounds.maxDepth) ] with
+              | Ok k -> Expect.isNonEmpty (SchemaWalk.names k) "the walk closed"
+              | Error r -> failtestf "refused at the ceiling: %s" (PipelineCheck.describe r)
+
+              check (Ref "orders") [ Filter(chain (ExprBounds.maxDepth + 1)) ]
+              |> tooLarge 1 depthCrossed "one level past"
+
+          testCase "the refusal names its rule, the ceiling and a rewrite"
+          <| fun _ ->
+              let r = PipelineRefusal.ExpressionTooLarge(3, ExprBound.Depth ExprBounds.maxDepth)
+
+              Expect.equal (PipelineCheck.code r) "FDB-PIPE-EXPR-BOUND" "the code"
+              Expect.stringContains (PipelineCheck.describe r) "step 3" "the step"
+              Expect.stringContains (PipelineCheck.describe r) "deeper than 64 levels" "the ceiling"
+
+              Expect.stringContains
+                  (PipelineCheck.describe (PipelineRefusal.ExpressionTooLarge(1, ExprBound.Nodes ExprBounds.maxNodes)))
+                  "more than 1024 nodes"
+                  "the node ceiling"
+
+              Expect.equal (PipelineCheck.remedy r).Code "FDB-PIPE-EXPR-BOUND" "the remedy's code"
+
+              match (PipelineCheck.remedy r).Action with
+              | RemedyAction.RewritePipeline _ -> ()
+              | other -> failtestf "remedied as %A" other ]

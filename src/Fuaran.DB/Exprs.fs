@@ -26,6 +26,13 @@ module ExprBounds =
     /// The node ceiling, counted per path. The SQL lowering holds an expression to the same one.
     let maxNodes = 1024
 
+    /// The ceiling `bound` names, as the clause a refusal puts after "an expression": "nested deeper than 64
+    /// levels", or "reaching more than 1024 nodes, shared sub-expressions counted per path".
+    let internal past (bound: ExprBound) : string =
+        match bound with
+        | ExprBound.Depth c -> sprintf "nested deeper than %d levels" c
+        | ExprBound.Nodes c -> sprintf "reaching more than %d nodes, shared sub-expressions counted per path" c
+
     /// The direct sub-expressions of an expression.
     let children (e: ColExpr) : ColExpr list =
         match e with
@@ -87,6 +94,8 @@ module Reads =
     /// Every column name an expression reads, left to right, with duplicates: a column is read where
     /// it is named, and every other form reads what its sub-expressions read (`ExprBounds.children`,
     /// closed over `ColExpr`), so a parameter, a literal, the clock and a function's argument read nothing.
+    /// It recurses once per path through `e` and holds no bound of its own: a caller holds `e` to
+    /// `ExprBounds.check` first (DECISIONS.md D43).
     let rec ofExpr (e: ColExpr) : string list =
         match e with
         | Col c -> [ c ]
