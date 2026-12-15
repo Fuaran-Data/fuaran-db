@@ -101,6 +101,19 @@ public feed, names one contract and is never repacked: a change after that point
 
 ## Versions
 
+### 0.10.1 — DRAFT
+
+Draft slot opened ahead of tagged `v0.10.0`, for the cut law held to what DECISIONS.md D36.3 says. No public member is
+added or removed, no wire moves, and no read is answered differently.
+
+- **Behavioural — `PlacementLaws.cutVerdict`, and so `PlacementLaws.cutLaws`, accept a trim that missed a row the
+  reference refuses (DECISIONS.md D36.3, D36.4).** The trim is held to the rows the reference does not refuse: as many as
+  the closing limit asks, each one such a row. Before, every such trim was `Broken`, so `cutLaws` went red on a seed
+  that drew one. An answer claimed whole where the reference refuses, and a trim over an int sum past 32 bits,
+  are still `Broken`. So is a trim that types a derived column otherwise than the whole read does, which `cutLaws`
+  still reports on a seed that draws one.
+- **Corpus.** Conformance fixtures under `conformance/` are re-emitted at kit `0.10.1`; only the `kit` stamp moves.
+
 ### 0.10.0
 
 Draft slot opened ahead of tagged `v0.9.0`, for an int sum past 32 bits refused whatever step follows it (Phase 111,
