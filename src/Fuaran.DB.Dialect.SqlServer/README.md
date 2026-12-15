@@ -49,7 +49,8 @@ the unit rather than truncating it.
 Functions `Abs`, `Round` (`ROUND(x, 0)`, half away from zero, as the reference rounds), `Floor`, `Ceil`,
 `Trim` (the reference's pinned set: space, tab, carriage return, line feed) and `Sqrt` (null for a negative
 argument, as the reference answers, where `SQRT` would raise). Operators `+`, `-`, `*`, the comparisons,
-`AND` and `OR`. Aggregates `Count`, `CountDistinct`, `Sum` (over `int` widened to `bigint`), `Mean`
+`AND` and `OR`. Aggregates `Count`, `CountDistinct`, `Sum` (over `int` widened to `bigint`, refused past 32 bits
+where a cell of it is read, so a step that could keep one from the result runs locally, `DECISIONS.md` D47), `Mean`
 (`AVG` over a `float` cast), `Min` and `Max` (over `bit` through `tinyint`). Every join kind the provider
 lowers.
 

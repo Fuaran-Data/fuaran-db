@@ -101,6 +101,52 @@ public feed, names one contract and is never repacked: a change after that point
 
 ## Versions
 
+### 0.10.0 — DRAFT
+
+Draft slot opened ahead of tagged `v0.9.0`, for an int sum past 32 bits refused whatever step follows it (Phase 111,
+DECISIONS.md D47).
+
+- **Breaking — `Refusal` gains `IntSumPending of step: int * column: string * grouping: int`, last, tag
+  `intSumPending` (Phase 111, DECISIONS.md D47).** A step the provider keeps local because it could keep a row of
+  an int sum from the result names itself, the sum and the sum's grouping. The remedy is `EvaluateInMemory`.
+- **Breaking — `RowCapReached` gains `Sum: PendingSum option`, last (Phase 111, DECISIONS.md D47).** A record a
+  consumer builds sets it; it is `Some` when the cut statement carries an int sum.
+- **Breaking — `Statement` and `StatementRecord` gain `PendingSum: PendingSum option`, last; `PendingSum` is new, a
+  record of the sum's `Column` and its grouping's `Step` (Phase 111, DECISIONS.md D47).** A consumer that builds
+  either record sets it.
+- **Breaking — `FoldSplit.answerWith` takes the statement's `PendingSum` after the row cap (Phase 111,
+  DECISIONS.md D47).** `FoldSplit.answer` passes the statement's own.
+- **Behavioural — these steps after an int sum now run in process (Phase 111, DECISIONS.md D47).** A filter, on the
+  sum or on another column; a sort, so a page; a projection that leaves the sum out; a derive that reads or replaces
+  it; a second grouping that leaves it out of its keys (a `Min`, `Max`, `Sum`, `Mean` or `Count` over the sums, a
+  keyless count); an inner, semi or anti join to a table; and a join of any kind to a grouped operand that carries an
+  int sum. Each answered where the reference refuses, `sum overflowed int32: <total>`, and each now refuses as the
+  reference does or answers as it does. Every step after it runs in process too. A query whose int sum is its last
+  step, or is followed only by a projection keeping it, a derive of another column, a grouping keyed on it, a
+  distinct, a window or a left join to a table, lowers as before, its statement text byte for byte. Decimal and float
+  sums are unchanged.
+- **Behavioural — these capped reads now refuse (Phase 111, DECISIONS.md D47).** A read whose statement carries an
+  int sum and returns more groups than its `MaxRows` is `RowCapReached`, naming the sum, whatever runs after the
+  split: before, a sole literal limit after it asked the engine for that limit's rows alone and was answered, and a
+  derive or projection before the limit was answered as a trim. A read whose groups fit under the ceiling is
+  answered, as before. `FoldSplit.acrossRows` names the sum's grouping for such a statement.
+- **Behavioural — the reference dialect's interpreter totals an int sum as an engine does (Phase 111,
+  DECISIONS.md D47).** `ReferenceDialect.execute` carries an int sum past 32 bits through the statement as a 64-bit
+  total and refuses it only where a result cell is read, in the words every `decodeCell` uses.
+- **Behavioural — two refusals of an int sum past 32 bits are the same refusal (Phase 111, DECISIONS.md D47).** New
+  `PlacementLaws.sameRefusal` holds them so, whichever group each evaluator met first; `Kit.agrees`, the capped
+  fixtures and `PlacementLaws.cutVerdict` use it. `cutVerdict` also takes a trim's reading when nothing was cut and
+  no sort orders the local suffix's closing limit, as it did for the boundary at that limit (D36.4).
+- **Additive — `PlacementLaws.intSumLaws` (Phase 111, DECISIONS.md D47).** The int sum laws, capped and not, for any
+  dialect and executor.
+- **Wire — additive (Phase 111).** The session record's statement gains the member `pendingSum`, `{"column","step"}`,
+  written only when present. Every existing vector keeps its bytes; an older reader refuses a record that carries
+  one.
+- **Corpus (Phase 111).** The kit gains the tables `tallies`, `swings`, `spans` and `bands`, the relation
+  `j:tally-band`, `Fixtures.intSums`, forty fixtures (`intsum-*`, twenty and their controls), and the capped reads
+  `capped-intsum-*`. A host seeds the four tables. `conformance/` is re-emitted with them, and every other file moves
+  only in its kit stamp.
+
 ### 0.9.0
 
 Draft slot opened ahead of tagged `v0.8.0`, for the expression bounds at admission (Phase 98, DECISIONS.md D35) and

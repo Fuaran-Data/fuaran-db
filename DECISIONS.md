@@ -1,5 +1,98 @@
 # Fuaran.DB — decisions (newest first)
 
+## 2026-12-15 — D47: an int sum past 32 bits is refused whatever step follows it (Phase 111)
+
+The reference totals an int `Sum` in 64 bits and refuses it at the grouping, `sum overflowed int32: <total>`, when a
+group's total leaves the 32-bit range, whatever step follows. Every dialect renders an int `Sum` widened (`CAST(sum(x)
+AS BIGINT)` on DuckDB, `CAST(sum(x) AS bigint)` on PostgreSQL, `SUM(CAST(x AS bigint))` on SQL Server) and its
+`decodeCell` refuses a result cell past 32 bits in the same words (D4.6). So the statement kept the refusal only where
+a cell of the sum reached its result. Reproduced at `0.9.0` (tagged `v0.9.0`) before this change, in process over
+DuckDB and over the in-memory engine through each dialect's lowering: a filter on the sum or on the key, a sorted
+page, a keyless count after a filter, a projection that leaves the sum out, a derive that reads it followed by such a
+projection, an inner and a semi join to a table that drops the group, an inner, left, semi and anti join to a grouped
+operand holding one, and a second grouping taking a `Min`, a `Count`, a `Max` that hides a sum below -2^31 or a `Sum`
+of the sums each answered where the reference refused; so did a read of the sums closed by a limit under the row
+ceiling, which asked the engine for the limit's rows alone (D36.1). Breaking in the `0.10.0` draft slot.
+
+1. **The mark.** The lowering marks the output column of an int `Sum` with its grouping's planned step (`Col.Pending`),
+   and follows it through a projection that keeps it (renamed or not), a grouping keyed on it, a distinct, a left join
+   to a table, and a window (whose output is marked too when it reads a marked column). The planner never removes a
+   grouping's aggregate and never moves a filter across a grouping: its projection pruning inserts a projection only
+   ahead of a step that drops columns, and it moves a filter only ahead of a sort or a derive. The reference as written
+   (`PlacementLaws.reference`) is the authority; the planner laws hold the planned pipeline equal to it, refusals
+   included, and the lowering walks the planned steps.
+2. **What lowers after an int sum, and why.** Over a relation carrying a marked column:
+
+   | Step | Placed | Why |
+   |---|---|---|
+   | Filter, on the sum or on any other column | locally (`intSumPending`) | it can drop the group past 32 bits |
+   | Sort, so a page | locally (`intSumPending`) | the page can leave the group out |
+   | Limit no sort orders | locally (`unorderedLimit`, as before) | it never lowered; the row ceiling now reads every group (5) |
+   | Projection keeping the sum | lowered, the mark following the rename | every row and the sum reach the result |
+   | Projection leaving the sum out | locally (`intSumPending`) | no cell of the sum is read |
+   | Derive reading or replacing the sum | locally (`intSumPending`) | the engine would read the 64-bit total, or the column is lost |
+   | Derive of another column | lowered | every row and the sum are kept |
+   | Grouping keyed on the sum (and on any other mark) | lowered, the key keeping the mark | one row per distinct sum: each sum reaches the result |
+   | Grouping that leaves a mark out of its keys (`Min`, `Max`, `Sum`, `Count`, `Mean` over sums, a keyless count) | locally (`intSumPending`) | the second aggregate hides the sum, or reads none |
+   | Distinct | lowered | a grouping on every column, the sum among its keys |
+   | Window | lowered | every row and column are kept; a window reading the sum is marked too |
+   | Left join to a table | lowered | every left row is kept |
+   | Inner, semi or anti join to a table | locally (`intSumPending`) | it can drop the group past 32 bits |
+   | Any join to a grouped operand carrying an int sum | locally (`operandNotLowered`, naming the sum) | an operand group no left row matches is never read |
+   | Pivot, unpivot, a set verb, a model step | locally, by its own refusal | none lowers |
+
+   An int sum as the last step, or followed only by steps that keep it, lowers as before: its statement text is byte
+   for byte the text `0.9.0` wrote. A decimal or float sum is not marked, and nothing after one moves.
+3. **The refusal.** `Refusal` gains `IntSumPending of step: int * column: string * grouping: int` (tag
+   `intSumPending`), last: the step that would lower after the sum, the sum as the rows reaching it name it, and its
+   grouping's planned step. Its remedy evaluates the steps after the sum locally, or sums a decimal column to keep
+   them in the statement.
+4. **No engine-side error, no new statement text.** Nothing is checked inside the statement: a step after the sum
+   runs locally over every group's total, where the reference's own evaluator refuses it. *Not taken:* refusing to
+   lower an int `Sum` (the sum is the step a database is there to do, and as the last step it is exact); a guard in the
+   statement (`CASE WHEN … THEN` an error), which turns the refusal into an engine error in the engine's words; and a
+   narrowing cast in the statement, which does the same.
+5. **The row ceiling (D36.1, D36.2).** A statement carrying an int sum states it (`Statement.PendingSum`: the column
+   and its grouping's step). With steps left after the split it asks for `MaxRows + 1` rows even when the sole step
+   left is a literal limit needing fewer (the limit is a parameter, so no text moves), so every group's row is read
+   and a sum past 32 bits is refused where it is read. When more than `MaxRows` come back, a row left unread may hold
+   that sum, so the read is `RowCapReached` whatever runs after the split: `RowCapReached` gains `Sum: PendingSum
+   option`, set with `Step` the grouping and `Verb` `groupBy`, and its sentence names the sum. A read whose groups fit
+   under the ceiling is answered as before.
+6. **On the record.** `StatementRecord.PendingSum` records it (wire member `pendingSum`, `{"column","step"}`, written
+   only when present, D17.5): every existing vector keeps its bytes, a record written before replays as it was
+   recorded, and an older reader refuses a record that carries one. `FoldSplit.answerWith` takes it after the cap,
+   so `Session.replay` refuses a cut result again.
+7. **The in-memory engine.** `ReferenceDialect`'s interpreter totals an int sum in 64 bits, carries it as a 64-bit
+   integer through every step inside the statement, and refuses it past 32 bits only where a result cell is read, in
+   the words every `decodeCell` uses: a step that drops the row or the column drops the refusal there as in an engine,
+   so the laws and the fuzzer see what an engine does.
+8. **One refusal, whichever group comes first.** Each evaluator names the first sum past 32 bits it meets, and which
+   group an engine meets first turns on the order its rows arrive in, which a relation does not have.
+   `PlacementLaws.sameRefusal` holds two such refusals the same; `Kit.agrees`, `Kit.cutFixture` and the cut law use
+   it. Every kit fixture holds one such group only, so its emitted refusal names one sum.
+9. **The evidence.** `Fixtures.intSums` (`intsum-*`), twenty fixtures each with a control that filters the group out
+   first and answers, over four seed tables (`tallies`, `swings`, `spans`, `bands`) and the relation
+   `j:tally-band`; and four capped reads (`capped-intsum-*`): a literal limit and a derive with a limit over more
+   groups than the ceiling, a read whose groups fit under it, and its control. `PlacementLaws.intSumLaws` draws
+   eighteen pipelines over the sampled orders, whose int `big` is 1.5e9 in a third of rows, so a group holding two
+   such rows sums past 32 bits: the split answers as the
+   reference does, errors included, and, closed by a limit under a ceiling of two or three rows, takes a cut-law
+   verdict other than broken; it reaches a refused and an answered sum, capped and not, through every shipped
+   dialect over the in-memory engine and against in-process DuckDB. The differential fuzzer draws a second case on
+   every third seed: an int sum over the seed's orders (`units`, whose sums pass 32 bits of either sign) followed by
+   one such step. The fixtures, the capped reads, the laws and the fuzz cases were run red at `0.9.0` before the
+   change.
+10. **What else only `decodeCell` refuses.** A decimal sum past the engine's decimal range: the reference adds
+    decimals exactly and never refuses one, so the engine's refusal is a refusal where the reference answers, never a
+    refusal lost, and it is D4.6's decimal-scale difference. A count past 32 bits: the reference's count is an int over
+    an in-memory table, which cannot hold 2^31 rows, so no read reaches it. A windowed int sum: every dialect refuses
+    `CumulSum` and `RollingSum` over an int, so none lowers.
+
+*Reopen* (2) if a consumer needs a filter or a page over an int sum in the statement (it would read every group's sum
+first); (5) if a consumer needs a read of more groups than the ceiling; all of it if the reference's int sum stops
+refusing past 32 bits.
+
 ## 2026-12-15 — D46: a 64-bit integer column is declared, read and lowered where it is shown to agree (Phase 109)
 
 Core `0.48.0` adds the 64-bit integer to the column model: `ColumnType.Int64Type` (tag `int64`), `Cell.Int64` and
@@ -783,6 +876,8 @@ Breaking in the `0.9.0` draft slot. D27.1 is amended in place.
    bounding limit lowered, so no row is cut. The limit is a parameter in every dialect, so no text moves. At
    `Int32.MaxValue` the sentinel cannot be asked for in an `int` parameter; the statement asks for `Int32.MaxValue`
    and states one less as its cap, so a result of exactly `Int32.MaxValue` rows reads as cut, the conservative side.
+   *Amended 2026-12-15 (D47.5):* a statement carrying an int sum asks for `MaxRows + 1` even when the sole step left
+   is a literal limit needing fewer, so every group's row is read.
 2. **The one reader of a cut result.** `FoldSplit.answer` reads the rows and runs the steps left. Within the cap it
    is `Statement.toTable` then `finish`. Over it, the first `MaxRows` rows are kept, and the answer is given
    (`Answer.TrimmedAt = Some MaxRows`) only when every step before the suffix's first `Limit` works row by row (a
@@ -795,11 +890,15 @@ Breaking in the `0.9.0` draft slot. D27.1 is amended in place.
    result longer than `RowCap`, so a reader that does not know of the cut cannot hand one back, and
    `FoldSplit.acrossRows` names the offending step before anything runs. The remedies the refusal states are the two
    there are: raise the declared row limit, or reduce the rows before that step with steps that lower.
+   *Amended 2026-12-15 (D47.5):* a cut result of a statement carrying an int sum is `RowCapReached` whatever runs
+   after the split, with `Sum` naming it, `Step` its grouping and `Verb` `groupBy`; `acrossRows` names that grouping.
 3. **Exact, and conservative where exactness would need the cut rows.** Every step the rule refuses reads across
    rows or can multiply or bring in rows (a join, an unpivot, a union); a filter after the closing limit, or a sort
    after it, is refused too, though over a full pick it would be sound, so that a trimmed answer is checkable row
    for row (below). A trimmed answer reads only the rows kept, so a row the reference would refuse to evaluate among
-   the cut rows is never met, as an engine's own `LIMIT` never meets it either.
+   the cut rows is never met, as an engine's own `LIMIT` never meets it either. *Amended 2026-12-15 (D47.5):* the
+   exception is an int sum the statement carries, which the reference refuses wherever its group lies: a trim could
+   hide it, so a cut is refused.
 4. **The law, at every engine the gate reaches.** `PlacementLaws.cutVerdict` judges a read over more rows than its
    cap against the reference over the whole table: the same answer as a bag when nothing was cut, a trim with as
    many rows as the reference answers (at most `MaxRows`) each one a row the whole read keeps before its closing
@@ -813,7 +912,8 @@ Breaking in the `0.9.0` draft slot. D27.1 is amended in place.
    cut and the split's boundary is a closing limit no sort ordered (`Refusal.UnorderedLimit`), the law takes the
    same answer as a trim does (as many rows as the reference answers, each one the whole read keeps before that
    limit) rather than the reference's bag, since that limit may keep any `n` rows; a lowered window ordering the
-   statement's rows made the stricter reading fail on a correct answer.
+   statement's rows made the stricter reading fail on a correct answer. *Amended 2026-12-15 (D47):* the same holds
+   for a closing limit left after other steps with no sort among them, as an int sum's local suffix leaves one.
 5. **On the record.** `StatementRecord.RowCap` records the cap (wire member `rowCap`, written only when present), so
    a `Returned` count above it records the cut; the rows recorded are the rows returned, the sentinel included. A
    refused run is `Failed` with `DB-ROW-CAP-REACHED` (`RunFailure.RowCapReached`). `Session.replay` reads the
@@ -3198,6 +3298,9 @@ each with what would reopen it.
    integer division (1), float summation order (2), sort stability under ties (1), decimal scale, and the
    integer width of a pushed `Sum` (1). The last is the one place a lowered prefix can refuse: the reference
    dialect refuses it as the reference does, and a real dialect pins it where it decodes the result.
+   *Amended 2026-12-15 (D47):* decoding keeps that refusal only where a cell of the sum reaches the result, so no
+   step that could keep a group's row or the sum from the result lowers after an int sum, and a statement carrying
+   one reads every group's row or refuses the cut.
    Parity is claimed as written over the reference dialect, which keeps arrival order; over a real engine
    the claim is the conformance subset Phase 1901 states (bag parity unless a page ends the statement,
    unique sort keys under a limit).

@@ -1742,8 +1742,8 @@ module PlacementLaws =
 
     // ---- the int sum laws, generated (DECISIONS.md D47) ----
 
-    /// The grouped operand the int sum laws join: each customer key's total of `big`, an int that passes
-    /// 32 bits one row in three, so a group of two or more such rows sums past it.
+    /// The grouped operand the int sum laws join: each customer key's total of `big`, an int that is 1.5e9
+    /// one row in three, so a group holding two such rows sums past 32 bits.
     let private orderTotals: Operand =
         { Name = "req_order_totals"
           Table = "orders"

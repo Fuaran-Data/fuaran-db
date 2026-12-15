@@ -102,6 +102,11 @@ declared join on two `int64` keys, `Min`, `Max`, `Count` and `CountDistinct` low
 comparison with a float and a window reading one stay local, each by name (`int64NotLowered`, or the dialect's
 refusal), and so, until the reference's planner counts them total, do a comparison over one and a cast to one. An int
 key never joins an `int64` key: the reference matches no row across the two types.
+An int `Sum` lowers, and an engine totals it in 64 bits; the reference refuses a total past 32 bits at the grouping,
+and a dialect refuses it where a cell of it is read ([`DECISIONS.md`](DECISIONS.md) D47). So a step after it that
+could keep such a sum from the result (a filter, a page, a join that drops rows, a projection or a second grouping
+that leaves it out) runs locally (`intSumPending`), and a read that carries one asks for every group's row or
+refuses the cut (`RowCapReached`, naming the sum). An int sum as the last step keeps its statement as it was.
 A table outside the engine's default schema is read by stating it: the host that builds the dialect states each
 such table's schema and name, and the provider names it in two parts wherever a statement names a table, each quoted
 by the dialect (`SchemaTables.state`, [`STABILITY.md`](STABILITY.md) 0.6.1). Nothing infers a schema by splitting a

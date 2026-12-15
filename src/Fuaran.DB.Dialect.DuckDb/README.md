@@ -64,7 +64,8 @@ server infrastructure.
 - **Operators:** `+`, `-`, `*` (with static 38-digit decimal product overflow refusal), the comparisons,
   `AND`, `OR`, `Contains` (`contains`), `StartsWith` (`starts_with`), and `EndsWith` (`ends_with`).
 - **Aggregates:** `Count`, `CountDistinct`, `Sum` (over `INTEGER` as `CAST(sum(x) AS BIGINT)` so `decodeCell`
-  narrows and refuses int32 overflow with the reference's own `OverflowError`), `Mean` (`avg(CAST(x AS DOUBLE))`),
+  narrows and refuses int32 overflow with the reference's own `OverflowError`; a step that could keep such a sum
+  from the result runs locally, `DECISIONS.md` D47), `Mean` (`avg(CAST(x AS DOUBLE))`),
   and `Min` / `Max` (`bool_and` / `bool_or` over `BOOLEAN`).
 - **Joins:** every join kind the provider lowers (`Inner`, `Left`, `Right`, `Outer`, `Semi`, `Anti`).
 - **Derived columns:** `Case`, `Coalesce`, `Not`, `IsNull`, `InList`, comparisons, and `Cast` over the

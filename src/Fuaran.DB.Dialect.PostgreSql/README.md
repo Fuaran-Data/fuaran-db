@@ -73,7 +73,9 @@ A date binds as a `DateOnly`, and a timestamp as a `DateTime` of unspecified kin
   - `Sum`. Over `integer` it is `CAST(sum(x) AS bigint)`, a `bigint` at every depth, which `decodeCell`
     refuses past int32 with the reference's own refusal. The cast is there because an int the statement
     computed (a count, a sum) is a `bigint` in the engine, and `sum` over a `bigint` answers a `numeric`:
-    `count-operand-after-left-join` found it on the engine (`DECISIONS.md` D16).
+    `count-operand-after-left-join` found it on the engine (`DECISIONS.md` D16). The refusal is met only where a
+    cell of the sum is read, so the provider keeps local every step that could keep one from the result
+    (`DECISIONS.md` D47).
   - `Mean`, as `avg` over a `double precision` cast.
   - `Min` and `Max`. Over `boolean` they are `bool_and` and `bool_or`.
 - **Joins:** every join kind the provider lowers. A join to a grouped operand (`DECISIONS.md` D16) joins a
