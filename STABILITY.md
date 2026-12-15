@@ -1,7 +1,7 @@
 # Fuaran.DB — API stability
 
 **Status:** pre-release, on the `0.x` line. The package version is single-sourced from `<Version>` in
-`Directory.Build.props` (which `pack.ps1` reads). 0.1.0, 0.2.0, 0.3.0, 0.4.0, 0.5.0, 0.6.0, 0.6.1, 0.7.0 and 0.8.0 are tagged and published on nuget.org, so each
+`Directory.Build.props` (which `pack.ps1` reads). 0.1.0, 0.2.0, 0.3.0, 0.4.0, 0.5.0, 0.6.0, 0.6.1, 0.7.0, 0.8.0 and 0.9.0 are tagged and published on nuget.org, so each
 names one contract and is never repacked. A version headed DRAFT below, when there is one, is untagged and pinned by
 no public consumer: it is a **draft slot**, which an additive change rides and a change of a higher class
 advances.
@@ -101,7 +101,7 @@ public feed, names one contract and is never repacked: a change after that point
 
 ## Versions
 
-### 0.9.0 — DRAFT
+### 0.9.0
 
 Draft slot opened ahead of tagged `v0.8.0`, for the expression bounds at admission (Phase 98, DECISIONS.md D35) and
 for the one write: an append to a table the model declares append-only under a key (Phase 100, DECISIONS.md D34),
@@ -110,7 +110,7 @@ the row ceiling cut (Phase 103, DECISIONS.md D36), and for an append-only table'
 and the stream reads (Phase 101, DECISIONS.md D40), and for a window lowered where its order is shown total (Phase
 104, DECISIONS.md D39), and for an exact quotient lowered where the engine rounds it once (Phase 105, DECISIONS.md
 D41), and for every public entry that walks an expression held to the expression bounds first (Phase 108,
-DECISIONS.md D43), and for an instant's day and a calendar truncation lowered (Phase 99, DECISIONS.md D42), and for the bind, the recorder, the session codec and the model encoder held to the same bounds (Phase 110, DECISIONS.md D44).
+DECISIONS.md D43), and for an instant's day and a calendar truncation lowered (Phase 99, DECISIONS.md D42), and for the bind, the recorder, the session codec and the model encoder held to the same bounds (Phase 110, DECISIONS.md D44). Tagged `v0.9.0` and published on nuget.org.
 
 The slot also carries a distinct lowered as a grouping on every column (Phase 107, DECISIONS.md D45):
 

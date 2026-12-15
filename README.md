@@ -36,12 +36,12 @@ No package here opens a connection: the host supplies the executor.
 
 ## Status
 
-Pre-release, on the `0.x` line. 0.1.0, 0.2.0, 0.3.0, 0.4.0, 0.5.0, 0.6.0, 0.6.1, 0.7.0 and 0.8.0 of the six core packages (`Fuaran.DB`, `Fuaran.DB.Provider`,
+Pre-release, on the `0.x` line. 0.1.0, 0.2.0, 0.3.0, 0.4.0, 0.5.0, 0.6.0, 0.6.1, 0.7.0, 0.8.0 and 0.9.0 of the six core packages (`Fuaran.DB`, `Fuaran.DB.Provider`,
 `Fuaran.DB.Dialect.SqlServer`, `Fuaran.DB.Dialect.PostgreSql`, `Fuaran.DB.Conformance` and
 `Fuaran.DB.Session`) are tagged and on nuget.org, pushed from their `v*` tags by
 [`publish-packages.yml`](.github/workflows/publish-packages.yml) (`Fuaran.DB.Dialect.DuckDb` joined as the seventh package in `0.8.0`); the standing version is the one
-[`STABILITY.md`](STABILITY.md) heads, marked DRAFT while it is an untagged draft slot. Every dependency restores from nuget.org, at `Fuaran.Core.*` 0.47.1 and
-`Fuaran.Compute.*` 0.51.0.
+[`STABILITY.md`](STABILITY.md) heads, marked DRAFT while it is an untagged draft slot. Every dependency restores from nuget.org, at `Fuaran.Core.*` 0.48.0 and
+`Fuaran.Compute.*` 0.53.0.
 
 `Fuaran.DB` holds the dataset model: its node kinds and op vocabulary, the model rules, the
 check of a pipeline against a model (which follows each join key through renames, joins and the groupings that
