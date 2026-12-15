@@ -549,7 +549,9 @@ module PlacementLaws =
         /// many rows as the reference answers, each one the whole read keeps before that limit.
         | Agreed
         /// The rows were cut and the answer read from the first `MaxRows`: as many rows as the reference
-        /// answers, up to `MaxRows`, each one a row the whole read keeps before its closing limit.
+        /// answers, up to `MaxRows`, each one a row the whole read keeps before its closing limit. Where the
+        /// reference refuses a row as it runs the steps left after the split, the rows it does not refuse
+        /// stand for the whole read (D36.3): a trim never meets a refusal among the cut rows.
         | Trimmed
         /// The rows were cut, and a step after the split that reads across rows was refused by name.
         | Refused of RowCapReached
@@ -610,6 +612,57 @@ module PlacementLaws =
                         |> List.indexed
                         |> List.filter (fun (j, _) -> j <> at)
                         |> List.map snd }
+
+    /// How many rows the closing limit left after the split asks for; `None` when no literal limit is left.
+    let private closingCount (lowered: Lowered) =
+        lowered.Suffix
+        |> List.tryPick (fun t ->
+            match t with
+            | Limit(Slot.Lit n, _) -> Some(max 0 n)
+            | _ -> None)
+
+    /// `keptBeforeClosingLimit` without the rows the reference refuses as it runs the steps left after the
+    /// split (DECISIONS.md D36.3): those steps, the closing limit taken out, over the statement's rows that
+    /// each answer on their own. `None` when a step left reads across rows or the statement carries an int sum
+    /// (D47.5), where no trim is sound, or when the reference refuses the steps the statement carries.
+    let private keptUnrefused (c: PlacementCase) (lowered: Lowered) : Table option =
+        match FoldSplit.acrossRows lowered with
+        | Some _ -> None
+        | None ->
+            let steps = lowered.Suffix |> List.filter (fun t -> not t.IsLimit)
+
+            let left (t: Table) =
+                reference
+                    { c with
+                        Source = Embedded t
+                        Pipeline = steps }
+
+            let rowsOf (t: Table) (at: int list) =
+                let columns =
+                    List.map2
+                        (fun (f: Field) column ->
+                            Column.ofCells f.Name f.Type (at |> List.map (fun i -> Column.cell i column)))
+                        t.Schema
+                        t.Columns
+
+                if columns |> List.forall Result.isOk then
+                    Some
+                        { t with
+                            Columns = columns |> List.choose Result.toOption }
+                else
+                    None
+
+            match
+                reference
+                    { c with
+                        Pipeline = lowered.Split.Plan.Planned |> List.take lowered.Split.Lowered }
+            with
+            | Error _ -> None
+            | Ok all ->
+                [ 0 .. Table.rowCount all - 1 ]
+                |> List.filter (fun i -> rowsOf all [ i ] |> Option.exists (left >> Result.isOk))
+                |> rowsOf all
+                |> Option.bind (left >> Result.toOption)
 
     /// Are two refusals the same: equal, or both an int sum past 32 bits (DECISIONS.md D47). Each names the
     /// first such sum its evaluator meets, and which group an engine meets first turns on the order its rows
@@ -688,16 +741,30 @@ module PlacementLaws =
                         (Table.rowCount a.Table)
                         (Table.rowCount w)
                 )
-        | Ok a, Ok w ->
+        | Ok a, Error w when a.TrimmedAt.IsNone ->
+            CutVerdict.Broken(
+                sprintf "answered %d row(s) with nothing cut; the reference refused %A" (Table.rowCount a.Table) w
+            )
+        | Ok a, _ ->
             let cap = a.TrimmedAt.Value
             let unlimited = keptBeforeClosingLimit c lowered whole
 
-            match unlimited with
-            | Ok u when
-                a.Table.Schema = w.Schema
-                && Table.rowCount a.Table = min (Table.rowCount w) cap
-                && within a.Table u
-                ->
+            // A row the reference refuses may lie among the cut rows, which the read never met (D36.3): the
+            // answer is then held to the rows the reference does not refuse.
+            let kept, schema, count =
+                match unlimited, whole with
+                | Ok u, Ok w -> Some u, w.Schema, min (Table.rowCount w) cap
+                | _ ->
+                    let kept = if cut then keptUnrefused c lowered else None
+
+                    kept,
+                    (match kept with
+                     | Some k -> k.Schema
+                     | None -> []),
+                    min (closingCount lowered |> Option.defaultValue cap) cap
+
+            match kept with
+            | Some k when a.Table.Schema = schema && Table.rowCount a.Table = count && within a.Table k ->
                 CutVerdict.Trimmed
             | _ ->
                 CutVerdict.Broken(
@@ -708,14 +775,6 @@ module PlacementLaws =
                         (shown whole)
                         (shown unlimited)
                 )
-        | Ok a, Error w ->
-            CutVerdict.Broken(
-                sprintf
-                    "answered %d row(s) (trimmed: %A); the reference refused %A"
-                    (Table.rowCount a.Table)
-                    a.TrimmedAt
-                    w
-            )
 
     // ---- the statement carries no request text ----
 

@@ -3869,6 +3869,142 @@ let rowCapTests =
                       "every row one the whole read keeps, as many as it answers"
               | other -> failtestf "%A" other
 
+          testCase "a trimmed read never meets a refusal among the cut rows, and stays held to the rows it read (D36.3)"
+          <| fun _ ->
+              // One row past the hundred kept, its `v` too large to double: the reference, which reads every
+              // row, refuses it, and the trimmed read never meets it.
+              let withWide =
+                  let ids = RowCap.shuffled 1000 |> List.filter (fun i -> i % 3 <> 0 && i % 2 = 0)
+                  let t = RowCap.tableOf (ids @ [ 1000 ])
+
+                  { t with
+                      Columns =
+                          t.Columns
+                          |> List.map (fun c ->
+                              if c.Name = "v" then
+                                  Sample.column "v" IntType ([ for i in ids -> Int(i % 100) ] @ [ Int 2000000000 ])
+                              else
+                                  c) }
+
+              let doubled = Derive("w", Binary(Mul, Col "v", Lit(Int 2)))
+
+              let verdict (pipeline: Transform list) (answered: Result<Answer, Unanswered>) =
+                  let l = RowCap.lowered d pipeline
+
+                  PlacementLaws.cutVerdict
+                      (RowCap.caseOf withWide pipeline)
+                      l
+                      (List.length (RowCap.rows l withWide))
+                      answered
+
+              let broken (why: string) (v: PlacementLaws.CutVerdict) =
+                  match v with
+                  | PlacementLaws.CutVerdict.Broken _ -> ()
+                  | other -> failtestf "%s: %A" why other
+
+              for id, pipeline in
+                  [ "before the closing limit", [ RowCap.kept; RowCap.ofTag "even"; doubled; RowCap.page 10 ]
+                    "after the closing limit", [ RowCap.kept; RowCap.ofTag "even"; RowCap.page 10; doubled ] ] do
+                  match RowCap.answer withWide pipeline with
+                  | _, Ok a ->
+                      Expect.equal a.TrimmedAt (Some RowCap.maxRows) (id + ": read from the first 100 rows")
+                      Expect.equal (verdict pipeline (Ok a)) PlacementLaws.CutVerdict.Trimmed (id + ": a trim")
+
+                      // The same read, its values moved off the table's; one row short; and claimed whole.
+                      let moved =
+                          { a.Table with
+                              Columns =
+                                  a.Table.Columns
+                                  |> List.map (fun c ->
+                                      if c.Name = "w" then
+                                          Sample.column "w" IntType [ for _ in 1 .. Table.rowCount a.Table -> Int -7 ]
+                                      else
+                                          c) }
+
+                      verdict pipeline (Ok { a with Table = moved })
+                      |> broken (id + ": rows no read keeps")
+
+                      let short =
+                          match
+                              RowCap.answer
+                                  withWide
+                                  (pipeline |> List.map (fun t -> if t.IsLimit then RowCap.page 9 else t))
+                          with
+                          | _, Ok s -> s
+                          | _, other -> failtestf "%s, nine rows: %A" id other
+
+                      verdict pipeline (Ok short) |> broken (id + ": a row short")
+
+                      // Claimed as read whole, it is the reference's answer only where the reference gives one.
+                      match RowCap.reference withWide pipeline, verdict pipeline (Ok { a with TrimmedAt = None }) with
+                      | Ok _, v -> Expect.equal v PlacementLaws.CutVerdict.Agreed (id + ": the reference's answer")
+                      | Error _, v -> v |> broken (id + ": claimed whole")
+                  | _, other -> failtestf "%s: %A" id other
+
+              // The refusal the statement itself carries is not one a trim may miss (D47.5).
+              let summed =
+                  [ GroupBy(
+                        [ "id" ],
+                        [ { Name = "t"
+                            Fn = Sum
+                            Of = "v"
+                            Weight = None } ]
+                    )
+                    RowCap.page 10 ]
+
+              let sumsWide =
+                  { withWide with
+                      Columns =
+                          withWide.Columns
+                          |> List.map (fun c ->
+                              if c.Name = "id" then
+                                  let n = Table.rowCount withWide
+                                  Sample.column "id" IntType [ for i in 1..n -> Int(if i >= n - 1 then 5000 else i) ]
+                              elif c.Name = "v" then
+                                  let n = Table.rowCount withWide
+
+                                  Sample.column
+                                      "v"
+                                      IntType
+                                      [ for i in 1..n -> Int(if i >= n - 1 then 2000000000 else 1) ]
+                              else
+                                  c) }
+
+              let l = RowCap.lowered d summed
+              Expect.isSome l.Statement.PendingSum "the statement carries the int sum"
+
+              let claimed =
+                  match RowCap.reference (RowCap.tableOf [ 1..10 ]) summed with
+                  | Ok t -> t
+                  | Error e -> failtestf "ten small sums: %A" e
+
+              let ones =
+                  { claimed with
+                      Columns =
+                          claimed.Columns
+                          |> List.map (fun c ->
+                              if c.Name = "t" then
+                                  Sample.column "t" IntType [ for _ in 1..10 -> Int 1 ]
+                              else
+                                  c) }
+
+              PlacementLaws.cutVerdict
+                  (RowCap.caseOf sumsWide summed)
+                  l
+                  (RowCap.maxRows + 1)
+                  (Ok
+                      { Table = ones
+                        TrimmedAt = Some RowCap.maxRows })
+              |> broken "a trim over an int sum past 32 bits"
+
+          testCase "the cut law holds where the generated reads cut away a row the reference refuses (D36.3)"
+          <| fun _ ->
+              // Seeds that went red before the law allowed it: an addition past 32 bits, and a clock not pinned.
+              for s in [ 7; 43 ] do
+                  Expect.isEmpty
+                      (failed (PlacementLaws.cutLaws d ReferenceDialect.execute s iterations))
+                      (sprintf "seed %d" s)
+
           testCase "a closing limit the rows kept cannot fill, and a step after it that reads across rows, refuse"
           <| fun _ ->
               let short = [ RowCap.kept; RowCap.ofTag "even"; RowCap.page 80 ]

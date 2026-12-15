@@ -899,7 +899,12 @@ Breaking in the `0.9.0` draft slot. D27.1 is amended in place.
    for row (below). A trimmed answer reads only the rows kept, so a row the reference would refuse to evaluate among
    the cut rows is never met, as an engine's own `LIMIT` never meets it either. *Amended 2026-12-15 (D47.5):* the
    exception is an int sum the statement carries, which the reference refuses wherever its group lies: a trim could
-   hide it, so a cut is refused.
+   hide it, so a cut is refused. *Confirmed 2026-12-15:* a trim still answers past any other row the reference would
+   refuse. The rows it gives are right; the price is that one read may answer or refuse as the engine orders its rows.
+   This covers a refusal one row raises on its own. A derived column whose type the rows decide together is not
+   covered: an int column coalesced to a float is a float over the whole read and may be an int over the rows kept, and
+   a column mixing a string and an int is refused only where both are read. The law below still calls a trim that
+   differs from the whole read that way broken, and the reader does not yet refuse one.
 4. **The law, at every engine the gate reaches.** `PlacementLaws.cutVerdict` judges a read over more rows than its
    cap against the reference over the whole table: the same answer as a bag when nothing was cut, a trim with as
    many rows as the reference answers (at most `MaxRows`) each one a row the whole read keeps before its closing
@@ -919,7 +924,10 @@ Breaking in the `0.9.0` draft slot. D27.1 is amended in place.
    statement's form (an ordering with keys, under the unordered cap and steps that keep each row in place). After a
    lowered page (`Sort; Limit 10; Derive; Limit 3`) the rows arrive in the page's order and the limit keeps its first
    rows, so any others are a wrong answer, and the law reads the reference's bag. A falsifier in `ProviderTests`
-   hands such a read the page's rows in another order and must see it broken.
+   hands such a read the page's rows in another order and must see it broken. *Amended 2026-12-15 (3 above):* where
+   the reference refuses a row as it runs the steps left after the split, a trim is held to the rows the reference
+   does not refuse (as many as the closing limit asks, each one such a row), where before the law called every such
+   trim broken. The suite's own seed never drew one; seeds 7 and 43 do, and are pinned.
 5. **On the record.** `StatementRecord.RowCap` records the cap (wire member `rowCap`, written only when present), so
    a `Returned` count above it records the cut; the rows recorded are the rows returned, the sentinel included. A
    refused run is `Failed` with `DB-ROW-CAP-REACHED` (`RunFailure.RowCapReached`). `Session.replay` reads the
