@@ -53,6 +53,8 @@ module SessionWire =
         | Date v -> Canonical.typed "date" [ "v", JStr v ]
         | Timestamp v -> Canonical.typed "timestamp" [ "v", JStr v ]
         | Decimal v -> Canonical.typed "decimal" [ "v", JStr v ]
+        // A 64-bit integer as its canonical digits (DECISIONS.md D46): the wire's integers are 32-bit.
+        | Int64 v -> Canonical.typed "int64" [ "v", int64Json v ]
         | Null -> Canonical.typed "null" []
 
     let private typedPair (name: string, ty: ColumnType) =
@@ -338,7 +340,15 @@ module SessionWire =
             | _ -> Error(WireError.WrongShape(path + "." + name, "a 64-bit integer in canonical decimal text")))
 
     let private cellTags =
-        [ "int"; "float"; "bool"; "string"; "date"; "timestamp"; "decimal"; "null" ]
+        [ "int"
+          "float"
+          "bool"
+          "string"
+          "date"
+          "timestamp"
+          "decimal"
+          "int64"
+          "null" ]
 
     /// A cell from its typed object, strictly: the inverse of `cellJson`.
     let cellOf (path: string) (v: JVal) : Result<Cell, WireError> =
@@ -364,6 +374,10 @@ module SessionWire =
                 match Double.TryParse(s, NumberStyles.Float, CultureInfo.InvariantCulture) with
                 | true, f when FloatLayout.canonical f = s -> return Float f
                 | _ -> return! Error(WireError.WrongShape(path + ".v", "a float in canonical text"))
+            | "int64" ->
+                do! only path [ "$type"; "v" ] fs
+                let! n = int64Field path "v" fs
+                return Int64 n
             | "string"
             | "date"
             | "timestamp"
@@ -394,7 +408,8 @@ module SessionWire =
                       StringType
                       DateType
                       (TimestampType TimeUnit.Seconds)
-                      DecimalType ]
+                      DecimalType
+                      Int64Type ]
                     |> List.map ColumnType.tag
                 )
             )

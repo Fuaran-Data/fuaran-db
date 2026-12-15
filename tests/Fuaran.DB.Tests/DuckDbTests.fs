@@ -235,8 +235,8 @@ let tests =
                   (reports
                    |> List.filter (fun r -> r.Verdict = AppendVerdict.Agreed)
                    |> List.length)
-                  4
-                  "the four admitted appends, the 700-row one among them"
+                  5
+                  "the five admitted appends, the 700-row one and the 64-bit key among them"
 
           // An append-only table's life (Phase 101, DECISIONS.md D40), in process: created twice, its key
           // read back from the engine's catalogue, appended to, appended to again at a taken key as a typed
@@ -350,7 +350,8 @@ let tests =
                     TimestampType TimeUnit.Seconds
                     TimestampType TimeUnit.Milliseconds
                     TimestampType TimeUnit.Microseconds
-                    DecimalType ]
+                    DecimalType
+                    Int64Type ]
 
               for t in types do
                   Expect.equal
@@ -359,8 +360,21 @@ let tests =
                       (sprintf "%A round-trips through %s" t (DuckDb.mapType t))
 
               Expect.equal (DuckDb.mapType DecimalType) "DECIMAL(38, 10)" "exact decimal scale"
-              Expect.equal (DuckDb.columnType "BIGINT") None "bigint outgrows int32"
-              Expect.equal (DuckDb.columnType "HUGEINT") None "hugeint outgrows int32"
+              Expect.equal (DuckDb.columnType "BIGINT") (Some Int64Type) "bigint is the 64-bit integer (D46)"
+              Expect.equal (DuckDb.columnType "INT8") (Some Int64Type) "int8 is its alias"
+              Expect.equal (DuckDb.columnType "HUGEINT") None "hugeint outgrows 64 bits"
+              Expect.equal (DuckDb.columnType "UBIGINT") None "an unsigned 64-bit integer outgrows the signed one"
+
+              Expect.equal
+                  (DuckDb.decodeCell Int64Type (box System.Int64.MinValue))
+                  (Ok(Int64 System.Int64.MinValue))
+                  "the smallest reads whole"
+
+              Expect.equal
+                  (DuckDb.decodeCell IntType (box 2500000005L))
+                  (Error(OverflowError "sum overflowed int32: 2500000005"))
+                  "an int keeps narrowing"
+
               Expect.equal (DuckDb.columnType "TIMESTAMPTZ") None "timestamptz carries offset"
               Expect.equal (DuckDb.columnType "BLOB") None "blob has no column type"
 

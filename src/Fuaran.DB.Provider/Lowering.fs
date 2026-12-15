@@ -125,6 +125,9 @@ module internal Lowering =
             | Some from, _ when from = ty -> Some CastForm.Retyped
             | Some IntType, (FloatType | BoolType)
             | Some BoolType, IntType
+            // An int widened to a 64-bit integer (DECISIONS.md D46): exact in the reference and in every
+            // engine, and the route to a join of an int key against a 64-bit one.
+            | Some IntType, Int64Type
             // An instant's UTC calendar day (DECISIONS.md D42): the reference's cast reads no zone, and
             // every dialect holds an instant without one.
             | Some(TimestampType _), DateType -> Some CastForm.Converted
@@ -231,6 +234,91 @@ module internal Lowering =
         | Coalesce _
         | Case _
         | InList _ -> None
+
+    /// The types a 64-bit integer compares with exactly in the reference (DECISIONS.md D46): itself, an
+    /// int and a decimal. Every engine compares the three exactly too, which the fixtures show.
+    let private comparesWithInt64 (t: ColumnType) : bool =
+        match t with
+        | Int64Type
+        | IntType
+        | DecimalType -> true
+        | FloatType
+        | BoolType
+        | StringType
+        | DateType
+        | TimestampType _ -> false
+
+    /// What not measured means for a node over a 64-bit integer.
+    let private int64Unmeasured =
+        "not measured: no fixture shows an engine agree with the reference over an int64 here"
+
+    /// A node over a 64-bit integer operand the provider does not lower, whatever the dialect
+    /// (DECISIONS.md D46), as its form and the reason; `None` for a node that lowers or that carries no
+    /// 64-bit integer. Inside the subset are a column, a parameter, a null test, a comparison with an
+    /// int, a decimal or another 64-bit integer, and the widening cast of an int (`castForm`).
+    let private int64Excluded (schema: Schema) (e: ColExpr) : (string * string) option =
+        let typeOf = DataFrame.typeOf schema
+        let isInt64 x = typeOf x = Some Int64Type
+
+        match e with
+        | Binary(op, a, b) when isInt64 a || isInt64 b ->
+            match op with
+            | Add
+            | Sub
+            | Mul
+            | Mod ->
+                Some(
+                    sprintf "%A" op,
+                    "the reference answers int64 arithmetic exactly and refuses a result outside the int64 range in its own words, where an engine raises its own error or answers a wider number"
+                )
+            | Div ->
+                Some(
+                    "Div",
+                    "the reference refuses to divide an int64, which it never reads as a float in silence: Cast(float, …) or Quotient states the reading"
+                )
+            | Eq
+            | Ne
+            | Lt
+            | Le
+            | Gt
+            | Ge ->
+                match typeOf a, typeOf b with
+                | Some ta, Some tb when not (comparesWithInt64 ta && comparesWithInt64 tb) ->
+                    Some(
+                        sprintf "%A" op,
+                        "the reference refuses to compare an int64 with a float or another type: Cast(float, …) states the reading"
+                    )
+                | _ -> None
+            | And
+            | Or
+            | Contains
+            | StartsWith
+            | EndsWith -> None
+        | ApplyFn(f, args) when args |> List.exists isInt64 -> Some(sprintf "%A" f, int64Unmeasured)
+        | Coalesce xs when xs |> List.exists isInt64 -> Some("Coalesce", int64Unmeasured)
+        | Case(cases, els) when (els :: List.map snd cases) |> List.exists isInt64 -> Some("Case", int64Unmeasured)
+        | InList(x, items) when (x :: items) |> List.exists isInt64 -> Some("InList", int64Unmeasured)
+        | Binary _
+        | ApplyFn _
+        | Coalesce _
+        | Case _
+        | InList _
+        | Col _
+        | Lit _
+        | Param _
+        | Now _
+        | Not _
+        | IsNull _
+        | Cast _
+        | Convert _
+        | Quotient _
+        | Rounded _
+        | InParam _
+        | Interpolate _
+        | InterpolateParam _
+        | InterpolateBound _
+        | Call _
+        | Arg _ -> None
 
     /// Static `(precision, scale)` for a decimal or integer-promoted-to-decimal operand in SQL lowering
     /// (DECISIONS.md D15.5, D27). Columns and bound decimal parameters use the conservative 38-digit,
@@ -429,6 +517,10 @@ module internal Lowering =
                       all
                       |> List.tryPick (excluded schema)
                       |> Option.map (fun c -> Refusal.ConstructExcluded(step, c))
+                  fun () ->
+                      all
+                      |> List.tryPick (int64Excluded schema)
+                      |> Option.map (fun (form, reason) -> Refusal.Int64NotLowered(step, form, reason))
                   fun () ->
                       all
                       |> List.tryPick (fun n ->
@@ -1027,6 +1119,7 @@ module internal Lowering =
                         | _ -> Ok keys))
                 (Ok keys))
 
+
     /// A `Join` onto a grouped operand (DECISIONS.md D16, D28): the operand's pipeline over its one table
     /// lowers in full as a derived table, and it ends in a grouping on exactly the keys the join reads,
     /// so it holds at most one row per key and the join cannot fan out. Each right key is followed
@@ -1071,6 +1164,7 @@ module internal Lowering =
                         match boundary with
                         | Some r ->
                             refuse (sprintf "its step %d does not lower (%s)" (lowered + 1) (Refusal.describe r))
+
                         | None ->
                             match groupedKeys planned with
                             | Error why -> refuse why
@@ -1128,7 +1222,8 @@ module internal Lowering =
             match ty with
             | IntType
             | FloatType
-            | DecimalType -> true
+            | DecimalType
+            | Int64Type -> true
             | BoolType
             | StringType
             | DateType
@@ -1205,6 +1300,27 @@ module internal Lowering =
                                           (ColumnType.tag ty)
                                   )
                               ))
+                  fun () ->
+                      aggs
+                      |> List.tryPick (fun a ->
+                          match a.Fn, (tryCol a.Of b.Columns).Value.Output.Type with
+                          | Sum, Int64Type ->
+                              Some(
+                                  Refusal.Int64NotLowered(
+                                      step,
+                                      "Sum",
+                                      "the reference totals an int64 column in row order and refuses the sum where a running total leaves the int64 range, even where the whole total is back inside it, so its answer turns on an order a relation does not have"
+                                  )
+                              )
+                          | Mean, Int64Type ->
+                              Some(
+                                  Refusal.Int64NotLowered(
+                                      step,
+                                      "Mean",
+                                      "the reference averages each int64 at its nearest float, summed in its own order, where an engine averages them exactly or in another order"
+                                  )
+                              )
+                          | _ -> None)
                   fun () ->
                       repeated (keys @ (aggs |> List.map _.Name))
                       |> Option.map (fun name -> Refusal.RepeatedName(step, name)) ]
@@ -1565,6 +1681,7 @@ module internal Lowering =
 
             match steps with
             | [] -> b, lowered, None
+
             | t :: rest ->
                 match t with
                 | Filter p -> next (filter d step b p) rest

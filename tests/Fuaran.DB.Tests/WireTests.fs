@@ -81,7 +81,9 @@ let sampleOps: ModelOp list =
                   { Name = "channel"
                     ColumnId = "c:orders.channel"
                     MaxValues = 20 })
-      ) ]
+      )
+      // then a 64-bit integer column (DECISIONS.md D46), its type written by Core's tag
+      ModelOp.Add("t:orders", col "c:orders.serial" "serial" Int64Type "public") ]
 
 [<Tests>]
 let tests =

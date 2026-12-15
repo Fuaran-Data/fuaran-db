@@ -182,7 +182,8 @@ module ModelRules =
         match t with
         | IntType
         | FloatType
-        | DecimalType -> true
+        | DecimalType
+        | Int64Type -> true
         | BoolType
         | StringType
         | DateType
@@ -578,12 +579,13 @@ module ModelRules =
         rootDefects @ perNode @ tableNames
 
     /// A change column's maximum advances with a change only on an ordered type that a writer
-    /// stamps: a timestamp, a date or an int version.
+    /// stamps: a timestamp, a date, or an int or 64-bit integer version (DECISIONS.md D46).
     let private isChangeType (t: ColumnType) : bool =
         match t with
         | TimestampType _
         | DateType
-        | IntType -> true
+        | IntType
+        | Int64Type -> true
         | FloatType
         | DecimalType
         | BoolType

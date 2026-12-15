@@ -72,6 +72,7 @@ module SessionHash =
         | Date v -> "d", v
         | Timestamp v -> "t", v
         | Decimal v -> "m", v
+        | Int64 v -> "l", string v
         | Null -> "n", ""
 
     /// The capture key: `Query.invocationKey`'s pattern — the statement's identity, `#`, and a hash of

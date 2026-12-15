@@ -176,6 +176,46 @@ let tests =
               |> ModelRules.check
               |> fun ds -> Expect.isEmpty ds "admitted"
 
+          testCase "a 64-bit integer is a key, a join key and a measure wherever an int is (Phase 109, D46)"
+          <| fun _ ->
+              let retype (ty: ColumnType) (n: ModelNode) =
+                  match n.Kind with
+                  | NodeKind.Column c ->
+                      { n with
+                          Kind = NodeKind.Column(ColumnSpec.create c.Name c.Physical ty c.Classification) }
+                  | _ -> n
+
+              let wide =
+                  model
+                  |> replace "c:orders.order_id" (retype Int64Type)
+                  |> replace "c:lines.order_id" (retype Int64Type)
+                  |> replace "x:revenue" (fun n ->
+                      { n with
+                          Kind =
+                              NodeKind.Measure
+                                  { Name = "orders"
+                                    Fn = Sum
+                                    Column = "c:orders.order_id" } })
+
+              Expect.isEmpty (ModelRules.check wide) "a relation on two 64-bit keys, and a sum of one, admitted"
+
+              for fn in [ Mean; Min; Max; Count; CountDistinct ] do
+                  wide
+                  |> replace "x:revenue" (fun n ->
+                      { n with
+                          Kind =
+                              NodeKind.Measure
+                                  { Name = "orders"
+                                    Fn = fn
+                                    Column = "c:orders.order_id" } })
+                  |> ModelRules.check
+                  |> fun ds -> Expect.isEmpty ds (sprintf "%A over a 64-bit integer is a measure" fn)
+
+              // An int key related to a 64-bit one is two types: the reference matches no row across them.
+              model
+              |> replace "c:lines.order_id" (retype Int64Type)
+              |> expectOnly ModelRules.JoinKeyType "j:orders-lines"
+
           testCase "a row policy naming a column the table lacks is refused"
           <| fun _ ->
               let defects =

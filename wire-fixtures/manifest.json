@@ -13,8 +13,8 @@
       "id": "ops",
       "kind": "accept-op",
       "path": "ops",
-      "vectors": 12,
-      "description": "One op per kind: add (a leaf and a subtree), amend (a rename, a limit), retire; then an amend to a limit declaring every optional cost cap (Phase 1902), whose four fields are written only when declared; then an amend to a source declaring a row-count fingerprint (Phase 2008), whose field is written only when declared; then an amend to the model marking a classification recordable (Phase 1903), whose field is written only when it names one; then an amend to a column stating a unit, a label and a description (Phase 2), in Core's field spelling, each written only when stated; then a key under a table, its columns by id in key order, and an append-only mark (Phase 100); then a lookup declaration under a table, its column by id and its bound (Phase 39)."
+      "vectors": 13,
+      "description": "One op per kind: add (a leaf and a subtree), amend (a rename, a limit), retire; then an amend to a limit declaring every optional cost cap (Phase 1902), whose four fields are written only when declared; then an amend to a source declaring a row-count fingerprint (Phase 2008), whose field is written only when declared; then an amend to the model marking a classification recordable (Phase 1903), whose field is written only when it names one; then an amend to a column stating a unit, a label and a description (Phase 2), in Core's field spelling, each written only when stated; then a key under a table, its columns by id in key order, and an append-only mark (Phase 100); then a lookup declaration under a table, its column by id and its bound (Phase 39); then a 64-bit integer column, its type written by its tag (Phase 109)."
     },
     {
       "id": "rejects",
@@ -34,8 +34,8 @@
       "id": "session-streams",
       "kind": "accept-session",
       "path": "session/streams",
-      "vectors": 12,
-      "description": "Worked sessions as canonical JSONL chains (SHA-256, no trailing newline): one over a model marking only 'public' recordable, whose personal request is recorded with its values withheld, one marking every classification recordable, one over the same model with the order amount stated in kilograms, whose statements' result columns carry their fields, and one whose requests join a grouped operand (Phase 36): admitted, lowered and run with the operand recorded as written and as rewritten, then refused for a subject not granted the operand's rows, with the operand recorded withheld; and one for a subject reading the customer key only as a key (Phase 40): a request joining the grouped operand on the key and re-aggregating to one row, admitted at the keyed level, lowered and run, then a request returning the key under another name, refused; and two whose one request carries a seeded kmeans step and a seeded bootstrap step over a column the subject reads only in aggregate (Phase 45, DECISIONS D23; under Phase 44's D22 the same requests were refused DB-PIPELINE): received as written, then refused by the grant's code, DB-GRANT-AGGREGATE-ONLY, before anything lowers, since neither step is an aggregate the group floor governs; and five whose one request carries a seeded step over the orders sorted on their key, one for each table the two steps answer (kmeans assignments, centres and summary; bootstrap replicates and summary): admitted, lowered to a statement that reads the table, and run, the sort, the step and the page in the local suffix. Each reads, verifies, folds and re-writes to its own bytes."
+      "vectors": 13,
+      "description": "Worked sessions as canonical JSONL chains (SHA-256, no trailing newline): one over a model marking only 'public' recordable, whose personal request is recorded with its values withheld, one marking every classification recordable, one over the same model with the order amount stated in kilograms, whose statements' result columns carry their fields, and one whose requests join a grouped operand (Phase 36): admitted, lowered and run with the operand recorded as written and as rewritten, then refused for a subject not granted the operand's rows, with the operand recorded withheld; and one for a subject reading the customer key only as a key (Phase 40): a request joining the grouped operand on the key and re-aggregating to one row, admitted at the keyed level, lowered and run, then a request returning the key under another name, refused; and two whose one request carries a seeded kmeans step and a seeded bootstrap step over a column the subject reads only in aggregate (Phase 45, DECISIONS D23; under Phase 44's D22 the same requests were refused DB-PIPELINE): received as written, then refused by the grant's code, DB-GRANT-AGGREGATE-ONLY, before anything lowers, since neither step is an aggregate the group floor governs; and five whose one request carries a seeded step over the orders sorted on their key, one for each table the two steps answer (kmeans assignments, centres and summary; bootstrap replicates and summary): admitted, lowered to a statement that reads the table, and run, the sort, the step and the page in the local suffix. And one over the recordable model whose statement binds a 64-bit integer and returns a column of them (Phase 109): each cell its own int64 tag, its digits as text, past 2^53 and at both extremes, beside a null. Each reads, verifies, folds and re-writes to its own bytes."
     },
     {
       "id": "session-measured",
@@ -55,8 +55,8 @@
       "id": "session-rejects",
       "kind": "reject-session",
       "path": "session/rejects.json",
-      "vectors": 9,
-      "description": "Session texts the reader refuses, each with its code: a torn tail, a rewound head (against the head the vector names), a broken chain, a verified chain the reducer refuses, and op texts the codec refuses."
+      "vectors": 11,
+      "description": "Session texts the reader refuses, each with its code: a torn tail, a rewound head (against the head the vector names), a broken chain, a verified chain the reducer refuses, and op texts the codec refuses, among them a 64-bit integer cell written with a sign and one past the range (Phase 109)."
     },
     {
       "id": "projections",

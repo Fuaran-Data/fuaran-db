@@ -259,6 +259,13 @@ let tests =
                         [ ModelRules.FingerprintType ]
                         "a decimal does not advance with a change"
 
+                    // A 64-bit integer version advances with a change as an int one does (Phase 109, D46).
+                    Expect.isEmpty
+                        (shop (Some rowCounts)
+                         |> replace "c:stock.version" (fun _ -> col "c:stock.version" "version" Int64Type "public")
+                         |> fingerprintDefects)
+                        "a 64-bit integer version is a change column"
+
                     Expect.equal
                         (fingerprintDefects (
                             shop (

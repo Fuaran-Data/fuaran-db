@@ -82,7 +82,8 @@ module AppendFixtures =
 
     /// The ledger: `events`, append-only under the key `(stream, version)`, its payload classified
     /// `restricted`; `accounts`, not marked append-only; and `drafts`, marked append-only with no key,
-    /// which the model rules refuse and which is here so the check's refusal of it is covered.
+    /// which the model rules refuse and which is here so the check's refusal of it is covered; and
+    /// `ticks`, append-only under a 64-bit integer serial position (DECISIONS.md D46).
     let model: ModelNode =
         node
             "m:ledger"
@@ -124,7 +125,24 @@ module AppendFixtures =
                             { Name = "drafts"
                               Physical = "LEDGER_DRAFTS" })
                         [ column "c:drafts.note" "note" "DRF_NOTE" StringType "public"
-                          node "a:drafts" (NodeKind.AppendOnly({ Name = "drafts append" }: AppendOnlySpec)) [] ] ]
+                          node "a:drafts" (NodeKind.AppendOnly({ Name = "drafts append" }: AppendOnlySpec)) [] ]
+                    // An append-only table keyed by a 64-bit integer serial position (DECISIONS.md D46).
+                    node
+                        "t:ticks"
+                        (NodeKind.Table
+                            { Name = "ticks"
+                              Physical = "LEDGER_TICKS" })
+                        [ column "c:ticks.serial" "serial" "TCK_SERIAL" Int64Type "public"
+                          column "c:ticks.note" "note" "TCK_NOTE" StringType "public"
+                          node
+                              "k:ticks"
+                              (NodeKind.Key(
+                                  { Name = "serial"
+                                    ColumnIds = [ "c:ticks.serial" ] }
+                                  : KeySpec
+                              ))
+                              []
+                          node "a:ticks" (NodeKind.AppendOnly({ Name = "ticks append" }: AppendOnlySpec)) [] ] ]
               node
                   "l:ledger"
                   (NodeKind.Limit
@@ -132,7 +150,7 @@ module AppendFixtures =
                           TimeoutSeconds = Some 30 })
                   [] ]
 
-    /// The seed, in model names: two events of stream `a`, and one account.
+    /// The seed, in model names: two events of stream `a`, one account, and one tick past the 32-bit range.
     let tables: Map<string, Table> =
         Map.ofList
             [ "events",
@@ -143,7 +161,9 @@ module AppendFixtures =
                     "payload", StringType ]
                   [ [ Str "a"; Int 1; Str "opened"; Str "{}" ]
                     [ Str "a"; Int 2; Str "noted"; Str "{\"n\":1}" ] ]
-              "accounts", Fixtures.tableOf [ "id", IntType; "name", StringType ] [ [ Int 1; Str "ann" ] ] ]
+              "accounts", Fixtures.tableOf [ "id", IntType; "name", StringType ] [ [ Int 1; Str "ann" ] ]
+              "ticks",
+              Fixtures.tableOf [ "serial", Int64Type; "note", StringType ] [ [ Int64 4294967296L; Str "seed" ] ] ]
 
     /// The seed as a host places it: keyed and named physically.
     let physical: Map<string, Table> = PlacementLaws.physicalTables model tables
@@ -261,15 +281,35 @@ module AppendFixtures =
               "DB-WRITE-KEY-NULL"
               "append-null-key"
               "a row with no value in a key column"
-              (request "events" eventColumns [ [ Str "b"; Null; Str "opened"; Str "{}" ] ]) ]
+              (request "events" eventColumns [ [ Str "b"; Null; Str "opened"; Str "{}" ] ])
+          admitted
+              "append-int64-key"
+              "rows keyed by a 64-bit integer serial position, at both extremes and past 2^53: each written whole"
+              (request
+                  "ticks"
+                  [ "serial"; "note" ]
+                  [ [ Int64 System.Int64.MaxValue; Str "last" ]
+                    [ Int64 System.Int64.MinValue; Str "first" ]
+                    [ Int64 9007199254740993L; Str "past 2^53" ] ])
+          refused
+              "DB-WRITE-KEY-NULL"
+              "append-int64-null-key"
+              "a row with no value in a 64-bit integer key column"
+              (request "ticks" [ "serial"; "note" ] [ [ Null; Str "none" ] ]) ]
 
-    /// The read-back: every event, ordered by its key, through `dialect`'s own read lowering.
-    let readBack (dialect: Dialect) : Result<Lowered, string> =
+    /// The read-back: every row of the appended table, ordered by its key, through `dialect`'s own read
+    /// lowering.
+    let readBack (dialect: Dialect) (table: string) : Result<Lowered, string> =
+        let key =
+            match table with
+            | "ticks" -> [ "serial" ]
+            | _ -> [ "stream"; "version" ]
+
         let pipeline =
-            [ Sort [ Slot.Lit "stream", Asc; Slot.Lit "version", Asc ]
+            [ Sort [ for k in key -> Slot.Lit k, Asc ]
               Limit(Slot.Lit ceiling, Slot.Lit 0) ]
 
-        match Policy.admit model subject (Ref "events") pipeline with
+        match Policy.admit model subject (Ref table) pipeline with
         | Error r -> Error(sprintf "the read-back was refused: %A" r)
         | Ok a ->
             FoldSplit.lower a dialect Bindings.none
@@ -310,7 +350,7 @@ module AppendFixtures =
             let expectedRows = List.length f.Request.Rows
 
             let outcome =
-                readBack dialect
+                readBack dialect f.Request.Table
                 |> Result.bind (fun lowered ->
                     host.Host.Seed physical
                     |> Result.bind (fun () ->

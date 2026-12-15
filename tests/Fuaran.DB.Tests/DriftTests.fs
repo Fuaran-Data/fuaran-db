@@ -72,6 +72,32 @@ let tests =
                   Expect.equal delta.Retyped [ "Revenue", DecimalType, FloatType ] "retyped"
               | other -> failtestf "unexpected verdicts %A" other
 
+          testCase "an int declared over a reported 64-bit integer, and the reverse, are each named (Phase 109)"
+          <| fun _ ->
+              // The engine reports a bigint as the 64-bit integer (DECISIONS.md D46), so a model that
+              // declared the column an int, or an int64 column the engine now holds as an int, has drifted.
+              let reportedWith (orderId: ColumnType) (customerId: ColumnType) =
+                  { Tables =
+                      [ { Name = "Orders"
+                          Columns = Sample.fields [ "OrderId", orderId; "Revenue", DecimalType; "Channel", StringType ] }
+                        { Name = "Customers"
+                          Columns = Sample.fields [ "CustomerId", customerId; "Email", StringType ] } ] }
+
+              let wide =
+                  Drift.seed "m:wide" "wide" "sales" "unclassified" (reportedWith IntType Int64Type)
+
+              match Drift.check seeded "sales" (reportedWith Int64Type IntType) with
+              | Some [ TableDrift.Drifted("Orders", delta); TableDrift.InStep "Customers" ] ->
+                  Expect.equal delta.Retyped [ "OrderId", IntType, Int64Type ] "an int now a bigint"
+              | other -> failtestf "unexpected verdicts %A" other
+
+              match Drift.check wide "sales" reported with
+              | Some [ TableDrift.InStep "Orders"; TableDrift.Drifted("Customers", delta) ] ->
+                  Expect.equal delta.Retyped [ "CustomerId", Int64Type, IntType ] "a bigint now an int"
+              | other -> failtestf "unexpected verdicts %A" other
+
+              Expect.isEmpty (ModelRules.check wide) "a model seeded with a 64-bit integer is clean"
+
           testCase "an unknown source answers None"
           <| fun _ -> Expect.isNone (Drift.check seeded "warehouse" reported) "no such source"
 

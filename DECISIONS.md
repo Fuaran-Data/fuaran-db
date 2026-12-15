@@ -2776,6 +2776,7 @@ dialect does is still done per consuming engine. Five rulings, each with what wo
    | `DateType` | `date`, days since the epoch | mapped | the canonical text converts exactly |
    | `TimestampType` | `precision_timestamp_tz` | pinned | carries a precision and a time-zone reading, where the reference holds whole-second UTC text |
    | `DecimalType` | `decimal`, `P ≤ 38` and a fixed `S` | pinned | the reference decimal is unparameterised; a value past 38 digits has no literal |
+   | `Int64Type` | `i64` | mapped | |
 
    The count, by group: relation forms 6 of 6 mapped; expression forms 5 of 5; operators 8 of 16;
    functions 6 of 14 (7 pinned, 1 unmappable); aggregates 0 of 6; join kinds 4 of 4; parameter types 5 of 7.
@@ -2792,7 +2793,9 @@ dialect does is still done per consuming engine. Five rulings, each with what wo
    The decision stands. *Amended 2026-12-14 (D41):* the statement gained the `Rounding` expression form, pinned,
    so expression forms are 5 of 7 and the subset 35 of 66 mapped, 30 pinned and 1 unmappable. The decision
    stands. *Amended 2026-12-14 (D42):* compute 0.52.0 added `DateTrunc`, pinned, so the subset is
-   35 of 67 mapped, 31 pinned and 1 unmappable. The decision stands. The suite holds this
+   35 of 67 mapped, 31 pinned and 1 unmappable. The decision stands. *Amended 2026-12-15 (D46):* core
+   0.48.0 added the 64-bit integer column type, which maps to `i64` without a difference, so parameter types
+   are 6 of 8 and the subset 36 of 68 mapped, 31 pinned and 1 unmappable. The decision stands. The suite holds this
    table to the algebra: `SubstraitSurveyTests` goes red when the transform algebra gains a function,
    operator, aggregate, join kind or column type this table does not classify, and when the counts above no
    longer match the table's rows.

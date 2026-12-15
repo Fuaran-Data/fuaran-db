@@ -1,0 +1,1 @@
+{"$type":"add","node":{"$type":"column","classification":"public","id":"c:orders.serial","name":"serial","physical":"SERIAL","type":"int64"},"parent":"t:orders"}

@@ -110,6 +110,7 @@ let private sqlType (t: ColumnType) : SqlDbType =
     | DateType -> SqlDbType.Date
     | TimestampType _ -> SqlDbType.DateTime2
     | DecimalType -> SqlDbType.Decimal
+    | Int64Type -> SqlDbType.BigInt
 
 let private addParameter (cmd: SqlCommand) (name: string) (ty: ColumnType) (value: Cell) =
     let p = SqlParameter(name, sqlType ty)
@@ -127,7 +128,8 @@ let private addParameter (cmd: SqlCommand) (name: string) (ty: ColumnType) (valu
     | IntType
     | FloatType
     | BoolType
-    | DateType -> ()
+    | DateType
+    | Int64Type -> ()
 
     match SqlServer.parameterValue value with
     | Ok v -> p.Value <- v
@@ -610,12 +612,19 @@ let tests =
                     (TimestampType TimeUnit.Seconds)
                     (TimestampType TimeUnit.Milliseconds)
                     (TimestampType TimeUnit.Microseconds)
-                    DecimalType ] do
+                    DecimalType
+                    Int64Type ] do
                   Expect.equal (SqlServer.columnType (SqlServer.mapType t)) (Some t) (ColumnType.tag t)
 
               Expect.equal (SqlServer.mapType DecimalType) "decimal(38, 10)" "the exact decimal"
               Expect.equal (SqlServer.columnType "NUMERIC(18,2)") (Some DecimalType) "numeric reads as decimal"
-              Expect.equal (SqlServer.columnType "bigint") None "bigint has no column"
+              Expect.equal (SqlServer.columnType "bigint") (Some Int64Type) "bigint is the 64-bit integer (D46)"
+              Expect.equal (SqlServer.mapType Int64Type) "bigint" "and its inverse"
+
+              Expect.equal
+                  (SqlServer.decodeCell Int64Type (box System.Int64.MaxValue))
+                  (Ok(Int64 System.Int64.MaxValue))
+                  "the largest reads whole"
 
           testCase "a result cell decodes into its column type, and a widened sum past int32 is the reference's refusal"
           <| fun _ ->

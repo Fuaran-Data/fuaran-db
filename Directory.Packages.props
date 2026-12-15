@@ -3,10 +3,10 @@
     <ManagePackageVersionsCentrally>true</ManagePackageVersionsCentrally>
     <!-- One version property per producing repository (DECISIONS D14). Each names a version that is
          tagged and served by nuget.org, never a <Version> read from a clone: this repository restores
-         from the public feed alone, and so does every consumer of its packages. Compute 0.52.0 is
-         built on Core 0.47.1 so every package resolves one Core and one Compute. -->
-    <FuaranCoreVersion>0.47.1</FuaranCoreVersion>
-    <FuaranComputeVersion>0.52.0</FuaranComputeVersion>
+         from the public feed alone, and so does every consumer of its packages. Compute 0.53.0 is
+         built on Core 0.48.0 so every package resolves one Core and one Compute. -->
+    <FuaranCoreVersion>0.48.0</FuaranCoreVersion>
+    <FuaranComputeVersion>0.53.0</FuaranComputeVersion>
   </PropertyGroup>
   <ItemGroup>
     <PackageVersion Include="FSharp.Core" Version="10.1.300" />

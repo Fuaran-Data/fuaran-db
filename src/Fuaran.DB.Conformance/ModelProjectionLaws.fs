@@ -44,7 +44,7 @@ module ModelProjectionLaws =
     // Names the evaluator's join suffix can collide with are drawn on purpose.
     let private columnNames = [ "a"; "b"; "v"; "w"; "a_right"; "k_right" ]
 
-    let private types = [ IntType; FloatType; StringType; DecimalType ]
+    let private types = [ IntType; FloatType; StringType; DecimalType; Int64Type ]
 
     let private leaf (id: string) (kind: NodeKind) : ModelNode = { Id = id; Kind = kind; Children = [] }
 
@@ -164,8 +164,12 @@ module ModelProjectionLaws =
                         match c.Type with
                         | IntType
                         | FloatType
-                        | DecimalType -> true
-                        | _ -> false)
+                        | DecimalType
+                        | Int64Type -> true
+                        | BoolType
+                        | StringType
+                        | DateType
+                        | TimestampType _ -> false)
 
                 let c, fn =
                     match numeric with

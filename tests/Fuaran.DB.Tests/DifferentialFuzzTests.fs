@@ -133,7 +133,8 @@ let private buildFuzzModel (floor: int) (withRowPolicies: bool) : ModelNode =
                       colNode "c:o.at" "at" "O_AT" (TimestampType TimeUnit.Seconds) "public"
                       colNode "c:o.at_ms" "at_ms" "O_AT_MS" (TimestampType TimeUnit.Milliseconds) "public"
                       colNode "c:o.at_us" "at_us" "O_AT_US" (TimestampType TimeUnit.Microseconds) "public"
-                      colNode "c:o.note" "note" "O_NOTE" StringType "public" ]
+                      colNode "c:o.note" "note" "O_NOTE" StringType "public"
+                      colNode "c:o.big" "big" "O_BIG" Int64Type "public" ]
                     ordersExtras
                 tableNode
                     "t:customers"
@@ -252,6 +253,17 @@ let private generateTables (rng0: Rng.T) : Map<string, Table> * Rng.T =
     let boundaryRates = [ "0"; "0.0001"; "-0.0001"; "1.25"; "-12.5"; "10.0005" ]
     let dyadicFloats = [ -4.0; -0.25; 0.0; 0.25; 1.5; 4.0; 9.0 ]
 
+    let wideValues =
+        [ Int64 System.Int64.MaxValue
+          Int64 System.Int64.MinValue
+          Int64 9007199254740993L
+          Int64 -9007199254740993L
+          Null
+          Int64 2147483648L
+          Int64 -2147483649L
+          Int64 0L
+          Int64 7L ]
+
     let orderCount = if below 15 = 0 then 0 else 6 + below 4
     let allNullAmt = below 12 = 0
 
@@ -271,7 +283,10 @@ let private generateTables (rng0: Rng.T) : Map<string, Table> * Rng.T =
                 maybeNull 20 (fun () -> Timestamp(pick secTimestamps))
                 maybeNull 20 (fun () -> Timestamp(pick msTimestamps))
                 maybeNull 20 (fun () -> Timestamp(pick usTimestamps))
-                maybeNull 20 (fun () -> Str(pick paddedNotes)) ] ]
+                maybeNull 20 (fun () -> Str(pick paddedNotes))
+                // A 64-bit integer (DECISIONS.md D46): past 2^53, of both signs, both extremes and a null,
+                // each row's chosen by its position and the drawn row count, so nothing more is drawn.
+                List.item ((i + orderCount) % List.length wideValues) wideValues ] ]
 
     let orders =
         let schema =
@@ -286,7 +301,8 @@ let private generateTables (rng0: Rng.T) : Map<string, Table> * Rng.T =
               "at", TimestampType TimeUnit.Seconds
               "at_ms", TimestampType TimeUnit.Milliseconds
               "at_us", TimestampType TimeUnit.Microseconds
-              "note", StringType ]
+              "note", StringType
+              "big", Int64Type ]
 
         tableOf [ for j, (n, ty) in List.indexed schema -> n, ty, orderRows |> List.map (List.item j) ]
 
@@ -610,6 +626,22 @@ let private generateCase (seed: int) : FuzzCase =
 
         cols <- cols @ [ "d_quot" ]
 
+    // 2c. A step over the 64-bit integer (DECISIONS.md D46) on every third variant: comparisons with an
+    // int, a 64-bit value no double holds, an int column and a decimal, which lower; a comparison with a
+    // float and an add that leaves 64 bits at the largest value, which stay local. Chosen by variant, not
+    // drawn, so the rest of the case is drawn as before.
+    if variantIdx % 3 = 1 then
+        let wideSteps =
+            [ Filter(Binary(Gt, Col "big", Lit(Int 0)))
+              Filter(Binary(Eq, Col "big", Lit(Int64 9007199254740993L)))
+              Filter(Binary(Le, Col "big", Col "id"))
+              Filter(Binary(Ge, Col "big", Lit(decCell "-9007199254740992.5")))
+              Filter(Not(IsNull(Col "big")))
+              Filter(Binary(Gt, Col "big", Col "val"))
+              Derive("d_big_next", Binary(Add, Col "big", Lit(Int 1))) ]
+
+        steps.Add(List.item ((variantIdx / 3) % List.length wideSteps) wideSteps)
+
     // 3. Multi-way Join chain (strongly exercises _right, _right_2, _right_3 collisions).
     // Tables carrying a RowPolicy (customers, segments when withRowPolicies = true) require Inner joins.
     let joinCount =
@@ -916,6 +948,7 @@ let private describeCell (c: Cell) : string =
     | Date d -> sprintf "date(%s)" d
     | Timestamp ts -> sprintf "ts(%s)" ts
     | Decimal d -> sprintf "dec(%s)" d
+    | Int64 n -> sprintf "int64(%d)" n
     | Null -> "null"
 
 let private describeStatement (stmt: Statement) : string =

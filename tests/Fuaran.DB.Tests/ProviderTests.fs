@@ -213,7 +213,9 @@ let private fingerprinted: ModelNode =
                                                   "t:words", "c:w:id"
                                                   "t:series", "c:s:id"
                                                   "t:ratios", "c:q:id"
-                                                  "t:calendar", "c:k:id" ]
+                                                  "t:calendar", "c:k:id"
+                                                  "t:wide", "c:i:id"
+                                                  "t:anchors", "c:a:n" ]
                                         ) } }
                 | _ -> n) }
 
@@ -2964,8 +2966,8 @@ let writeTests =
                   (reports
                    |> List.filter (fun r -> r.Verdict = AppendVerdict.Agreed)
                    |> List.length)
-                  4
-                  "the four admitted appends written and read back"
+                  5
+                  "the five admitted appends written and read back, the 64-bit key among them"
 
           // The falsifier: a host that answers each write's row count and writes nothing is caught by the
           // read-back, so the agreement above is the engine's rows, not the host's word.
@@ -2986,7 +2988,7 @@ let writeTests =
                        | AppendVerdict.Unexpected _ -> true
                        | _ -> false)
                    |> List.length)
-                  4
+                  5
                   "every admitted append is caught"
 
           testCase "the reference applies a write: the rows follow the seed, each value in its column"
@@ -4025,3 +4027,244 @@ let bindBoundTests =
                       (nodesOf bound)
                       (nodesOf e + lists * items)
                       (what + ": nodes grow by the list's items only") ]
+
+// ---- the 64-bit integer (Phase 109, DECISIONS.md D46) ----
+
+/// The four dialects the kit certifies.
+let private allDialects =
+    [ ReferenceDialect.dialect
+      DuckDb.dialect
+      PostgreSql.dialect
+      SqlServer.dialect ]
+
+/// A 64-bit integer fixture of the kit, by id.
+let private int64Fixture (id: string) =
+    Fixtures.int64s |> List.find (fun f -> f.Id = id)
+
+/// One fixture lowered through `dialect`, admitted as the kit admits it.
+let private lowerFixture (dialect: Dialect) (f: Fixture) : Lowered =
+    match Policy.admitWith Fixtures.model Kit.subject f.Operands (Ref f.Source) f.Pipeline with
+    | Error r -> failtestf "%s: the policy refused it: %s" f.Id (Policy.describe r)
+    | Ok admitted ->
+        match FoldSplit.lower admitted dialect f.Bindings with
+        | Ok l -> l
+        | Error r -> failtestf "%s through %s: %s" f.Id dialect.Name (Refusal.describe r)
+
+/// The kit's model with a relation declared between an int key and a 64-bit one: one the model rules
+/// refuse, so only a host that skips them reaches the provider with it.
+let private mixedKeyModel: ModelNode =
+    { Fixtures.model with
+        Children =
+            Fixtures.model.Children
+            @ [ { Id = "j:small-anchor"
+                  Kind =
+                    NodeKind.Join
+                        { Name = "small-anchor"
+                          Left = "t:wide"
+                          Right = "t:anchors"
+                          On = [ "c:i:small", "c:a:key" ] }
+                  Children = [] } ] }
+
+/// The reference's answer to a pipeline over the kit's seed under `model`.
+let private referenceOver (model: ModelNode) (pipeline: Transform list) =
+    PlacementLaws.reference
+        { Model = model
+          Source = Ref "wide"
+          Pipeline = pipeline
+          Operands = []
+          Bindings = Fixtures.bindings
+          Tables = Fixtures.tables }
+
+[<Tests>]
+let int64Tests =
+    testList
+        "the 64-bit integer (Phase 109)"
+        [ testCase "each 64-bit integer fixture lowers whole, or places its boundary by name, through every dialect"
+          <| fun _ ->
+              // The fixtures every dialect lowers whole, and the refusal each of the rest is kept local by.
+              // A comparison over a 64-bit integer, and a cast to one, stay local by the planner's totality
+              // verdict (`mayRefuse`): compute 0.53.0 does not yet count either total.
+              let whole =
+                  [ "int64-read"
+                    "int64-null-test"
+                    "int64-page-asc"
+                    "int64-page-desc"
+                    "int64-group-key"
+                    "int64-extremes-and-counts"
+                    "int64-distinct"
+                    "int64-join"
+                    "int64-window-order-key" ]
+
+              let local =
+                  [ "int64-filter-int", "mayRefuse"
+                    "int64-filter-value", "mayRefuse"
+                    "int64-filter-int-column", "mayRefuse"
+                    "int64-filter-decimal", "mayRefuse"
+                    "int64-cast-int", "mayRefuse"
+                    "int64-filter-float-local", "int64NotLowered"
+                    "int64-sum-local", "int64NotLowered"
+                    "int64-sum-running-total-local", "int64NotLowered"
+                    "int64-sum-overflow-local", "mayRefuse"
+                    "int64-mean-local", "int64NotLowered"
+                    "int64-arithmetic-local", "int64NotLowered" ]
+
+              Expect.equal
+                  (Set.ofList (whole @ List.map fst local @ [ "int64-window-local" ]))
+                  (Fixtures.int64s |> List.map _.Id |> Set.ofList)
+                  "every fixture is classified"
+
+              // The refusal that places each fixture's boundary, by tag: none where only the closing
+              // limit no sort orders is left (its own boundary, `unorderedLimit`).
+              let placed (dialect: Dialect) (id: string) =
+                  match (lowerFixture dialect (int64Fixture id)).Split.Boundary with
+                  | None
+                  | Some(Refusal.UnorderedLimit _) -> "whole"
+                  | Some r -> Refusal.tag r
+
+              for dialect in allDialects do
+                  // A window reading a 64-bit integer: each engine dialect refuses it by name; the reference
+                  // dialect lowers every window.
+                  let window =
+                      if dialect.Name = ReferenceDialect.dialect.Name then
+                          "whole"
+                      else
+                          "dialectRefuses"
+
+                  Expect.equal
+                      [ for f in Fixtures.int64s -> f.Id, placed dialect f.Id ]
+                      [ for f in Fixtures.int64s ->
+                            f.Id,
+                            if List.contains f.Id whole then "whole"
+                            elif f.Id = "int64-window-local" then window
+                            else List.find (fun (i, _) -> i = f.Id) local |> snd ]
+                      (dialect.Name + ": where each fixture's boundary falls")
+
+          testCase "no 64-bit integer fixture's statement carries a value or a name from the request"
+          <| fun _ ->
+              for dialect in allDialects do
+                  for f in Fixtures.int64s do
+                      let s = (lowerFixture dialect f).Statement
+
+                      // The reference dialect's text is read for numbers too; every dialect's for request text.
+                      let numbers =
+                          if dialect.Name = ReferenceDialect.dialect.Name then
+                              textOffence Fixtures.model s
+                          else
+                              None
+
+                      match numbers |> Option.orElse (PlacementLaws.requestTextIn dialect Fixtures.model s) with
+                      | Some why -> failtestf "%s through %s: %s in %s" f.Id dialect.Name why s.Text
+                      | None -> ()
+
+              // The value no double holds never reaches a statement's text.
+              for dialect in allDialects do
+                  let s = (lowerFixture dialect (int64Fixture "int64-filter-value")).Statement
+                  Expect.isFalse (s.Text.Contains "9007199254740993") (dialect.Name + ": the value is never written")
+
+              // Each engine dialect binds a 64-bit integer as the driver's own, whole at both extremes.
+              for value in [ System.Int64.MaxValue; System.Int64.MinValue; 9007199254740993L ] do
+                  Expect.equal (DuckDb.parameterValue (Int64 value)) (Ok(box value)) "DuckDB binds it whole"
+                  Expect.equal (PostgreSql.parameterValue (Int64 value)) (Ok(box value)) "PostgreSQL binds it whole"
+                  Expect.equal (SqlServer.parameterValue (Int64 value)) (Ok(box value)) "SQL Server binds it whole"
+
+          testCase "the request-text law catches a 64-bit value written into a statement (its falsifier)"
+          <| fun _ ->
+              let s =
+                  (lowerFixture ReferenceDialect.dialect (int64Fixture "int64-read")).Statement
+
+              let bound =
+                  { Ordinal = List.length s.Parameters
+                    Marker = "@p" + string (List.length s.Parameters)
+                    Value = Int64 9007199254740993L
+                    Type = Int64Type
+                    DialectType = "bigint" }
+
+              let honest =
+                  { s with
+                      Parameters = s.Parameters @ [ bound ] }
+
+              let written =
+                  { honest with
+                      Text = s.Text + " -- 9007199254740993" }
+
+              Expect.equal
+                  (PlacementLaws.requestTextIn ReferenceDialect.dialect Fixtures.model honest
+                   |> Option.filter (fun why -> why.Contains "9007199254740993"))
+                  None
+                  "a bound 64-bit value not in the text passes"
+
+              Expect.isSome
+                  (PlacementLaws.requestTextIn ReferenceDialect.dialect Fixtures.model written)
+                  "a 64-bit value in the text"
+
+          testCase "a count over a 64-bit integer is an int, and its extremes are 64-bit integers"
+          <| fun _ ->
+              for dialect in allDialects do
+                  let s = (lowerFixture dialect (int64Fixture "int64-extremes-and-counts")).Statement
+
+                  Expect.equal
+                      (s.Columns |> List.map (fun c -> c.Name, c.Type))
+                      [ "grp", IntType
+                        "lo", Int64Type
+                        "hi", Int64Type
+                        "n", IntType
+                        "kinds", IntType ]
+                      (dialect.Name + ": the counts read as an int, as they do today")
+
+          testCase
+              "an int key against a 64-bit key: no relation the rules admit joins them, and the reference matches no row"
+          <| fun _ ->
+              let join = Join(Ref "anchors", [ "small", "key" ], Inner)
+
+              match Policy.admitWith Fixtures.model Kit.subject [] (Ref "wide") [ join ] with
+              | Error(PolicyRefusal.Pipeline(PipelineRefusal.UnrelatedJoin(1, "anchors", [ "small", "key" ], _))) -> ()
+              | other -> failtestf "expected an unrelated join, got %A" other
+
+              Expect.contains
+                  (ModelRules.check mixedKeyModel |> List.map _.Code)
+                  ModelRules.JoinKeyType
+                  "the rules refuse a relation declared on an int key and a 64-bit one"
+
+              // A host that skips the rules: every dialect keeps the join local, by the keys' two types.
+              for dialect in allDialects do
+                  match FoldSplit.lowerUnchecked mixedKeyModel dialect [] (Ref "wide") [ join ] Bindings.none None with
+                  | Ok l ->
+                      Expect.equal
+                          l.Split.Boundary
+                          (Some(Refusal.Untyped(1, "join keys 'small' and 'key' are of two types")))
+                          (dialect.Name + ": the join stays local")
+                  | Error r -> failtestf "%s: %s" dialect.Name (Refusal.describe r)
+
+              // Both tables hold 7, and the reference joins an int to a 64-bit integer to no row.
+              match referenceOver mixedKeyModel [ join ] with
+              | Ok t -> Expect.equal (Table.rowCount t) 0 "an int key matches no 64-bit key"
+              | Error e -> failtestf "%A" e
+
+          testCase
+              "the route is the cast of the int key: the reference matches it, and the policy keeps it from a dialect"
+          <| fun _ ->
+              let route =
+                  [ Derive("small_wide", Cast(Int64Type, Col "small"))
+                    Join(Ref "anchors", [ "small_wide", "key" ], Inner) ]
+
+              match referenceOver Fixtures.model route with
+              | Ok t -> Expect.equal (Table.rowCount t) 5 "the five rows holding 7 match the key 7"
+              | Error e -> failtestf "%A" e
+
+              // A derived key traces to no model column, so no declared relation names it.
+              match Policy.admitWith Fixtures.model Kit.subject [] (Ref "wide") route with
+              | Error(PolicyRefusal.Pipeline(PipelineRefusal.UnresolvedJoinKey(2, "anchors", "small_wide", _))) -> ()
+              | other -> failtestf "expected an unresolved join key, got %A" other
+
+          testCase "a 64-bit integer refusal names its form, its reason and its remedy"
+          <| fun _ ->
+              let r = Refusal.Int64NotLowered(2, "Sum", "a reason")
+              Expect.equal (Refusal.tag r) "int64NotLowered" "the tag"
+              Expect.contains Refusal.allTags "int64NotLowered" "among every tag"
+              Expect.equal (Refusal.step r) 2 "the step"
+              Expect.stringContains (Refusal.describe r) "Sum over a 64-bit integer" "the form"
+              Expect.stringContains (Refusal.describe r) "a reason" "the reason"
+
+              match (Refusal.remedy r).Action with
+              | RemedyAction.EvaluateInMemory what -> Expect.equal what "Sum over a 64-bit integer" "evaluated locally"
+              | other -> failtestf "%A" other ]

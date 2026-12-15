@@ -130,7 +130,8 @@ module Kit =
         | Date _
         | Timestamp _
         | Null
-        | Decimal _ -> c
+        | Decimal _
+        | Int64 _ -> c
 
     /// A string re-encoded so that ordinal (code-unit) order is code-point order: U+E000 to U+FFFF
     /// move below the surrogates, and the surrogates above them, each range keeping its own order.
@@ -152,7 +153,8 @@ module Kit =
         | Date _
         | Timestamp _
         | Null
-        | Decimal _ -> c
+        | Decimal _
+        | Int64 _ -> c
 
     /// The reference over a fixture with every cell of the seed and the bindings passed through `f`.
     let private referenceOver (f: Cell -> Cell) (fixture: Fixture) : Result<Table, EvalError> =

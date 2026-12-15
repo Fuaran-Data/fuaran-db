@@ -118,6 +118,18 @@ module PlacementLaws =
               relation "j:order-customer" "t:f" "t:d" [ "c:f:fk", "c:d:id" ]
               relation "j:touch-order" "t:a" "t:f" [ "c:a:ref", "c:f:id" ] ] }
 
+    /// The sample's model: `modelOf`, its orders carrying a 64-bit integer `wide` (DECISIONS.md D46).
+    let private sampleModelOf (amount: ColumnType) : ModelNode =
+        let rec widen (n: ModelNode) =
+            if n.Id = "t:f" then
+                { n with
+                    Children = n.Children @ [ column "c:f:wide" "wide" "ORD_SERIAL" Int64Type ] }
+            else
+                { n with
+                    Children = n.Children |> List.map widen }
+
+        widen (modelOf amount)
+
     /// Every modelled table renamed to its physical identifiers — what an executor reads.
     let physicalTables (model: ModelNode) (tables: Map<string, Table>) : Map<string, Table> =
         Model.tables model
@@ -319,7 +331,7 @@ module PlacementLaws =
           [ Derive("req_hit", Case([ Col "b", Lit(Int 1) ], Lit(Int 0)))
             GroupBy([ "s" ], [ agg "req_hits" Sum "req_hit" ]) ]
           // derives that place the boundary: one the reference can refuse, one whose type the cells decide
-          [ Derive("req_next", Binary(Add, Col "id", Lit(Int 1))) ]
+          [ Derive("req_next", Binary(Add, Col "wide", Lit(Int 1))) ]
           [ Derive("req_mixed", Case([ Col "b", Lit(Int 1) ], Lit(Str "zq-one"))) ]
           [ Derive("req_w", Coalesce [ Col "fk"; Lit(Float 0.5) ]) ]
           // verbs outside the subset
@@ -354,7 +366,7 @@ module PlacementLaws =
         let pick (xs: 'a list) = List.item (below (List.length xs)) xs
 
         let amount = pick [ IntType; FloatType; DecimalType ]
-        let model = modelOf amount
+        let model = sampleModelOf amount
 
         let amountCell () =
             let v = below 40
@@ -365,7 +377,12 @@ module PlacementLaws =
                 match amount with
                 | IntType -> Int(v - 10)
                 | FloatType -> Float(float (v - 10) / 4.0)
-                | _ -> Cell.decimal (sprintf "%d.%02d" (v / 10) (v % 100)) |> Option.defaultValue Null
+                | DecimalType
+                | Int64Type
+                | BoolType
+                | StringType
+                | DateType
+                | TimestampType _ -> Cell.decimal (sprintf "%d.%02d" (v / 10) (v % 100)) |> Option.defaultValue Null
 
         let maybe (p: int) (c: unit -> Cell) = if below 100 < p then Null else c ()
         let strings = [ "zq-a"; "zq-12"; "zq-Abc"; "zq1"; "" ]
@@ -381,7 +398,10 @@ module PlacementLaws =
                         maybe 20 (fun () -> Str(pick strings))
                         maybe 25 (fun () -> Bool(below 2 = 0))
                         maybe 15 (fun () -> Date(pick [ "2026-06-01"; "2026-06-02"; "2026-06-03" ]))
-                        (if below 3 = 0 then Int 1500000000 else Int(below 100)) ] ]
+                        (if below 3 = 0 then Int 1500000000 else Int(below 100))
+                        // A 64-bit integer past the 32-bit range, of both signs, drawn from no state, so
+                        // every other cell is drawn as before (DECISIONS.md D46).
+                        Int64(int64 (if i % 2 = 0 then -i else i) * 3_000_000_019L) ] ]
 
             let schema =
                 [ "id", IntType
@@ -390,7 +410,8 @@ module PlacementLaws =
                   "s", StringType
                   "b", BoolType
                   "d", DateType
-                  "big", IntType ]
+                  "big", IntType
+                  "wide", Int64Type ]
 
             tableOf schema (schema |> List.mapi (fun j _ -> rows |> List.map (List.item j)))
 
@@ -673,7 +694,8 @@ module PlacementLaws =
     /// Why a statement is not built from the model and parameters alone, or `None`: every physical
     /// identifier is the model's, every other identifier a minted alias, the parameters referenced
     /// exactly once each and in order, and neither a pipeline name that is not a model identifier
-    /// nor a string value appears in the text.
+    /// nor a string value, nor the digits of a 64-bit integer past the 32-bit range (DECISIONS.md D46),
+    /// appears in the text.
     let requestTextIn (dialect: Dialect) (model: ModelNode) (s: Statement) : string option =
         let physicals =
             Model.tables model
@@ -715,6 +737,11 @@ module PlacementLaws =
             |> List.tryPick (fun p ->
                 match p.Value with
                 | Str v when v <> "" && s.Text.Contains v -> Some v
+                | Int64 v when
+                    (v > int64 System.Int32.MaxValue || v < int64 System.Int32.MinValue)
+                    && s.Text.Contains(string v)
+                    ->
+                    Some(string v)
                 | _ -> None)
 
         match foreignPhysical, foreignAlias, quotedNames, values with

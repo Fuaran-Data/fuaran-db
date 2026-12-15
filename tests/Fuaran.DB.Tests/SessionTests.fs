@@ -2588,6 +2588,45 @@ let corpusOps () : (string * string) list =
         let op = ops |> List.find (fun o -> SessionOps.tag o = tag)
         sprintf "%02d-%s" (i + 1) tag, SessionWire.encodeOp op)
 
+/// A request over the recordable model whose statement binds a 64-bit integer and returns a column of
+/// them (DECISIONS.md D46): each cell its own `int64` tag, its digits as text, past 2^53 and at both
+/// extremes, beside a null.
+let private int64Stream () : string =
+    let header = (recordable ()).State.Header.Value
+    let hash = SessionHash.digest "SELECT serial"
+    let values = [ "@p0", Int64 9007199254740993L ]
+
+    let rows =
+        [ [ Int64 System.Int64.MaxValue ]; [ Null ]; [ Int64 System.Int64.MinValue ] ]
+
+    let digestText =
+        match SessionHash.tableText (tableOf [ "serial", Int64Type ] rows) with
+        | Ok text -> text
+        | Error e -> failwithf "%A" e
+
+
+    [ SessionOp.Opened header
+      SessionOp.Received("q", "orders", [], 0, [], "2026-12-15T09:00:00Z")
+      SessionOp.Admitted("q", "analyst", [ "public" ], [], [], 0, [])
+      SessionOp.Lowered("q", 1, [], 0, None)
+      SessionOp.Ran(
+          "q",
+          { Hash = hash
+            Text = "SELECT serial"
+            Parameters = [ "@p0", Int64Type ]
+            Columns = [ Field.create "serial" Int64Type ]
+            TimeoutSeconds = Some 30
+            // the capture key spells the 64-bit value by its own tag (Hashing, DECISIONS.md D46)
+            CaptureKey = Some(SessionHash.captureKey hash values)
+            RowCap = None },
+          "2026-12-15T09:00:01Z"
+      )
+      SessionOp.ValuesRecorded("q", values)
+      SessionOp.Returned("q", List.length rows, SessionHash.result None digestText, "2026-12-15T09:00:02Z")
+      SessionOp.RowsRecorded("q", rows) ]
+    |> List.fold (fun recs op -> OpStream.appendChainOnly SessionWire.stream actor op recs) OpStream.empty
+    |> Export.wire
+
 /// The worked sessions as canonical wire, the third over the measured model: its statements' columns
 /// carry their fields, the amount stating kilograms. The last joins a grouped operand (Phase 36):
 /// admitted and run, then refused for a subject not granted the operand's rows.
@@ -2596,7 +2635,8 @@ let corpusStreams () : (string * string) list =
       "recordable", Export.wire (recordable ()).Records
       "measured", Export.wire (measured ()).Records
       "operand", Export.wire (operandStream ()).Records
-      "keyed", Export.wire (keyedStream ()).Records ]
+      "keyed", Export.wire (keyedStream ()).Records
+      "int64", int64Stream () ]
     @ (refusedSteps
        |> List.map (fun (kind, step) -> "refused-" + kind, Export.wire (refusedStepStream kind step).Records))
     @ (seededSteps
@@ -2666,6 +2706,16 @@ let corpusRejects () : (string * string * string * string option * string) list 
       "int64-not-canonical",
       "session-op",
       """{"$type":"fingerprinted","at":"t","kind":"exact","method":{"$type":"fileStat","contentHash":false},"reading":{"$type":"file","modifiedUtcTicks":"007","size":"1"},"request":"q","source":"s","withheld":[]}""",
+      None,
+      "DB-WIRE-WRONG-SHAPE"
+      "int64-cell-signed",
+      "session-op",
+      """{"$type":"valuesRecorded","request":"q","values":[{"name":"@p0","value":{"$type":"int64","v":"+7"}}]}""",
+      None,
+      "DB-WIRE-WRONG-SHAPE"
+      "int64-cell-past-range",
+      "session-op",
+      """{"$type":"valuesRecorded","request":"q","values":[{"name":"@p0","value":{"$type":"int64","v":"9223372036854775808"}}]}""",
       None,
       "DB-WIRE-WRONG-SHAPE" ]
 

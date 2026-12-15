@@ -41,7 +41,8 @@ module PostgreSql =
         | BoolType
         | StringType
         | DateType
-        | DecimalType -> None
+        | DecimalType
+        | Int64Type -> None
 
     /// The engine type a column of this type is held in, and a parameter of it is declared as. The
     /// exact decimal is an unconstrained `numeric`, which holds the reference's value exactly. A
@@ -59,13 +60,14 @@ module PostgreSql =
         | TimestampType TimeUnit.Microseconds
         | TimestampType TimeUnit.Nanoseconds -> "timestamp(6) without time zone"
         | DecimalType -> "numeric"
+        | Int64Type -> "bigint"
 
     let private modifiers = Regex(@"\([^)]*\)")
     let private precisionOf = Regex(@"\(\s*(\d+)\s*\)")
 
     /// The other direction: the column type an engine type name reads as, ignoring its length and
-    /// scale, or `None` for a type the columnar model has no column for (`bigint`, which outgrows int32;
-    /// `timestamp with time zone`, which carries an offset; `character`, which compares with its padding
+    /// scale, or `None` for a type the columnar model has no column for (`timestamp with time zone`,
+    /// which carries an offset; `character`, which compares with its padding
     /// ignored; `money`, which formats by the session's locale; binary and the rest). A timestamp keeps
     /// the unit its precision states: `timestamp(n)` is the coarsest unit holding `n` fractional digits,
     /// and a bare `timestamp` is the engine's default of six (microseconds).
@@ -87,6 +89,9 @@ module PostgreSql =
         | "int4"
         | "smallint"
         | "int2" -> Some IntType
+        // The 64-bit integer (DECISIONS.md D46).
+        | "bigint"
+        | "int8" -> Some Int64Type
         | "double precision"
         | "float8"
         | "real"
@@ -114,7 +119,8 @@ module PostgreSql =
         | BoolType
         | DateType
         | TimestampType _
-        | DecimalType -> value
+        | DecimalType
+        | Int64Type -> value
 
     let private call (name: string) (args: string list) =
         name + "(" + String.concat ", " args + ")"
@@ -143,6 +149,10 @@ module PostgreSql =
                 "PostgreSQL orders strings under the C collation, by code point,, where the reference orders them by UTF-16 code unit"
         else
             match fn, reads with
+            // A window reading a 64-bit integer (DECISIONS.md D46): the reference's running total over
+            // one is exact and refuses past 64 bits in its own words, row by row; none is measured.
+            | (Lag | Lead | CumulSum | RollingSum | CumulMax | CumulMin | RollingMean), Some Int64Type ->
+                Some "not measured: no fixture shows a window reading a 64-bit integer agree with the reference"
             | (RowNumber | Rank | DenseRank | CompetitionRank | Lag | Lead), _ -> None
             | (CumulSum | RollingSum), Some DecimalType -> None
             | (CumulSum | RollingSum), _ ->
@@ -338,18 +348,21 @@ module PostgreSql =
             | BoolType
             | StringType
             | DateType
-            | DecimalType -> None
+            | DecimalType
+            | Int64Type -> None
             | TimestampType _ -> typeRefusal ty
         // The provider asks only about the conversions its declared subset admits (an int to a float
-        // or a bool, a bool to an int, DECISIONS.md D15.2, and an instant to its day, D42); each means
-        // in PostgreSQL what it means in the reference: a timestamp without a zone cast to a date is its
-        // calendar day. Every other target is refused by name, should the subset widen.
+        // or a bool, a bool to an int, DECISIONS.md D15.2, an instant to its day, D42, and an int to a
+        // 64-bit integer, D46); each means in PostgreSQL what it means in the reference: a timestamp
+        // without a zone cast to a date is its calendar day, and an int cast to bigint is the same
+        // integer. Every other target is refused by name, should the subset widen.
         | Construct.Cast ty ->
             match ty with
             | IntType
             | FloatType
             | BoolType
-            | DateType -> None
+            | DateType
+            | Int64Type -> None
             | StringType -> Some "PostgreSQL's CAST to text formats a float and a boolean by its own rules"
             | DecimalType -> Some "PostgreSQL's CAST to numeric keeps a scale the reference does not state"
             | TimestampType _ -> Some "PostgreSQL's CAST parses a string by the session's DateStyle"
@@ -470,6 +483,8 @@ module PostgreSql =
         | Sum ->
             match ty with
             | IntType -> "CAST(sum(" + arg + ") AS bigint)"
+            // The provider refuses a sum over a 64-bit integer (D46); spelled for totality only.
+            | Int64Type
             | FloatType
             | DecimalType
             | BoolType
@@ -488,7 +503,8 @@ module PostgreSql =
             | DecimalType
             | StringType
             | DateType
-            | TimestampType _ -> (if fn = Min then "min(" else "max(") + arg + ")"
+            | TimestampType _
+            | Int64Type -> (if fn = Min then "min(" else "max(") + arg + ")"
         | Median
         | StdDev
         | First
@@ -638,6 +654,7 @@ module PostgreSql =
         match c with
         | Null -> Ok(box DBNull.Value)
         | Int i -> Ok(box i)
+        | Int64 v -> Ok(box v)
         | Float f when Double.IsNaN f || Double.IsInfinity f ->
             Error(
                 sprintf
@@ -696,6 +713,8 @@ module PostgreSql =
                     Error(OverflowError("sum overflowed int32: " + string i))
                 else
                     Ok(Int(int i))
+            // A 64-bit integer column, its minimum and its maximum read as a bigint (D46).
+            | Int64Type, (:? int64 as i) -> Ok(Int64 i)
             | FloatType, (:? float as f) -> Ok(Float f)
             | FloatType, (:? float32 as f) -> Ok(Float(float f))
             | BoolType, (:? bool as b) -> Ok(Bool b)

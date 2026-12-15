@@ -43,7 +43,8 @@ module DuckDb =
         | BoolType
         | StringType
         | DateType
-        | DecimalType -> None
+        | DecimalType
+        | Int64Type -> None
 
     /// The engine type a column of this type is held in, and a parameter of it is declared as. The
     /// exact decimal is `DECIMAL(38, 10)`: thirty-eight digits, ten of them after the point (bare
@@ -62,13 +63,15 @@ module DuckDb =
         | TimestampType TimeUnit.Microseconds
         | TimestampType TimeUnit.Nanoseconds -> "TIMESTAMP"
         | DecimalType -> "DECIMAL(38, 10)"
+        | Int64Type -> "BIGINT"
 
     let private modifiers = Regex(@"\([^)]*\)")
 
     /// The other direction: the column type an engine type name reads as, ignoring its length and
-    /// scale, or `None` for a type the columnar model has no column for (`BIGINT`/`HUGEINT`, which
-    /// outgrow int32; `TIMESTAMPTZ` / `TIMESTAMP WITH TIME ZONE`, which carries an offset; `BLOB`,
-    /// `UUID`, nested types and the rest).
+    /// scale, or `None` for a type the columnar model has no column for (`HUGEINT`, which outgrows
+    /// 64 bits; the unsigned integers; `TIMESTAMPTZ` / `TIMESTAMP WITH TIME ZONE`, which carries an
+    /// offset; `BLOB`, `UUID`, nested types and the rest). `BIGINT` is the 64-bit integer
+    /// (DECISIONS.md D46).
     let columnType (engineType: string) : ColumnType option =
         let t = engineType.Trim().ToLowerInvariant()
 
@@ -86,6 +89,9 @@ module DuckDb =
         | "short"
         | "tinyint"
         | "int1" -> Some IntType
+        | "bigint"
+        | "int8"
+        | "long" -> Some Int64Type
         | "double"
         | "float8"
         | "real"
@@ -121,7 +127,8 @@ module DuckDb =
         | BoolType
         | DateType
         | TimestampType _
-        | DecimalType -> value
+        | DecimalType
+        | Int64Type -> value
 
     let private call (name: string) (args: string list) =
         name + "(" + String.concat ", " args + ")"
@@ -145,6 +152,10 @@ module DuckDb =
             Some "DuckDB orders strings by code point, where the reference orders them by UTF-16 code unit"
         else
             match fn, reads with
+            // A window reading a 64-bit integer (DECISIONS.md D46): the reference's running total over
+            // one is exact and refuses past 64 bits in its own words, row by row; none is measured.
+            | (Lag | Lead | CumulSum | RollingSum | CumulMax | CumulMin | RollingMean), Some Int64Type ->
+                Some "not measured: no fixture shows a window reading a 64-bit integer agree with the reference"
             | (RowNumber | Rank | DenseRank | CompetitionRank | Lag | Lead), _ -> None
             | (CumulSum | RollingSum), Some DecimalType -> None
             | (CumulSum | RollingSum), _ ->
@@ -249,7 +260,9 @@ module DuckDb =
             + ExactRounding.power decimalScale
             + " AS HUGEINT) ELSE error('an operand of an exact rounding carries more than ten places') END)",
             decimalScale
+        // A 64-bit integer never reaches a rounding: the provider admits an int or a decimal operand.
         | IntType
+        | Int64Type
         | FloatType
         | BoolType
         | StringType
@@ -387,18 +400,21 @@ module DuckDb =
             | BoolType
             | StringType
             | DateType
-            | DecimalType -> None
+            | DecimalType
+            | Int64Type -> None
             | TimestampType _ -> typeRefusal ty
         // The provider asks only about the conversions its declared subset admits (int -> float,
-        // int -> bool, bool -> int, DECISIONS.md D15.2, and an instant to its day, D42); each means in
-        // DuckDB what it means in the reference: a timestamp without a zone cast to a date is its
-        // calendar day. Every other target is refused by name.
+        // int -> bool, bool -> int, DECISIONS.md D15.2, an instant to its day, D42, and an int to a
+        // 64-bit integer, D46); each means in DuckDB what it means in the reference: a timestamp without
+        // a zone cast to a date is its calendar day, and an int cast to BIGINT is the same integer. Every
+        // other target is refused by name.
         | Construct.Cast ty ->
             match ty with
             | IntType
             | FloatType
             | BoolType
-            | DateType -> None
+            | DateType
+            | Int64Type -> None
             | StringType -> Some "DuckDB's CAST to VARCHAR formats a float and a boolean by its own rules"
             | DecimalType -> Some "DuckDB's CAST to DECIMAL takes the declared scale, DECIMAL(38, 10)"
             | TimestampType _ -> Some "DuckDB's CAST to a timestamp parses strings and formats by its own rules"
@@ -511,6 +527,8 @@ module DuckDb =
         | Sum ->
             match ty with
             | IntType -> "CAST(sum(" + arg + ") AS BIGINT)"
+            // The provider refuses a sum over a 64-bit integer (D46); spelled for totality only.
+            | Int64Type
             | FloatType
             | DecimalType
             | BoolType
@@ -528,7 +546,8 @@ module DuckDb =
             | DecimalType
             | StringType
             | DateType
-            | TimestampType _ -> (if fn = Min then "min(" else "max(") + arg + ")"
+            | TimestampType _
+            | Int64Type -> (if fn = Min then "min(" else "max(") + arg + ")"
         | Median
         | StdDev
         | First
@@ -677,6 +696,7 @@ module DuckDb =
         match c with
         | Null -> Ok(box DBNull.Value)
         | Int i -> Ok(box i)
+        | Int64 v -> Ok(box v)
         | Float f when Double.IsNaN f || Double.IsInfinity f ->
             Error(
                 sprintf
@@ -741,6 +761,8 @@ module DuckDb =
                     Error(OverflowError("sum overflowed int32: " + i.ToString(CultureInfo.InvariantCulture)))
                 else
                     Ok(Int(int i))
+            // A 64-bit integer column, its minimum and its maximum read as BIGINT (D46).
+            | Int64Type, (:? int64 as i) -> Ok(Int64 i)
             | FloatType, (:? float as f) -> Ok(Float f)
             | FloatType, (:? float32 as f) -> Ok(Float(float f))
             | BoolType, (:? bool as b) -> Ok(Bool b)

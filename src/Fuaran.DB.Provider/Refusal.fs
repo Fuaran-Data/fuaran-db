@@ -74,6 +74,12 @@ type Refusal =
     /// equality that is not the reference's. A float, whatever the dialect, or a column whose type the
     /// dialect refuses to compare for a distinct (`Construct.Distinct`). `reason` says which.
     | DistinctNotLowered of step: int * column: string * reason: string
+    /// A node over a 64-bit integer the provider does not lower, whatever the dialect (DECISIONS.md D46):
+    /// the reference computes it by a rule no engine is shown to keep (an exact answer refused past 64 bits
+    /// in its own words, a refusal where an engine answers, a sum whose refusal turns on row order, a value
+    /// read at its nearest float), or no fixture shows an engine agree. `form` names the node: an
+    /// operator, a function or an aggregate. `reason` says why.
+    | Int64NotLowered of step: int * form: string * reason: string
 
 /// Reading a refusal.
 [<RequireQualifiedAccess>]
@@ -104,6 +110,7 @@ module Refusal =
         | Refusal.Untyped _ -> "untyped"
         | Refusal.WindowNotLowered _ -> "windowNotLowered"
         | Refusal.DistinctNotLowered _ -> "distinctNotLowered"
+        | Refusal.Int64NotLowered _ -> "int64NotLowered"
 
     /// Every tag, in declaration order.
     let allTags =
@@ -128,7 +135,8 @@ module Refusal =
           "mayRefuse"
           "untyped"
           "windowNotLowered"
-          "distinctNotLowered" ]
+          "distinctNotLowered"
+          "int64NotLowered" ]
 
     /// The step the refusal names; 0 for a refusal of the source.
     let step (r: Refusal) : int =
@@ -154,7 +162,8 @@ module Refusal =
         | Refusal.MayRefuse(s, _)
         | Refusal.Untyped(s, _)
         | Refusal.WindowNotLowered(s, _, _)
-        | Refusal.DistinctNotLowered(s, _, _) -> s
+        | Refusal.DistinctNotLowered(s, _, _)
+        | Refusal.Int64NotLowered(s, _, _) -> s
 
     /// A window function as the pipeline's wire names it (DECISIONS.md D39).
     let windowName (fn: WindowFn) : string =
@@ -297,6 +306,12 @@ module Refusal =
                 s
                 column
                 reason
+        | Refusal.Int64NotLowered(s, form, reason) ->
+            sprintf
+                "step %d reaches %s over a 64-bit integer, which the provider does not lower (%s); it runs locally"
+                s
+                form
+                reason
 
     /// Structured, machine-actionable remedy payload for a lowering refusal.
     let remedy (r: Refusal) : RefusalRemedy =
@@ -398,6 +413,14 @@ module Refusal =
                 sprintf
                     "evaluate the distinct on the in-memory side of the fold boundary (column '%s': %s)"
                     column
+                    reason }
+        | Refusal.Int64NotLowered(_, form, reason) ->
+            { Code = c
+              Action = RemedyAction.EvaluateInMemory(form + " over a 64-bit integer")
+              Summary =
+                sprintf
+                    "evaluate %s over the 64-bit integer on the in-memory side of the fold boundary (%s)"
+                    form
                     reason }
 
 /// Why an admitted append lowers to no statement (DECISIONS.md D34). A write has no fold boundary — no

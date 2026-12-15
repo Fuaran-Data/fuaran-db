@@ -77,9 +77,10 @@ module Fixtures =
     /// The seed's row ceiling, and the bound every fixture that does not end in a page ends with.
     let ceiling = 100
 
-    /// The seed schema: eight tables whose physical identifiers differ from their model names, one
-    /// column of every type the columnar model has, one physical identifier carrying a closing
-    /// bracket, one declared relation, one declared key, and a limit that admits every fixture.
+    /// The seed schema: ten tables whose physical identifiers differ from their model names, a column
+    /// of every type the columnar model has (in `orders`, and the 64-bit integer in `wide`), one
+    /// physical identifier carrying a closing bracket, two declared relations, two declared keys, and
+    /// a limit that admits every fixture.
     let model: ModelNode =
         { Id = "m:conformance"
           Kind =
@@ -170,7 +171,31 @@ module Fixtures =
                         [ column "c:k:id" "id" "CAL_ID" IntType
                           column "c:k:day" "day" "CAL_DAY" DateType
                           column "c:k:at" "at" "CAL_AT" (TimestampType TimeUnit.Seconds)
-                          column "c:k:at_ms" "at_ms" "CAL_AT_MS" (TimestampType TimeUnit.Milliseconds) ] ] }
+                          column "c:k:at_ms" "at_ms" "CAL_AT_MS" (TimestampType TimeUnit.Milliseconds) ]
+                    // The 64-bit integers' tables (DECISIONS.md D46): values past the 32-bit range and
+                    // past 2^53, of both signs, the two extremes and a null, an int column holding a
+                    // value one of them holds too, and a keyed table a declared relation reaches.
+                    table
+                        "t:wide"
+                        "wide"
+                        "CK_WIDE"
+                        [ column "c:i:id" "id" "WI_ID" IntType
+                          column "c:i:big" "big" "WI_BIG" Int64Type
+                          column "c:i:grp" "grp" "WI_GROUP" IntType
+                          column "c:i:ref" "ref" "WI_REF" Int64Type
+                          column "c:i:small" "small" "WI_SMALL" IntType
+                          column "c:i:amt" "amt" "WI_AMOUNT" DecimalType
+                          column "c:i:w" "w" "WI_WEIGHT" FloatType ]
+                    keyed
+                        "anchors"
+                        [ "c:a:key" ]
+                        (table
+                            "t:anchors"
+                            "anchors"
+                            "CK_ANCHOR"
+                            [ column "c:a:key" "key" "AN_KEY" Int64Type
+                              column "c:a:label" "label" "AN_LABEL" StringType
+                              column "c:a:n" "n" "AN_N" IntType ]) ] }
               { Id = "j:order-customer"
                 Kind =
                   NodeKind.Join
@@ -178,6 +203,15 @@ module Fixtures =
                         Left = "t:orders"
                         Right = "t:customers"
                         On = [ "c:o:cust", "c:c:id" ] }
+                Children = [] }
+              // A relation on two 64-bit integer keys (DECISIONS.md D46).
+              { Id = "j:wide-anchor"
+                Kind =
+                  NodeKind.Join
+                      { Name = "wide-anchor"
+                        Left = "t:wide"
+                        Right = "t:anchors"
+                        On = [ "c:i:ref", "c:a:key" ] }
                 Children = [] }
               { Id = "l:conformance"
                 Kind =
@@ -484,6 +518,74 @@ module Fixtures =
                     Timestamp "2000-12-31T12:00:00.25Z" ]
                   [ Int 9; Date "1900-03-01"; Timestamp "1899-12-31T12:00:00Z"; Null ] ]
 
+        // The 64-bit integers' rows (DECISIONS.md D46). Group 1 holds the largest value, then 1, then the
+        // smallest: its running total leaves 64 bits at the second row though the whole total is 0. The
+        // values past 2^53 are an odd one no double holds and its negative, and 2^53 itself; 2^31 and
+        // -(2^31 + 1) sit just past the 32-bit range. `small` holds 7 where `big` holds 7 too, and
+        // `anchors` holds the key 7, which no int key of the same value matches.
+        let wide =
+            let max = System.Int64.MaxValue
+            let min = System.Int64.MinValue
+
+            tableOf
+                [ "id", IntType
+                  "big", Int64Type
+                  "grp", IntType
+                  "ref", Int64Type
+                  "small", IntType
+                  "amt", DecimalType
+                  "w", FloatType ]
+                [ [ Int 1; Int64 max; Int 1; Int64 4294967296L; Int 3; dec "1.5"; Float 0.5 ]
+                  [ Int 2; Int64 1L; Int 1; Null; Int 7; dec "-2"; Float 1.5 ]
+                  [ Int 3; Int64 min; Int 1; Int64 -4294967296L; Null; dec "0"; Null ]
+                  [ Int 4
+                    Int64 9007199254740993L
+                    Int 2
+                    Int64 4294967296L
+                    Int 5
+                    dec "9007199254740992.5"
+                    Float 2.5 ]
+                  [ Int 5; Int64 -9007199254740993L; Int 2; Int64 7L; Int 7; Null; Float -1.0 ]
+                  [ Int 6
+                    Int64 2147483648L
+                    Int 3
+                    Int64 7L
+                    Int 2147483647
+                    dec "2147483647.5"
+                    Float 0.0 ]
+                  [ Int 7
+                    Int64 -2147483649L
+                    Int 3
+                    Int64 5000000000L
+                    Int -2147483648
+                    dec "-3"
+                    Float 4.0 ]
+                  [ Int 8; Int64 5L; Int 3; Int64 -4294967296L; Int 1; dec "5"; Float 5.0 ]
+                  [ Int 9; Null; Int 4; Null; Int 7; dec "1"; Float 1.0 ]
+                  [ Int 10
+                    Int64 9007199254740992L
+                    Int 4
+                    Int64 4294967296L
+                    Int 7
+                    dec "-1"
+                    Float 3.0 ]
+                  [ Int 11
+                    Int64 7L
+                    Int 5
+                    Int64 9223372036854775807L
+                    Int 7
+                    dec "7"
+                    Float 7.0 ] ]
+
+        let anchors =
+            tableOf
+                [ "key", Int64Type; "label", StringType; "n", IntType ]
+                [ [ Int64 4294967296L; Str "four-g"; Int 1 ]
+                  [ Int64 -4294967296L; Str "minus-four-g"; Int 2 ]
+                  [ Int64 7L; Str "seven"; Int 3 ]
+                  [ Int64 System.Int64.MaxValue; Str "largest"; Int 4 ]
+                  [ Int64 System.Int64.MinValue; Str "smallest"; Int 5 ] ]
+
         Map.ofList
             [ "orders", orders
               "customers", customers
@@ -492,7 +594,9 @@ module Fixtures =
               "words", words
               "series", series
               "ratios", ratios
-              "calendar", calendar ]
+              "calendar", calendar
+              "wide", wide
+              "anchors", anchors ]
 
     /// The seed as an executor reads it: keyed and named by physical identifier.
     let physical: Map<string, Table> = PlacementLaws.physicalTables model tables
@@ -1464,6 +1568,118 @@ module Fixtures =
               "orders"
               [ Distinct ] ]
 
+    /// The 64-bit integer (DECISIONS.md D46): a read, comparisons, a page, a grouping key, a distinct,
+    /// the extremes and the counts, a join on two 64-bit keys, and every construct the provider keeps
+    /// local over one, each refused by name: a sum (its running total is the reference's own), a mean,
+    /// arithmetic, a comparison with a float and a window reading one. A join of an int key with a 64-bit
+    /// one is refused before it reaches a dialect (ProviderTests pins it).
+    let int64s: Fixture list =
+        let wide (id: string) (description: string) (steps: Transform list) = fixture id description "wide" steps
+        let big (v: int64) = Lit(Int64 v)
+
+        [ wide
+              "int64-read"
+              "every 64-bit integer read back exactly: past 2^53, both signs, both extremes and a null"
+              [ Project [ "id", "id"; "big", "big"; "ref", "ref" ] ]
+          wide "int64-filter-int" "a 64-bit integer compared with an int literal" [ Filter(gt (Col "big") (int 5)) ]
+          wide
+              "int64-filter-value"
+              "a 64-bit integer equal to a bound 64-bit value that no double holds"
+              [ Filter(eq (Col "big") (big 9007199254740993L)) ]
+          wide
+              "int64-filter-int-column"
+              "a 64-bit integer compared with an int column: equal values compare equal"
+              [ Filter(Binary(Le, Col "big", Col "small")) ]
+          wide
+              "int64-filter-decimal"
+              "a 64-bit integer compared with a decimal column and a decimal value, exactly"
+              [ Filter(Binary(Lt, Col "big", Col "amt"))
+                Filter(ge (Col "big") (Lit(Decimal "-2147483648.5"))) ]
+          wide
+              "int64-filter-float-local"
+              "a 64-bit integer compared with a float: refused by the reference, so never lowered"
+              [ Filter(gt (Col "big") (Col "w")) ]
+          wide "int64-null-test" "the rows whose 64-bit integer is null" [ Filter(IsNull(Col "big")) ]
+          { (ordered
+                "int64-page-asc"
+                "a page by a 64-bit integer ascending: the smallest first, the null last"
+                [ Sort [ Slot.Lit "big", Asc ]; Limit(Slot.Lit 11, Slot.Lit 0) ]) with
+              Source = "wide" }
+          { (ordered
+                "int64-page-desc"
+                "a page by a 64-bit integer descending, skipping one row: the null still last"
+                [ Sort [ Slot.Lit "big", Desc ]; Limit(Slot.Lit 4, Slot.Lit 1) ]) with
+              Source = "wide" }
+          wide
+              "int64-group-key"
+              "a 64-bit integer as a grouping key: equal values are one group, the null one more"
+              [ GroupBy([ "ref" ], [ agg "n" Count "id" ]) ]
+          wide
+              "int64-extremes-and-counts"
+              "the minimum, the maximum and the counts of a 64-bit integer per group: the counts are ints"
+              [ GroupBy(
+                    [ "grp" ],
+                    [ agg "lo" Min "big"
+                      agg "hi" Max "big"
+                      agg "n" Count "big"
+                      agg "kinds" CountDistinct "big" ]
+                ) ]
+          wide
+              "int64-distinct"
+              "the 64-bit integer keys, each once: a null is one value"
+              [ Project [ "ref", "ref" ]; Distinct ]
+          wide
+              "int64-join"
+              "a join on two 64-bit integer keys, past the 32-bit range and of both signs"
+              [ Join(Ref "anchors", [ "ref", "key" ], Inner) ]
+          wide
+              "int64-cast-int"
+              "an int cast to a 64-bit integer, its two extremes included"
+              [ Derive("widened", Cast(Int64Type, Col "small"))
+                Project [ "id", "id"; "widened", "widened" ] ]
+          wide
+              "int64-sum-local"
+              "a sum of a 64-bit integer per group whose running totals stay inside 64 bits: kept local"
+              [ Filter(ge (Col "grp") (int 2))
+                GroupBy([ "grp" ], [ agg "total" Sum "big" ]) ]
+          wide
+              "int64-sum-running-total-local"
+              "a group whose running total leaves 64 bits at its second row though its whole total is 0: refused"
+              [ GroupBy([ "grp" ], [ agg "total" Sum "big" ]) ]
+          wide
+              "int64-sum-overflow-local"
+              "a sum past 64 bits is refused, with its exact total, as the reference refuses it"
+              [ Filter(gt (Col "big") (int 0)); GroupBy([], [ agg "total" Sum "big" ]) ]
+          wide
+              "int64-mean-local"
+              "a mean of 64-bit integers past 2^53, each read at its nearest double: kept local"
+              [ Filter(ge (Col "grp") (int 2)); GroupBy([ "grp" ], [ agg "avg" Mean "big" ]) ]
+          wide
+              "int64-arithmetic-local"
+              "a 64-bit integer plus an int: exact in the reference and refused past 64 bits, so kept local"
+              [ Filter(ge (Col "grp") (int 2))
+                Derive("next", Binary(Add, Col "big", int 1)) ]
+          fixture
+              "int64-window-local"
+              "the previous 64-bit key in key order: an engine dialect lowers no window reading one"
+              "anchors"
+              [ Window
+                    { PartitionBy = []
+                      OrderBy = [ "key", Asc ]
+                      Fn = Lag
+                      Of = "key"
+                      As = "prev" } ]
+          fixture
+              "int64-window-order-key"
+              "a row number ordered by a 64-bit key, the extremes first and last"
+              "anchors"
+              [ Window
+                    { PartitionBy = []
+                      OrderBy = [ "key", Asc ]
+                      Fn = RowNumber
+                      Of = "key"
+                      As = "rn" } ] ]
+
     /// Every fixture of the kit.
     let all: Fixture list =
         subset
@@ -1478,6 +1694,7 @@ module Fixtures =
         @ quotients
         @ calendar
         @ distincts
+        @ int64s
 
     // ---- reads above a row cap (DECISIONS.md D36) ----
 

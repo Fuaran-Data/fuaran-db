@@ -7,5 +7,7 @@
   {"as":"session-op","code":"DB-WIRE-UNKNOWN-FIELD","input":"{\"$type\":\"refused\",\"code\":\"c\",\"principal\":\"p\",\"request\":\"q\",\"rows\":1}","name":"unknown-field"},
   {"as":"session-op","code":"DB-WIRE-MISSING-FIELD","input":"{\"$type\":\"refused\",\"principal\":\"p\",\"request\":\"q\"}","name":"missing-field"},
   {"as":"session-op","code":"DB-WIRE-WRONG-SHAPE","input":"{\"$type\":\"valuesRecorded\",\"request\":\"q\",\"values\":[{\"name\":\"@p0\",\"value\":{\"$type\":\"float\",\"v\":\"1.50\"}}]}","name":"float-not-canonical"},
-  {"as":"session-op","code":"DB-WIRE-WRONG-SHAPE","input":"{\"$type\":\"fingerprinted\",\"at\":\"t\",\"kind\":\"exact\",\"method\":{\"$type\":\"fileStat\",\"contentHash\":false},\"reading\":{\"$type\":\"file\",\"modifiedUtcTicks\":\"007\",\"size\":\"1\"},\"request\":\"q\",\"source\":\"s\",\"withheld\":[]}","name":"int64-not-canonical"}
+  {"as":"session-op","code":"DB-WIRE-WRONG-SHAPE","input":"{\"$type\":\"fingerprinted\",\"at\":\"t\",\"kind\":\"exact\",\"method\":{\"$type\":\"fileStat\",\"contentHash\":false},\"reading\":{\"$type\":\"file\",\"modifiedUtcTicks\":\"007\",\"size\":\"1\"},\"request\":\"q\",\"source\":\"s\",\"withheld\":[]}","name":"int64-not-canonical"},
+  {"as":"session-op","code":"DB-WIRE-WRONG-SHAPE","input":"{\"$type\":\"valuesRecorded\",\"request\":\"q\",\"values\":[{\"name\":\"@p0\",\"value\":{\"$type\":\"int64\",\"v\":\"+7\"}}]}","name":"int64-cell-signed"},
+  {"as":"session-op","code":"DB-WIRE-WRONG-SHAPE","input":"{\"$type\":\"valuesRecorded\",\"request\":\"q\",\"values\":[{\"name\":\"@p0\",\"value\":{\"$type\":\"int64\",\"v\":\"9223372036854775808\"}}]}","name":"int64-cell-past-range"}
 ]

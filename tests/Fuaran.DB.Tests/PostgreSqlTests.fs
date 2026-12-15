@@ -101,6 +101,7 @@ let private dbType (t: ColumnType) : NpgsqlDbType =
     | DateType -> NpgsqlDbType.Date
     | TimestampType _ -> NpgsqlDbType.Timestamp
     | DecimalType -> NpgsqlDbType.Numeric
+    | Int64Type -> NpgsqlDbType.Bigint
 
 /// A positional parameter: `$n` is the n-th parameter added.
 let private addParameter (cmd: NpgsqlCommand) (ty: ColumnType) (value: Cell) =
@@ -633,7 +634,8 @@ let tests =
                     (TimestampType TimeUnit.Seconds)
                     (TimestampType TimeUnit.Milliseconds)
                     (TimestampType TimeUnit.Microseconds)
-                    DecimalType ] do
+                    DecimalType
+                    Int64Type ] do
                   Expect.equal (PostgreSql.columnType (PostgreSql.mapType t)) (Some t) (ColumnType.tag t)
 
               Expect.equal (PostgreSql.columnType "character varying(20)") (Some StringType) "varchar"
@@ -644,7 +646,8 @@ let tests =
                   (Some(TimestampType TimeUnit.Milliseconds))
                   "timestamp"
 
-              Expect.equal (PostgreSql.columnType "bigint") None "bigint has no column"
+              Expect.equal (PostgreSql.columnType "bigint") (Some Int64Type) "bigint is the 64-bit integer (D46)"
+              Expect.equal (PostgreSql.columnType "int8") (Some Int64Type) "int8 is its alias"
               Expect.equal (PostgreSql.columnType "timestamp with time zone") None "an offset"
               Expect.equal (PostgreSql.columnType "timestamptz") None "an offset, abbreviated"
               Expect.equal (PostgreSql.columnType "character(3)") None "padded"
@@ -665,6 +668,11 @@ let tests =
                   (PostgreSql.decodeCell IntType (box 2500000005L))
                   (Error(OverflowError "sum overflowed int32: 2500000005"))
                   "past int32, the reference's refusal"
+
+              Expect.equal
+                  (PostgreSql.decodeCell Int64Type (box 9007199254740993L))
+                  (Ok(Int64 9007199254740993L))
+                  "a bigint past 2^53 reads whole, never narrowed"
 
               Expect.equal (PostgreSql.decodeCell DecimalType (box 12.5000m)) (Ok(Decimal "12.5")) "canonical"
               Expect.equal (PostgreSql.decodeCell DateType (box (DateOnly(2026, 6, 2)))) (Ok(Date "2026-06-02")) "date"

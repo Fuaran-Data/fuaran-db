@@ -175,16 +175,19 @@ module Probe =
         | Some _, None
         | None, _ -> None
 
-    /// A count an engine returned: an int, or an integral decimal for a count past an int's range
-    /// (read through the cell's canonical token, `m:` and the decimal's canonical text).
+    /// A count an engine returned: an int, a 64-bit integer (DECISIONS.md D46), or an integral decimal
+    /// for a count past an int's range (read through the cell's canonical token, `m:` and the decimal's
+    /// canonical text).
     let private rowCount (c: Cell) : int64 option =
         match c with
         | Int n when n >= 0 -> Some(int64 n)
+        | Int64 n when n >= 0L -> Some n
         | Decimal _ ->
             match Int64.TryParse((Cell.token c).Substring 2) with
             | true, n when n >= 0L -> Some n
             | _ -> None
         | Int _
+        | Int64 _
         | Null
         | Float _
         | Bool _
