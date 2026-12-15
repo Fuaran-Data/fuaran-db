@@ -17,8 +17,9 @@ ceiling, which asked the engine for the limit's rows alone (D36.1). Breaking in 
 1. **The mark.** The lowering marks the output column of an int `Sum` with its grouping's planned step (`Col.Pending`),
    and follows it through a projection that keeps it (renamed or not), a grouping keyed on it, a distinct, a left join
    to a table, and a window (whose output is marked too when it reads a marked column). The planner never removes a
-   grouping's aggregate and never moves a filter across a grouping: its projection pruning inserts a projection only
-   ahead of a step that drops columns, and it moves a filter only ahead of a sort or a derive. The reference as written
+   grouping's aggregate and never moves a filter across a grouping: it fuses a sort and a limit, moves a filter only
+   ahead of a sort or a derive, and inserts a projection after a column's last read. Such a projection can leave an
+   unread sum out, and the lowering then keeps it local as it keeps any projection that does. The reference as written
    (`PlacementLaws.reference`) is the authority; the planner laws hold the planned pipeline equal to it, refusals
    included, and the lowering walks the planned steps.
 2. **What lowers after an int sum, and why.** Over a relation carrying a marked column:
