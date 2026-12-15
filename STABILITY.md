@@ -1,7 +1,7 @@
 # Fuaran.DB — API stability
 
 **Status:** pre-release, on the `0.x` line. The package version is single-sourced from `<Version>` in
-`Directory.Build.props` (which `pack.ps1` reads). 0.1.0, 0.2.0, 0.3.0, 0.4.0, 0.5.0, 0.6.0, 0.6.1, 0.7.0, 0.8.0 and 0.9.0 are tagged and published on nuget.org, so each
+`Directory.Build.props` (which `pack.ps1` reads). 0.1.0, 0.2.0, 0.3.0, 0.4.0, 0.5.0, 0.6.0, 0.6.1, 0.7.0, 0.8.0, 0.9.0 and 0.10.0 are tagged and published on nuget.org, so each
 names one contract and is never repacked. A version headed DRAFT below, when there is one, is untagged and pinned by
 no public consumer: it is a **draft slot**, which an additive change rides and a change of a higher class
 advances.
@@ -101,10 +101,10 @@ public feed, names one contract and is never repacked: a change after that point
 
 ## Versions
 
-### 0.10.0 — DRAFT
+### 0.10.0
 
 Draft slot opened ahead of tagged `v0.9.0`, for an int sum past 32 bits refused whatever step follows it (Phase 111,
-DECISIONS.md D47).
+DECISIONS.md D47). Tagged `v0.10.0` and published on nuget.org.
 
 - **Breaking — `Refusal` gains `IntSumPending of step: int * column: string * grouping: int`, last, tag
   `intSumPending` (Phase 111, DECISIONS.md D47).** A step the provider keeps local because it could keep a row of
