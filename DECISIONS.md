@@ -914,7 +914,12 @@ Breaking in the `0.9.0` draft slot. D27.1 is amended in place.
    same answer as a trim does (as many rows as the reference answers, each one the whole read keeps before that
    limit) rather than the reference's bag, since that limit may keep any `n` rows; a lowered window ordering the
    statement's rows made the stricter reading fail on a correct answer. *Amended 2026-12-15 (D47):* the same holds
-   for a closing limit left after other steps with no sort among them, as an int sum's local suffix leaves one.
+   for a closing limit left after other steps with no sort among them, as an int sum's local suffix leaves one, and
+   holds only where no sort orders the rows that limit reads: none before it in the suffix, and no lowered page in the
+   statement's form (an ordering with keys, under the unordered cap and steps that keep each row in place). After a
+   lowered page (`Sort; Limit 10; Derive; Limit 3`) the rows arrive in the page's order and the limit keeps its first
+   rows, so any others are a wrong answer, and the law reads the reference's bag. A falsifier in `ProviderTests`
+   hands such a read the page's rows in another order and must see it broken.
 5. **On the record.** `StatementRecord.RowCap` records the cap (wire member `rowCap`, written only when present), so
    a `Returned` count above it records the cut; the rows recorded are the rows returned, the sentinel included. A
    refused run is `Failed` with `DB-ROW-CAP-REACHED` (`RunFailure.RowCapReached`). `Session.replay` reads the

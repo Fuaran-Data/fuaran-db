@@ -622,6 +622,17 @@ module PlacementLaws =
 
         x = y || (wide x && wide y)
 
+    /// Whether a statement's rows arrive in a lowered page's order: its form is an ordering with keys, under
+    /// nothing but the row ceiling's unordered cap and steps that keep each row where it is.
+    let rec private paged (form: Relation) : bool =
+        match form with
+        | Relation.Ordered(_, _ :: _, _, _) -> true
+        | Relation.Ordered(input, [], _, _)
+        | Relation.Where(input, _)
+        | Relation.Select(input, _)
+        | Relation.Derive(input, _) -> paged input
+        | _ -> false
+
     /// The law over one read (`c`, its tables whole), its lowering, how many rows its statement returned,
     /// and what `FoldSplit.answer` made of them: the read agrees with the reference over the whole table,
     /// is trimmed to the cap with every row one the whole read keeps, or is refused by name, and is
@@ -649,14 +660,18 @@ module PlacementLaws =
         | Ok a, Ok w when a.TrimmedAt.IsNone ->
             let sameSchema = a.Table.Schema = w.Schema
 
-            // A closing limit no sort ordered (the split's boundary, or a limit after steps the split left
-            // with no sort among them, D47) keeps whichever rows the engine returned first, so it may keep
+            // A closing limit no sort orders keeps whichever rows the engine returned first, so it may keep
             // any `n` of them (D36): the answer need only be as many rows as the reference's, each one the
-            // whole read keeps before that limit.
+            // whole read keeps before that limit. No sort orders it when none stands before it in the suffix
+            // and the statement's rows come from no lowered page: the split's own boundary at an unordered
+            // limit, or a limit after local steps over an int sum (D47). After a lowered page the rows
+            // arrive in the page's order and the limit keeps its first rows, so other rows are wrong.
             let unorderedKeeps () =
                 let unordered =
                     match lowered.Suffix |> List.tryFindIndex (fun t -> t.IsLimit) with
-                    | Some i -> not (lowered.Suffix |> List.take i |> List.exists (fun t -> t.IsSort))
+                    | Some i ->
+                        not (lowered.Suffix |> List.take i |> List.exists (fun t -> t.IsSort))
+                        && not (paged lowered.Statement.Form)
                     | None -> false
 
                 unordered

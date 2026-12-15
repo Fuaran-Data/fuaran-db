@@ -136,7 +136,10 @@ DECISIONS.md D47).
 - **Behavioural — two refusals of an int sum past 32 bits are the same refusal (Phase 111, DECISIONS.md D47).** New
   `PlacementLaws.sameRefusal` holds them so, whichever group each evaluator met first; `Kit.agrees`, the capped
   fixtures and `PlacementLaws.cutVerdict` use it. `cutVerdict` also takes a trim's reading when nothing was cut and
-  no sort orders the local suffix's closing limit, as it did for the boundary at that limit (D36.4).
+  no sort orders the rows the local suffix's closing limit reads: none before it in the suffix, and no lowered page in
+  the statement (D36.4). Before, it took that reading only for the boundary at that limit; that reading now also
+  requires no lowered page under it, so a read whose limit follows a lowered page must answer the reference's rows
+  (as a bag).
 - **Additive — `PlacementLaws.intSumLaws` (Phase 111, DECISIONS.md D47).** The int sum laws, capped and not, for any
   dialect and executor.
 - **Wire — additive (Phase 111).** The session record's statement gains the member `pendingSum`, `{"column","step"}`,

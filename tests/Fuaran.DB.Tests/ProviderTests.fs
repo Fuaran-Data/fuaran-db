@@ -4450,3 +4450,95 @@ let intSumTests =
                     Sum = Some { Column = "total"; Step = 2 } }
 
               Expect.stringContains (RowCapReached.describe cut) "the int sum 'total' of step 2" "the cut names the sum" ]
+
+/// The cut law's verdict on a read over the kit's seed, its statement run on the in-memory engine and its rows
+/// handed back through `arrange`: the falsifier below hands back the right rows in another order.
+let private cutVerdictOver (source: string) (pipeline: Transform list) (arrange: Cell list list -> Cell list list) =
+    match Policy.admitWith Fixtures.model Kit.subject [] (Ref source) pipeline with
+    | Error r -> failtestf "the policy refused it: %A" r
+    | Ok admitted ->
+        match FoldSplit.lower admitted ReferenceDialect.dialect Bindings.none with
+        | Error r -> failtestf "no statement: %A" r
+        | Ok lowered ->
+            let c: PlacementCase =
+                { Model = Fixtures.model
+                  Source = Ref source
+                  Pipeline = admitted.Pipeline
+                  Operands = []
+                  Bindings = Bindings.none
+                  Tables = Fixtures.tables }
+
+            let resolve (name: string) =
+                match Map.tryFind name Fixtures.tables with
+                | Some t -> Ok t
+                | None -> Error(UnresolvedSource name)
+
+            match ReferenceDialect.execute lowered.Statement Fixtures.physical with
+            | Error e -> failtestf "the engine refused: %A" e
+            | Ok rows ->
+                let rows = arrange rows
+
+                lowered,
+                PlacementLaws.cutVerdict
+                    c
+                    lowered
+                    (List.length rows)
+                    (FoldSplit.answer lowered resolve Bindings.none rows)
+
+[<Tests>]
+let cutOrderTests =
+    let verdictKind (v: PlacementLaws.CutVerdict) =
+        match v with
+        | PlacementLaws.CutVerdict.Agreed -> "agreed"
+        | PlacementLaws.CutVerdict.Trimmed -> "trimmed"
+        | PlacementLaws.CutVerdict.Refused _ -> "refused"
+        | PlacementLaws.CutVerdict.Broken _ -> "broken"
+
+    testList
+        "the cut law reads a closing limit's order (Phase 111 review)"
+        [ testCase "a limit after a lowered page keeps the page's first rows: other rows of the page are a wrong answer"
+          <| fun _ ->
+              // A page that lowers, then a step that stays local (the split's boundary follows the page), then a
+              // limit with no sort of its own: the rows reach it in the page's order, so it keeps the first two.
+              let verdicts =
+                  [ Derive("twice", Binary(Mul, Col "qty", Lit(Int 2)))
+                    Filter(Binary(Ge, Col "id", Lit(Int 0))) ]
+                  |> List.map (fun after ->
+                      let pipeline =
+                          [ Sort [ Slot.Lit "id", Desc ]
+                            Limit(Slot.Lit 5, Slot.Lit 0)
+                            after
+                            Limit(Slot.Lit 2, Slot.Lit 0) ]
+
+                      let lowered, inOrder = cutVerdictOver "orders" pipeline id
+                      let _, reversed = cutVerdictOver "orders" pipeline List.rev
+                      Expect.isNonEmpty lowered.Suffix (sprintf "%A: steps are left after the page" after)
+                      sprintf "%A" after, verdictKind inOrder, verdictKind reversed)
+
+              Expect.equal
+                  verdicts
+                  (verdicts |> List.map (fun (after, _, _) -> after, "agreed", "broken"))
+                  "the page's rows in its order agree, and in another order are broken"
+
+          testCase "an unsorted limit after local steps over an int sum may keep any rows (D47)"
+          <| fun _ ->
+              // The grouping's sums stay inside 32 bits (group 9 is filtered out first); the filter after the sum
+              // stays local, and the closing limit no sort orders may keep any two groups.
+              let pipeline =
+                  [ Filter(Binary(Ne, Col "g", Lit(Int 9)))
+                    GroupBy(
+                        [ "g" ],
+                        [ { Name = "total"
+                            Fn = Sum
+                            Of = "v"
+                            Weight = None } ]
+                    )
+                    Filter(Binary(Gt, Col "total", Lit(Int 0)))
+                    Limit(Slot.Lit 2, Slot.Lit 0) ]
+
+              let lowered, inOrder = cutVerdictOver "spans" pipeline id
+              let _, reversed = cutVerdictOver "spans" pipeline List.rev
+
+              Expect.isSome lowered.Statement.PendingSum "the statement carries the int sum"
+              Expect.equal (verdictKind inOrder) "agreed" "the groups in the engine's order"
+              Expect.equal (verdictKind reversed) "agreed" "the groups in another order" ]
