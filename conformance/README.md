@@ -14,6 +14,9 @@ version it was emitted by, and the suite fails when a file here is not what the 
   (`DECISIONS.md` D16) also carries `operands`: each a `name` the join names as its source, the `source` table
   it reads, and its `pipeline` with the bindings substituted. The operand means the reference's answer to that
   pipeline over that table, so a host resolves the join's source by evaluating it.
+- `fixtures/intsum-*.json` (`DECISIONS.md` D47) group a table in which one group's int sum passes 32 bits,
+  then run a step after the grouping: each expects the reference's refusal of that one sum, whatever the step,
+  and its `-control` filters the group out first and answers.
 
 - `appends/` is the one write (`DECISIONS.md` D34): `seed.json` is a ledger model and its tables, as above;
   `manifest.json` names every write fixture; and `fixtures/<id>.json` is one append: the writer and the
