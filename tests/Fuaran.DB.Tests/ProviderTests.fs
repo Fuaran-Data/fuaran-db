@@ -215,7 +215,11 @@ let private fingerprinted: ModelNode =
                                                   "t:ratios", "c:q:id"
                                                   "t:calendar", "c:k:id"
                                                   "t:wide", "c:i:id"
-                                                  "t:anchors", "c:a:n" ]
+                                                  "t:anchors", "c:a:n"
+                                                  "t:tallies", "c:t:id"
+                                                  "t:swings", "c:w2:id"
+                                                  "t:spans", "c:sp:id"
+                                                  "t:bands", "c:b:id" ]
                                         ) } }
                 | _ -> n) }
 
@@ -346,6 +350,16 @@ let tests =
 
                   census (sprintf "the quotient law (%s, reference engine)" dialect.Name) results
                   Expect.isEmpty (failed results) (dialect.Name + ": the quotient law holds")
+
+          testCase
+              "the int sum laws hold over the reference dialect and every shipped dialect's lowering, capped and not (D47)"
+          <| fun _ ->
+              for dialect in [ d; SqlServer.dialect; PostgreSql.dialect; DuckDb.dialect ] do
+                  let results =
+                      PlacementLaws.intSumLaws dialect ReferenceDialect.execute seed iterations
+
+                  census (sprintf "the int sum laws (%s, reference engine)" dialect.Name) results
+                  Expect.isEmpty (failed results) (dialect.Name + ": every int sum law holds")
 
           testCase "the quotient law goes red over an engine that rounds under another mode (its falsifier)"
           <| fun _ ->
@@ -4268,3 +4282,171 @@ let int64Tests =
               match (Refusal.remedy r).Action with
               | RemedyAction.EvaluateInMemory what -> Expect.equal what "Sum over a 64-bit integer" "evaluated locally"
               | other -> failtestf "%A" other ]
+
+// ---- an int sum past 32 bits (DECISIONS.md D47) ----
+
+/// A kit fixture admitted under the kit's model and lowered through `dialect`.
+let private loweredFixture (dialect: Dialect) (model: ModelNode) (f: Fixture) : Lowered =
+    match Policy.admitWith model Kit.subject f.Operands (Ref f.Source) f.Pipeline with
+    | Error r -> failtestf "%s: the policy refused it: %A" f.Id r
+    | Ok admitted ->
+        match FoldSplit.lower admitted dialect f.Bindings with
+        | Error r -> failtestf "%s: no statement: %A" f.Id r
+        | Ok l -> l
+
+[<Tests>]
+let intSumTests =
+    // Where each int sum fixture's split falls: at the step after the sum that could keep the group past
+    // 32 bits from the result, or at the closing limit, every step before it lowered.
+    let expected =
+        Map.ofList
+            [ "intsum-filter-sum", "intSumPending 2"
+              "intsum-filter-key", "intSumPending 2"
+              "intsum-page", "intSumPending 2"
+              "intsum-keyless-count", "intSumPending 2"
+              "intsum-project", "intSumPending 2"
+              "intsum-derive-project", "intSumPending 2"
+              "intsum-join-inner", "intSumPending 2"
+              "intsum-join-semi", "intSumPending 2"
+              "intsum-operand-inner", "operandNotLowered 1"
+              "intsum-operand-left", "operandNotLowered 1"
+              "intsum-operand-semi", "operandNotLowered 1"
+              "intsum-operand-anti", "operandNotLowered 1"
+              "intsum-min", "intSumPending 2"
+              "intsum-count", "intSumPending 2"
+              "intsum-max-negative", "intSumPending 2"
+              "intsum-sum-cancels", "intSumPending 2"
+              "intsum-regroup", "unorderedLimit 3"
+              "intsum-distinct", "unorderedLimit 4"
+              "intsum-window", "unorderedLimit 3"
+              "intsum-keyed", "unorderedLimit 2" ]
+
+    let shown (r: Refusal option) =
+        match r with
+        | Some r -> sprintf "%s %d" (Refusal.tag r) (Refusal.step r)
+        | None -> "none"
+
+    testList
+        "an int sum past 32 bits (D47)"
+        [ testCase "each step after an int sum lowers or runs locally as D47 decides, through every dialect"
+          <| fun _ ->
+              for dialect in shippedDialects do
+                  for f in Fixtures.intSums |> List.filter (fun f -> not (f.Id.EndsWith "-control")) do
+                      let l = loweredFixture dialect Fixtures.model f
+
+                      Expect.equal
+                          (shown l.Split.Boundary)
+                          expected[f.Id]
+                          (sprintf "%s through %s: where the split falls" f.Id dialect.Name)
+
+                      match l.Split.Boundary with
+                      | Some(Refusal.IntSumPending(_, column, grouping)) ->
+                          Expect.equal (column, grouping) ("total", 1) (f.Id + ": the sum and its grouping")
+                      | Some(Refusal.OperandNotLowered(_, operand, why)) ->
+                          Expect.equal operand "tally_sums" (f.Id + ": the operand")
+                          Expect.stringContains why "int sum 'total'" (f.Id + ": the sum")
+                      | _ -> ()
+
+          testCase "a control's split falls where its fixture's does: the mark is the sum's type, never its value"
+          <| fun _ ->
+              for dialect in shippedDialects do
+                  for f in Fixtures.intSums |> List.filter (fun f -> f.Id.EndsWith "-control") do
+                      let l = loweredFixture dialect Fixtures.model f
+                      let id = f.Id.Replace("-control", "")
+
+                      // The control filters first, and the planner may add a step of its own before the sum,
+                      // so its steps sit later; the rule that places its split is its fixture's.
+                      Expect.equal
+                          (l.Split.Boundary |> Option.map Refusal.tag)
+                          (Some((expected[id]).Split(' ')[0]))
+                          (sprintf "%s through %s" f.Id dialect.Name)
+
+          testCase "no statement of an int sum fixture carries request text, a 64-bit value or a value at all"
+          <| fun _ ->
+              for dialect in shippedDialects do
+                  for f in Fixtures.intSums do
+                      let l = loweredFixture dialect Fixtures.model f
+
+                      Expect.isNone
+                          (PlacementLaws.requestTextIn dialect Fixtures.model l.Statement)
+                          (sprintf "%s through %s: the request-text law" f.Id dialect.Name)
+
+          testCase
+              "the statement carries its int sum only where the split leaves steps over it, and asks for every group"
+          <| fun _ ->
+              for dialect in [ SqlServer.dialect; PostgreSql.dialect; DuckDb.dialect ] do
+                  let l =
+                      loweredFixture
+                          dialect
+                          Fixtures.model
+                          (Fixtures.intSums |> List.find (fun f -> f.Id = "intsum-keyed"))
+
+                  Expect.equal
+                      l.Statement.PendingSum
+                      (Some { Column = "total"; Step = 1 })
+                      (dialect.Name + ": the keyed sum reaches the result")
+
+                  // The closing limit no sort orders asks for its rows and the sentinel, not for its count.
+                  let limits =
+                      l.Statement.Parameters |> List.map _.Value |> List.filter (fun v -> v = Int 101)
+
+                  Expect.equal limits [ Int 101 ] (dialect.Name + ": the cap and its sentinel")
+
+                  let filtered =
+                      loweredFixture
+                          dialect
+                          Fixtures.model
+                          (Fixtures.intSums |> List.find (fun f -> f.Id = "intsum-filter-sum"))
+
+                  Expect.equal filtered.Statement.PendingSum (Some { Column = "total"; Step = 1 }) dialect.Name
+
+          testCase
+              "an int sum as the last step keeps its statement text, and a decimal or a float sum lowers what follows"
+          <| fun _ ->
+              let grouped (pipeline: Transform list) =
+                  { Fixtures.intSums.Head with
+                      Id = "sums"
+                      Source = "orders"
+                      Pipeline = pipeline
+                      Operands = [] }
+
+              for dialect in [ SqlServer.dialect; PostgreSql.dialect; DuckDb.dialect ] do
+                  // A decimal sum and a float sum leave nothing pending: the filter after them lowers.
+                  for over in [ "amount"; "price" ] do
+                      let l =
+                          loweredFixture
+                              dialect
+                              Fixtures.model
+                              (grouped
+                                  [ GroupBy(
+                                        [ "channel" ],
+                                        [ { Name = "s"
+                                            Fn = Sum
+                                            Of = over
+                                            Weight = None } ]
+                                    )
+                                    Filter(Not(IsNull(Col "s")))
+                                    Limit(Slot.Lit 100, Slot.Lit 0) ])
+
+                      Expect.equal (shown l.Split.Boundary) "unorderedLimit 3" (dialect.Name + ": a sum of " + over)
+                      Expect.isNone l.Statement.PendingSum (dialect.Name + ": nothing pending over " + over)
+
+          testCase "a pending sum refusal names the step, the sum and its grouping, and its remedy"
+          <| fun _ ->
+              let r = Refusal.IntSumPending(3, "total", 2)
+              Expect.equal (Refusal.tag r) "intSumPending" "the tag"
+              Expect.contains Refusal.allTags "intSumPending" "among every tag"
+              Expect.equal (Refusal.step r) 3 "the step"
+              Expect.stringContains (Refusal.describe r) "int sum 'total' (step 2)" "the sum and its grouping"
+
+              match (Refusal.remedy r).Action with
+              | RemedyAction.EvaluateInMemory what -> Expect.stringContains what "'total'" "evaluated locally"
+              | other -> failtestf "%A" other
+
+              let cut =
+                  { MaxRows = 3
+                    Step = 2
+                    Verb = "groupBy"
+                    Sum = Some { Column = "total"; Step = 2 } }
+
+              Expect.stringContains (RowCapReached.describe cut) "the int sum 'total' of step 2" "the cut names the sum" ]

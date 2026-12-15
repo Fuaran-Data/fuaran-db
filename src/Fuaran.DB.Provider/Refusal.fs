@@ -80,6 +80,13 @@ type Refusal =
     /// read at its nearest float), or no fixture shows an engine agree. `form` names the node: an
     /// operator, a function or an aggregate. `reason` says why.
     | Int64NotLowered of step: int * form: string * reason: string
+    /// A step over an int sum the statement totals in 64 bits, whose grouping is planned step `grouping`
+    /// (DECISIONS.md D47). The reference refuses an int sum past 32 bits whatever follows it; the
+    /// statement refuses it only where a cell of the sum is read, so a step that could keep a group's row
+    /// from the result (a filter, a page, a join that drops rows, a projection or a grouping that leaves the
+    /// sum out, a derive that reads or replaces it) runs locally, over every group's total. `column` is the
+    /// sum as the rows reaching the step name it.
+    | IntSumPending of step: int * column: string * grouping: int
 
 /// Reading a refusal.
 [<RequireQualifiedAccess>]
@@ -111,6 +118,7 @@ module Refusal =
         | Refusal.WindowNotLowered _ -> "windowNotLowered"
         | Refusal.DistinctNotLowered _ -> "distinctNotLowered"
         | Refusal.Int64NotLowered _ -> "int64NotLowered"
+        | Refusal.IntSumPending _ -> "intSumPending"
 
     /// Every tag, in declaration order.
     let allTags =
@@ -136,7 +144,8 @@ module Refusal =
           "untyped"
           "windowNotLowered"
           "distinctNotLowered"
-          "int64NotLowered" ]
+          "int64NotLowered"
+          "intSumPending" ]
 
     /// The step the refusal names; 0 for a refusal of the source.
     let step (r: Refusal) : int =
@@ -163,7 +172,8 @@ module Refusal =
         | Refusal.Untyped(s, _)
         | Refusal.WindowNotLowered(s, _, _)
         | Refusal.DistinctNotLowered(s, _, _)
-        | Refusal.Int64NotLowered(s, _, _) -> s
+        | Refusal.Int64NotLowered(s, _, _)
+        | Refusal.IntSumPending(s, _, _) -> s
 
     /// A window function as the pipeline's wire names it (DECISIONS.md D39).
     let windowName (fn: WindowFn) : string =
@@ -312,6 +322,12 @@ module Refusal =
                 s
                 form
                 reason
+        | Refusal.IntSumPending(s, column, grouping) ->
+            sprintf
+                "step %d could keep a row of the int sum '%s' (step %d) from the result, where a sum past 32 bits is refused when read; it runs locally, over every group's total"
+                s
+                column
+                grouping
 
     /// Structured, machine-actionable remedy payload for a lowering refusal.
     let remedy (r: Refusal) : RefusalRemedy =
@@ -422,6 +438,14 @@ module Refusal =
                     "evaluate %s over the 64-bit integer on the in-memory side of the fold boundary (%s)"
                     form
                     reason }
+        | Refusal.IntSumPending(_, column, grouping) ->
+            { Code = c
+              Action = RemedyAction.EvaluateInMemory(sprintf "the steps after the int sum '%s'" column)
+              Summary =
+                sprintf
+                    "evaluate the steps after the int sum '%s' (step %d) in memory, where a sum past 32 bits is refused as the reference refuses it, or sum a decimal column to keep them in the statement"
+                    column
+                    grouping }
 
 /// Why an admitted append lowers to no statement (DECISIONS.md D34). A write has no fold boundary — no
 /// evaluator finishes a write locally — so a refusal refuses the whole write, before any statement exists.
@@ -503,6 +527,9 @@ type RowCapReached =
         Step: int
         /// That step's verb, as the split's report names it.
         Verb: string
+        /// The int sum the statement carries, when one does (DECISIONS.md D47): a row left unread may hold it
+        /// past 32 bits, so the cut is refused whatever runs after the split, and `Step` is its grouping.
+        Sum: PendingSum option
     }
 
 /// Reading a row-cap refusal.
@@ -514,9 +541,18 @@ module RowCapReached =
 
     /// The refusal as one sentence, with its two remedies.
     let describe (r: RowCapReached) : string =
-        sprintf
-            "the statement returned more than the admitted %d rows, and step %d (%s) runs after the split and reads across rows, so its answer over the rows kept would be wrong; raise the declared row limit, or reduce the rows before step %d with steps that lower"
-            r.MaxRows
-            r.Step
-            r.Verb
-            r.Step
+        match r.Sum with
+        | Some sum ->
+            sprintf
+                "the statement returned more than the admitted %d rows, and it carries the int sum '%s' of step %d, which is refused past 32 bits only where it is read, so a row left unread could hide that refusal; raise the declared row limit, or reduce the groups at or before step %d"
+                r.MaxRows
+                sum.Column
+                sum.Step
+                sum.Step
+        | None ->
+            sprintf
+                "the statement returned more than the admitted %d rows, and step %d (%s) runs after the split and reads across rows, so its answer over the rows kept would be wrong; raise the declared row limit, or reduce the rows before step %d with steps that lower"
+                r.MaxRows
+                r.Step
+                r.Verb
+                r.Step

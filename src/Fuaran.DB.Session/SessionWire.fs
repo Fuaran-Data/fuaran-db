@@ -182,6 +182,12 @@ module SessionWire =
             @ optional "timeoutSeconds" (s.TimeoutSeconds |> Option.map JInt)
             @ optional "captureKey" (s.CaptureKey |> Option.map JStr)
             @ optional "rowCap" (s.RowCap |> Option.map JInt)
+            // Written only when present (DECISIONS.md D47), so every existing record keeps its bytes.
+            @ optional
+                "pendingSum"
+                (s.PendingSum
+                 |> Option.map (fun (p: Fuaran.DB.Provider.PendingSum) ->
+                     JObj [ "column", JStr p.Column; "step", JInt p.Step ]))
         )
 
     let private partTag (p: WithheldPart) =
@@ -737,7 +743,8 @@ module SessionWire =
                       "columns"
                       "timeoutSeconds"
                       "captureKey"
-                      "rowCap" ]
+                      "rowCap"
+                      "pendingSum" ]
                     fs
 
             let! hash = str path "hash" fs
@@ -748,6 +755,20 @@ module SessionWire =
             let! key = optStr path "captureKey" fs
             let! rowCap = optInt path "rowCap" fs
 
+            let! pending =
+                match optField "pendingSum" fs with
+                | None -> Ok None
+                | Some v ->
+                    let at = path + ".pendingSum"
+
+                    result {
+                        let! ps = fieldsOf at v
+                        do! only at [ "column"; "step" ] ps
+                        let! column = str at "column" ps
+                        let! step = intField at "step" ps
+                        return Some({ Column = column; Step = step }: Fuaran.DB.Provider.PendingSum)
+                    }
+
             return
                 { Hash = hash
                   Text = text
@@ -755,7 +776,8 @@ module SessionWire =
                   Columns = columns
                   TimeoutSeconds = timeout
                   CaptureKey = key
-                  RowCap = rowCap }
+                  RowCap = rowCap
+                  PendingSum = pending }
         }
 
     let private operandOf (path: string) (v: JVal) : Result<OperandRecord, WireError> =

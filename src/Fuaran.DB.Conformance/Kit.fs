@@ -100,11 +100,11 @@ module Kit =
         | Ok c -> c
         | Error e -> invalidArg col.Name (ColumnCodec.errorString e)
 
-    /// Do two answers agree: the same refusal, or the same schema and the same rows — in order when
-    /// the fixture is ordered, as a bag otherwise.
+    /// Do two answers agree: the same refusal (`PlacementLaws.sameRefusal`), or the same schema and the same
+    /// rows — in order when the fixture is ordered, as a bag otherwise.
     let agrees (ordered: bool) (a: Result<Table, EvalError>) (b: Result<Table, EvalError>) : bool =
         match a, b with
-        | Error x, Error y -> x = y
+        | Error x, Error y -> PlacementLaws.sameRefusal x y
         | Ok x, Ok y ->
             x.Schema = y.Schema
             && (if ordered then
@@ -300,7 +300,11 @@ module Kit =
                 let verdict =
                     match execute lowered.Statement with
                     | Error(HostFailure.Failed detail) -> PlacementLaws.CutVerdict.Broken("the host failed: " + detail)
-                    | Error(HostFailure.Refused e) when PlacementLaws.reference c = Error e ->
+                    | Error(HostFailure.Refused e) when
+                        (match PlacementLaws.reference c with
+                         | Error w -> PlacementLaws.sameRefusal e w
+                         | Ok _ -> false)
+                        ->
                         PlacementLaws.CutVerdict.Agreed
                     | Error(HostFailure.Refused e) ->
                         PlacementLaws.CutVerdict.Broken(sprintf "the engine refused %A; the reference did not" e)

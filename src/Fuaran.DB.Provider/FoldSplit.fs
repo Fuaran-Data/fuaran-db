@@ -157,12 +157,15 @@ module FoldSplit =
     /// In both, a form that already ends in `Relation.Ordered` has its bound limit clamped to the
     /// statement's limit; any other form is wrapped in an unordered `Relation.Ordered(form, [], at,
     /// at + 1)`. When the sole remaining suffix step is a literal `Limit(n, offset)`, the wrap asks for
-    /// no more than `max 0 n + max 0 offset` rows. At `Int32.MaxValue` the sentinel cannot be asked for,
-    /// so the cap read is one less: a result of exactly `Int32.MaxValue` rows reads as cut.
+    /// no more than `max 0 n + max 0 offset` rows, unless the statement carries an int sum (`pending`,
+    /// DECISIONS.md D47): every group's row must then be read, so it asks for the sentinel. At
+    /// `Int32.MaxValue` the sentinel cannot be asked for, so the cap read is one less: a result of exactly
+    /// `Int32.MaxValue` rows reads as cut.
     let private enforceMaxRows
         (dialect: Dialect)
         (maxRows: int option)
         (suffix: Transform list)
+        (pending: PendingSum option)
         (built: Built)
         : Result<Built * int option, Refusal> =
         match maxRows with
@@ -196,7 +199,7 @@ module FoldSplit =
                 | None ->
                     let sqlCap =
                         match suffix with
-                        | [ Limit(Slot.Lit n, Slot.Lit offset) ] ->
+                        | [ Limit(Slot.Lit n, Slot.Lit offset) ] when Option.isNone pending ->
                             let need = int64 (max 0 n) + int64 (max 0 offset)
                             int (min (int64 asked) need)
                         | _ -> asked
@@ -256,7 +259,12 @@ module FoldSplit =
 
             let suffix = List.skip lowered report.Planned
 
-            enforceMaxRows dialect maxRows suffix built
+            let pending =
+                built.Columns
+                |> List.tryPick (fun c ->
+                    c.Pending |> Option.map (fun step -> { Column = c.Output.Name; Step = step }))
+
+            enforceMaxRows dialect maxRows suffix pending built
             |> Result.map (fun (capped, rowCap) ->
                 let form = capped.Relation
 
@@ -273,7 +281,8 @@ module FoldSplit =
                       Columns = Relation.outputs form
                       Form = form
                       TimeoutSeconds = timeoutSeconds
-                      RowCap = rowCap }
+                      RowCap = rowCap
+                      PendingSum = pending }
                   Suffix = suffix
                   Split =
                     { Plan = report
@@ -516,18 +525,20 @@ module FoldSplit =
     /// row by row up to a closing limit, or nothing is left. Whether the rows kept fill that limit is
     /// known only once the rows are read (`answer`).
     let acrossRows (lowered: Lowered) : (int * string) option =
-        match lowered.Statement.RowCap with
-        | Some cap when not (List.isEmpty lowered.Suffix) ->
+        match lowered.Statement.RowCap, lowered.Statement.PendingSum with
+        | Some _, Some sum when not (List.isEmpty lowered.Suffix) -> Some(sum.Step, "groupBy")
+        | Some cap, None when not (List.isEmpty lowered.Suffix) ->
             match overCut lowered.Split.Lowered lowered.Suffix cap with
             | Error across -> Some across
             | Ok _ -> None
         | _ -> None
 
-    /// `answer` over a split as recorded: the statement's `RowCap`, how many planned steps it carries, the
-    /// steps left, a reader of its rows that does not itself refuse a cut result, and a runner of steps
-    /// in the reference evaluator. What a replay from a record calls, where no `Lowered` exists.
+    /// `answer` over a split as recorded: the statement's `RowCap` and `PendingSum`, how many planned steps it
+    /// carries, the steps left, a reader of its rows that does not itself refuse a cut result, and a runner of
+    /// steps in the reference evaluator. What a replay from a record calls, where no `Lowered` exists.
     let answerWith
         (rowCap: int option)
+        (pending: PendingSum option)
         (lowered: int)
         (suffix: Transform list)
         (read: Cell list list -> Result<Table, ColumnError>)
@@ -544,12 +555,22 @@ module FoldSplit =
                     Unanswered.RowCapReached
                         { MaxRows = cap
                           Step = step
-                          Verb = verb }
+                          Verb = verb
+                          Sum = None }
                 )
 
-            match overCut lowered suffix cap with
-            | Error across -> refused across
-            | Ok(before, after, need, short) ->
+            match pending, overCut lowered suffix cap with
+            // A row left unread may hold the int sum past 32 bits (DECISIONS.md D47).
+            | Some sum, _ ->
+                Error(
+                    Unanswered.RowCapReached
+                        { MaxRows = cap
+                          Step = sum.Step
+                          Verb = "groupBy"
+                          Sum = Some sum }
+                )
+            | None, Error across -> refused across
+            | None, Ok(before, after, need, short) ->
                 read (List.truncate cap rows)
                 |> Result.mapError Unanswered.Unreadable
                 |> Result.bind (run before)
@@ -578,8 +599,10 @@ module FoldSplit =
     /// statement returned no more than its `RowCap`, this is `Statement.toTable` then `finish`. When it
     /// returned more, its rows were cut: the first `MaxRows` are kept, and the answer is given only when
     /// every step left works row by row up to a closing limit those rows fill (`TrimmedAt`); otherwise it
-    /// is `Unanswered.RowCapReached`, naming the cap and the first step that reads across rows. No answer
-    /// is read from more than `MaxRows` rows of a cut result, and none across one.
+    /// is `Unanswered.RowCapReached`, naming the cap and the first step that reads across rows. A cut result
+    /// carrying an int sum (`PendingSum`, DECISIONS.md D47) is refused whatever runs after the split, naming
+    /// the sum and its grouping. No answer is read from more than `MaxRows` rows of a cut result, and none
+    /// across one.
     let answer
         (lowered: Lowered)
         (resolve: string -> Result<Table, EvalError>)
@@ -590,6 +613,7 @@ module FoldSplit =
 
         answerWith
             statement.RowCap
+            statement.PendingSum
             lowered.Split.Lowered
             lowered.Suffix
             (Statement.toTable { statement with RowCap = None })

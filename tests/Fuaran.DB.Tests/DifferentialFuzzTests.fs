@@ -134,7 +134,8 @@ let private buildFuzzModel (floor: int) (withRowPolicies: bool) : ModelNode =
                       colNode "c:o.at_ms" "at_ms" "O_AT_MS" (TimestampType TimeUnit.Milliseconds) "public"
                       colNode "c:o.at_us" "at_us" "O_AT_US" (TimestampType TimeUnit.Microseconds) "public"
                       colNode "c:o.note" "note" "O_NOTE" StringType "public"
-                      colNode "c:o.big" "big" "O_BIG" Int64Type "public" ]
+                      colNode "c:o.big" "big" "O_BIG" Int64Type "public"
+                      colNode "c:o.units" "units" "O_UNITS" IntType "public" ]
                     ordersExtras
                 tableNode
                     "t:customers"
@@ -264,6 +265,16 @@ let private generateTables (rng0: Rng.T) : Map<string, Table> * Rng.T =
           Int64 0L
           Int64 7L ]
 
+    // An int whose sum over two or more rows passes 32 bits, of either sign (DECISIONS.md D47).
+    let unitValues =
+        [ Int 1500000000
+          Int 1000000000
+          Int 3
+          Int 1200000000
+          Null
+          Int -1500000000
+          Int -1200000000 ]
+
     let orderCount = if below 15 = 0 then 0 else 6 + below 4
     let allNullAmt = below 12 = 0
 
@@ -286,7 +297,8 @@ let private generateTables (rng0: Rng.T) : Map<string, Table> * Rng.T =
                 maybeNull 20 (fun () -> Str(pick paddedNotes))
                 // A 64-bit integer (DECISIONS.md D46): past 2^53, of both signs, both extremes and a null,
                 // each row's chosen by its position and the drawn row count, so nothing more is drawn.
-                List.item ((i + orderCount) % List.length wideValues) wideValues ] ]
+                List.item ((i + orderCount) % List.length wideValues) wideValues
+                List.item ((3 * i + orderCount) % List.length unitValues) unitValues ] ]
 
     let orders =
         let schema =
@@ -302,7 +314,8 @@ let private generateTables (rng0: Rng.T) : Map<string, Table> * Rng.T =
               "at_ms", TimestampType TimeUnit.Milliseconds
               "at_us", TimestampType TimeUnit.Microseconds
               "note", StringType
-              "big", Int64Type ]
+              "big", Int64Type
+              "units", IntType ]
 
         tableOf [ for j, (n, ty) in List.indexed schema -> n, ty, orderRows |> List.map (List.item j) ]
 
@@ -936,6 +949,91 @@ let private generateCase (seed: int) : FuzzCase =
       Tables = tables
       Ordered = ordered }
 
+/// A second case on every third seed (DECISIONS.md D47): an int sum over the seed's own orders, grouped by
+/// a key chosen by the seed, followed by one step that drops a group, cuts the rows, leaves the sum out or
+/// reads it again, or by none, then a total order and a page. The unit values pass 32 bits in a group of two
+/// or more rows of either sign, so many seeds refuse and every later step must keep the refusal. Chosen by
+/// the seed, not drawn, so the seed's first case is drawn as before.
+let private wideSumCase (seed: int) : FuzzCase =
+    let tables, _ = generateTables (Rng.ofSeed seed)
+    let turn = seed / 3
+
+    let follower =
+        List.item
+            (turn % 12)
+            [ "none"
+              "filter-sum"
+              "filter-count"
+              "project"
+              "derive-project"
+              "min"
+              "max"
+              "sum"
+              "join"
+              "regroup"
+              "window"
+              "distinct" ]
+
+    let keys =
+        if follower = "join" then
+            [ "fk" ]
+        else
+            List.item ((turn / 12) % 4) [ [ "fk" ]; [ "tag" ]; [ "flag" ]; [] ]
+
+    let grouped = GroupBy(keys, [ agg "g_units" Sum "units"; agg "g_cnt" Count "id" ])
+
+    let after, cols =
+        match follower with
+        | "filter-sum" -> [ Filter(Binary(Lt, Col "g_units", Lit(Int 100))) ], keys @ [ "g_units"; "g_cnt" ]
+        | "filter-count" -> [ Filter(Binary(Ge, Col "g_cnt", Lit(Int 2))) ], keys @ [ "g_units"; "g_cnt" ]
+        | "project" -> [ Project [ for c in keys @ [ "g_cnt" ] -> c, c ] ], keys @ [ "g_cnt" ]
+        | "derive-project" ->
+            [ Derive("d_many", Binary(Gt, Col "g_units", Lit(Int 100)))
+              Project [ for c in keys @ [ "g_cnt"; "d_many" ] -> c, c ] ],
+            keys @ [ "g_cnt"; "d_many" ]
+        | "min" -> [ GroupBy([], [ agg "m_units" Min "g_units"; agg "m_n" Count "g_cnt" ]) ], [ "m_units"; "m_n" ]
+        | "max" -> [ GroupBy([], [ agg "m_units" Max "g_units" ]) ], [ "m_units" ]
+        | "sum" -> [ GroupBy([], [ agg "m_units" Sum "g_units" ]) ], [ "m_units" ]
+        | "join" -> [ Join(Ref "customers", [ "fk", "id" ], Inner) ], [ "fk"; "g_units"; "g_cnt"; "c_seq" ]
+        | "regroup" -> [ GroupBy([ "g_units" ], [ agg "m_n" Count "g_cnt" ]) ], [ "g_units"; "m_n" ]
+        | "window" ->
+            [ Window
+                  { PartitionBy = [ "g_units" ]
+                    OrderBy = [ for k in keys @ [ "g_cnt" ] -> k, Asc ]
+                    Fn = RowNumber
+                    Of = "g_cnt"
+                    As = "w_fn" } ],
+            keys @ [ "g_units"; "g_cnt"; "w_fn" ]
+        | "distinct" -> [ Project [ "g_units", "g_units" ]; Distinct ], [ "g_units" ]
+        | _ -> [], keys @ [ "g_units"; "g_cnt" ]
+
+    { Seed = seed
+      Profile = RowLevelMultiJoin
+      Floor = 1
+      WithRowPolicies = false
+      Mode = AdmitMode.AdHoc
+      Model = buildFuzzModel 1 false
+      Subject =
+        { Principal = "fuzz_row"
+          Attributes = Map.empty
+          Grants =
+            [ { Classification = "public"
+                Level = GrantLevel.RowLevel }
+              { Classification = "agg"
+                Level = GrantLevel.RowLevel } ] }
+      Source = "orders"
+      Pipeline =
+        grouped :: after
+        @ [ Sort [ for c in cols -> Slot.Lit c, Asc ]
+            Limit(Slot.Lit(List.item (turn % 4) [ 1; 2; 3; 100 ]), Slot.Lit 0) ]
+      Operands = []
+      Bindings =
+        { Params = Map.empty
+          Lists = Map.empty
+          Clock = Some fuzzClock }
+      Tables = tables
+      Ordered = true }
+
 let private encodePipelineJson (pipeline: Transform list) : string =
     Canonical.write Rendering.CrossHost (JArr(pipeline |> List.map DataFrameCodec.encodeTransform))
 
@@ -1279,10 +1377,30 @@ let private hasRightSuffix (suffix: string) (pipeline: Transform list) : bool =
 
 let private hasStep (pred: Transform -> bool) (c: FuzzCase) : bool = c.Pipeline |> List.exists pred
 
+/// Whether the reference refuses a case for an int sum past 32 bits (DECISIONS.md D47).
+let private reachesWideIntSum (c: FuzzCase) : bool =
+    match Policy.admitWithMode c.Mode c.Model c.Subject c.Operands (Ref c.Source) c.Pipeline with
+    | Error _ -> false
+    | Ok admitted ->
+        match
+            PlacementLaws.reference
+                { Model = c.Model
+                  Source = Ref c.Source
+                  Pipeline = admitted.Pipeline
+                  Operands = admitted.Operands
+                  Bindings = c.Bindings
+                  Tables = c.Tables }
+        with
+        | Error(OverflowError why) -> why.StartsWith "sum overflowed int32"
+        | _ -> false
+
 [<Tests>]
 let tests =
     let seeds = parseSeedSelection ()
-    let cases = seeds |> List.map generateCase
+
+    let cases =
+        seeds
+        |> List.collect (fun seed -> generateCase seed :: (if seed % 3 = 1 then [ wideSumCase seed ] else []))
 
     testList
         "differential fuzzing"
@@ -1362,6 +1480,10 @@ let tests =
                   Expect.isTrue hasLimit "generator exercises Limit"
                   Expect.isTrue hasWindow "generator exercises Window"
                   Expect.isTrue hasDistinct "generator exercises Distinct (D45)"
+
+                  let wide = cases |> List.filter reachesWideIntSum |> List.length
+                  printfn "differential fuzz: %d of %d case(s) reach an int sum past 32 bits (D47)" wide cases.Length
+                  Expect.isGreaterThan wide 0 "generator reaches an int sum past 32 bits (D47)"
                   Expect.stringContains jsonAll "datePart" "generator exercises DatePart"
                   Expect.stringContains jsonAll "dateDiffDays" "generator exercises DateDiffDays"
                   Expect.stringContains jsonAll "dateTrunc" "generator exercises DateTrunc (D42)"

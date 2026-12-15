@@ -581,7 +581,8 @@ module Session =
                         Some(SessionHash.captureKey hash values)
                     else
                         None
-                  RowCap = statement.RowCap }
+                  RowCap = statement.RowCap
+                  PendingSum = statement.PendingSum }
 
             let valueOps =
                 match values, recordable with
@@ -711,6 +712,7 @@ module Session =
 
         FoldSplit.answerWith
             st.RowCap
+            st.PendingSum
             split.Lowered
             split.Suffix
             read

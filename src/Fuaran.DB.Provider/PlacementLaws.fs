@@ -611,6 +611,17 @@ module PlacementLaws =
                         |> List.filter (fun (j, _) -> j <> at)
                         |> List.map snd }
 
+    /// Are two refusals the same: equal, or both an int sum past 32 bits (DECISIONS.md D47). Each names the
+    /// first such sum its evaluator meets, and which group an engine meets first turns on the order its rows
+    /// arrive in, which a relation does not have.
+    let sameRefusal (x: EvalError) (y: EvalError) : bool =
+        let wide (e: EvalError) =
+            match e with
+            | OverflowError why -> why.StartsWith "sum overflowed int32: "
+            | _ -> false
+
+        x = y || (wide x && wide y)
+
     /// The law over one read (`c`, its tables whole), its lowering, how many rows its statement returned,
     /// and what `FoldSplit.answer` made of them: the read agrees with the reference over the whole table,
     /// is trimmed to the cap with every row one the whole read keeps, or is refused by name, and is
@@ -632,22 +643,26 @@ module PlacementLaws =
             else
                 CutVerdict.Broken(sprintf "refused with no cut: %s" (RowCapReached.describe r))
         | Error(Unanswered.Unreadable e), _ -> CutVerdict.Broken(sprintf "the rows could not be read: %A" e)
-        | Error(Unanswered.Evaluation e), Error w when e = w || cut -> CutVerdict.Agreed
+        | Error(Unanswered.Evaluation e), Error w when sameRefusal e w || cut -> CutVerdict.Agreed
         | Error(Unanswered.Evaluation e), _ ->
             CutVerdict.Broken(sprintf "the suffix refused %A; the reference answered %s" e (shown whole))
         | Ok a, Ok w when a.TrimmedAt.IsNone ->
             let sameSchema = a.Table.Schema = w.Schema
 
-            // A closing limit no sort ordered (the split's boundary) keeps whichever rows the engine
-            // returned first, so it may keep any `n` of them (D36): the answer need only be as many
-            // rows as the reference's, each one the whole read keeps before that limit.
+            // A closing limit no sort ordered (the split's boundary, or a limit after steps the split left
+            // with no sort among them, D47) keeps whichever rows the engine returned first, so it may keep
+            // any `n` of them (D36): the answer need only be as many rows as the reference's, each one the
+            // whole read keeps before that limit.
             let unorderedKeeps () =
-                match lowered.Split.Boundary with
-                | Some(Refusal.UnorderedLimit _) ->
-                    sameSchema
-                    && Table.rowCount a.Table = Table.rowCount w
-                    && keptBeforeClosingLimit c lowered whole |> Result.exists (within a.Table)
-                | _ -> false
+                let unordered =
+                    match lowered.Suffix |> List.tryFindIndex (fun t -> t.IsLimit) with
+                    | Some i -> not (lowered.Suffix |> List.take i |> List.exists (fun t -> t.IsSort))
+                    | None -> false
+
+                unordered
+                && sameSchema
+                && Table.rowCount a.Table = Table.rowCount w
+                && keptBeforeClosingLimit c lowered whole |> Result.exists (within a.Table)
 
             if (sameSchema && bagOf a.Table = bagOf w) || unorderedKeeps () then
                 CutVerdict.Agreed
@@ -1724,3 +1739,179 @@ module PlacementLaws =
               "read over more rows than its cap"
               seed
               (tallied outcomes [ "agreed"; "trimmed"; "refused" ]) ]
+
+    // ---- the int sum laws, generated (DECISIONS.md D47) ----
+
+    /// The grouped operand the int sum laws join: each customer key's total of `big`, an int that passes
+    /// 32 bits one row in three, so a group of two or more such rows sums past it.
+    let private orderTotals: Operand =
+        { Name = "req_order_totals"
+          Table = "orders"
+          Pipeline = [ GroupBy([ "fk" ], [ agg "req_ototal" Sum "big" ]) ] }
+
+    /// The int sum pipelines the int sum laws draw: a per-key total of `big` read as it is, and followed by
+    /// each step that can lose the group past 32 bits — a filter on the total or on the key, a page, a
+    /// projection or a derived flag that leaves the total out, a second grouping that reads it (a minimum,
+    /// a maximum, a sum, a count, a grouping on it), a join to a table that drops the group — and by steps
+    /// that keep every row and the total (a window partitioned by it, a distinct over it); a keyless total
+    /// behind a filter; and joins to a grouped operand holding the total, from either side's point of view.
+    let private intSumTemplates: Transform list list =
+        let total = GroupBy([ "fk" ], [ agg "req_total" Sum "big"; agg "req_n" Count "id" ])
+
+        [ [ total ]
+          [ total; Filter(Binary(Lt, Col "req_total", Lit(Int 100))) ]
+          [ total; Filter(Binary(Ne, Col "fk", Lit(Int 1))) ]
+          [ total; Project [ "fk", "fk"; "req_n", "req_n" ] ]
+          [ total
+            Derive("req_many", Binary(Gt, Col "req_total", Lit(Int 100)))
+            Project [ "fk", "fk"; "req_many", "req_many" ] ]
+          [ total
+            GroupBy([], [ agg "req_least" Min "req_total"; agg "req_groups" Count "req_total" ]) ]
+          [ total; GroupBy([], [ agg "req_most" Max "req_total" ]) ]
+          [ total; GroupBy([], [ agg "req_all" Sum "req_total" ]) ]
+          [ total; GroupBy([ "req_total" ], [ agg "req_keys" Count "fk" ]) ]
+          [ total; Join(Ref "customers", [ "fk", "id" ], Inner) ]
+          [ total; Sort [ Slot.Lit "fk", Desc ]; Limit(Slot.Lit 1, Slot.Lit 0) ]
+          [ total
+            Window
+                { PartitionBy = [ "req_total" ]
+                  OrderBy = [ "fk", Asc ]
+                  Fn = RowNumber
+                  Of = "fk"
+                  As = "req_pos" } ]
+          [ total; Project [ "req_total", "req_total" ]; Distinct ]
+          [ GroupBy([], [ agg "req_total" Sum "big" ])
+            Filter(Binary(Gt, Col "req_total", Lit(Int 0))) ]
+          [ Join(Ref "req_order_totals", [ "fk", "fk" ], Inner) ]
+          [ Join(Ref "req_order_totals", [ "fk", "fk" ], Left) ]
+          [ Join(Ref "req_order_totals", [ "fk", "fk" ], Semi) ]
+          [ Join(Ref "req_order_totals", [ "fk", "fk" ], Anti) ] ]
+
+    /// The int sum laws (DECISIONS.md D47), over `iterations` cases drawn from `seed`, each an int sum
+    /// template over the sampled orders, with `dialect` lowering and `execute` running its statements. An int
+    /// sum past 32 bits is refused by the reference whatever step follows it; the split must answer as the
+    /// reference does, errors included, so a step lowered after the sum that drops, cuts or stops reading
+    /// the group past 32 bits is caught. The same read is then closed with a limit of one or two rows under
+    /// a ceiling of two or three, and the cut law must give a verdict other than broken. The sample must
+    /// reach a refused sum, an answered one, and a capped read of each.
+    let intSumLaws (dialect: Dialect) (execute: Executor) (seed: int) (iterations: int) : LawResult list =
+        let reached = Tally()
+
+        let note (slot: string option ref) (text: string) =
+            if slot.Value.IsNone then
+                slot.Value <- Some text
+
+        let parityR: string option ref = ref None
+        let cutR: string option ref = ref None
+
+        let subject: Subject =
+            { Principal = "law"
+              Attributes = Map.empty
+              Grants =
+                [ { Classification = "public"
+                    Level = GrantLevel.RowLevel } ] }
+
+        sample seed iterations
+        |> List.iteri (fun i c0 ->
+            let at = sprintf "seed=%d iter=%d" seed i
+
+            let c =
+                { c0 with
+                    Source = Ref "orders"
+                    Operands = c0.Operands @ [ orderTotals ]
+                    Pipeline = List.item (i % List.length intSumTemplates) intSumTemplates }
+
+            let expected = reference c
+
+            let wide =
+                match expected with
+                | Error(OverflowError _) -> "refused"
+                | _ -> "answered"
+
+            match FoldSplit.lowerUnchecked c.Model dialect c.Operands c.Source c.Pipeline c.Bindings None with
+            | Error r -> note parityR (sprintf "%s: the int sum case was refused whole: %s" at (Refusal.describe r))
+            | Ok lowered ->
+                bump reached wide
+
+                let agree =
+                    match placed execute c lowered, expected with
+                    | Answered(Ok a), Ok b -> a.Schema = b.Schema && bagOf a = bagOf b
+                    | Answered(Error a), Error b -> sameRefusal a b
+                    | _ -> false
+
+                if not agree then
+                    note
+                        parityR
+                        (sprintf
+                            "%s: split %A, reference %A (pipeline=%A boundary=%A)"
+                            at
+                            (placed execute c lowered)
+                            expected
+                            c.Pipeline
+                            lowered.Split.Boundary)
+
+            // The ceiling admits the templates' one join and their groupings.
+            let model =
+                { c.Model with
+                    Children =
+                        c.Model.Children
+                        @ [ { Id = "l:cap"
+                              Kind =
+                                NodeKind.Limit
+                                    { Name = "cap"
+                                      MaxRows = 2 + i % 2
+                                      MaxJoins = Some 1
+                                      MaxGroupKeys = Some 2
+                                      MinGroupSize = None
+                                      TimeoutSeconds = Some 30 }
+                              Children = [] } ] }
+
+            let close = Limit(Slot.Lit(1 + i % 2), Slot.Lit 0)
+
+            match Policy.admitWith model subject c.Operands c.Source (c.Pipeline @ [ close ]) with
+            // The grouped operand is not a relation the sample's model declares, so its joins are not admitted.
+            | Error _ -> ()
+            | Ok admitted ->
+                match FoldSplit.lower admitted dialect c.Bindings with
+                | Error r -> note cutR (sprintf "%s: the capped int sum was refused whole: %s" at (Refusal.describe r))
+                | Ok lowered ->
+                    match execute lowered.Statement (physicalTables model c.Tables) with
+                    | Error e when
+                        (match reference { c with Pipeline = admitted.Pipeline } with
+                         | Error w -> sameRefusal e w
+                         | Ok _ -> false)
+                        ->
+                        bump reached "capped refused"
+                    | Error e -> note cutR (sprintf "%s: the capped statement was refused: %A" at e)
+                    | Ok rows ->
+                        let resolve (name: string) =
+                            match Map.tryFind name c.Tables with
+                            | Some t -> Ok t
+                            | None -> Error(UnresolvedSource name)
+
+                        let c' =
+                            { c with
+                                Model = model
+                                Pipeline = admitted.Pipeline }
+
+                        let answered = FoldSplit.answer lowered resolve c.Bindings rows
+
+                        match cutVerdict c' lowered (List.length rows) answered with
+                        | CutVerdict.Broken why -> note cutR (sprintf "%s: %s (pipeline %A)" at why admitted.Pipeline)
+                        | _ -> bump reached ("capped " + wide))
+
+        [ LawResult.subject
+              family
+              "an int sum past 32 bits is refused whatever step follows it, and a sum within 32 bits is answered, as the reference answers"
+              iterations
+              parityR.Value
+          LawResult.subject
+              family
+              "an int sum read over more rows than its cap agrees with the reference, is trimmed to the cap, or is refused by name"
+              iterations
+              cutR.Value
+          SampleAdequacy.reached
+              family
+              "int sum"
+              seed
+              (tallied reached [ "refused"; "answered"; "capped refused"; "capped answered" ]) ]

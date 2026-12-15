@@ -10,6 +10,10 @@
 /// primitives (`evalExprInRow`, `aggregateCells`, `rowCompareBy`), which is what a dialect certified
 /// on the declared subset is held to. It reads only what the statement carries: physical
 /// identifiers, minted aliases and parameter ordinals, never a pipeline name.
+///
+/// An int sum it totals as every dialect's statement does, in 64 bits, and refuses past 32 only where a
+/// result cell is read, as every dialect's `decodeCell` does (DECISIONS.md D47): a step inside the
+/// statement that drops the row or the column drops the refusal here as it does in an engine.
 module Fuaran.DB.Conformance.ReferenceDialect
 
 open Fuaran.Core
@@ -210,6 +214,57 @@ let right: Wrong =
       CountsNulls = false
       NullKeysMatch = false }
 
+/// An int column's cells totalled in 64 bits: what an engine's statement holds for an int sum it widens.
+let private wideSum (cells: Cell list) : int64 =
+    cells
+    |> List.sumBy (fun c ->
+        match c with
+        | Int i -> int64 i
+        | Int64 i -> i
+        | _ -> 0L)
+
+/// Whether a cell is a wide total: an int sum the statement holds past 32 bits (`wideSum`).
+let private isWide (c: Cell) =
+    match c with
+    | Int64 v -> v < int64 System.Int32.MinValue || v > int64 System.Int32.MaxValue
+    | _ -> false
+
+/// The rows as an engine's own steps read them: an int column holding a wide total is a 64-bit integer
+/// column inside the statement, so a comparison, an ordering, a grouping or an aggregate over it reads the
+/// 64-bit value, as an engine reads its 64-bit sum. Rows holding no wide total are returned as they are.
+let private widen (rows: Rows) : Rows =
+    let wide =
+        rows.Schema
+        |> List.mapi (fun j f -> f.Type = IntType && rows.Rows |> List.exists (fun row -> isWide row[j]))
+
+    if not (List.contains true wide) then
+        rows
+    else
+        let promote (row: Cell[]) =
+            row
+            |> Array.mapi (fun j c ->
+                match wide[j], c with
+                | true, Int i -> Int64(int64 i)
+                | _ -> c)
+
+        { Schema =
+            List.zip rows.Schema wide
+            |> List.map (fun (f, w) -> if w then Field.create f.Name Int64Type else f)
+          Rows = rows.Rows |> List.map promote }
+
+/// The statement's result rows as a host reads them: an int column holding a wide total is refused past
+/// 32 bits, row by row and cell by cell, in the words every dialect's `decodeCell` uses (DECISIONS.md D47).
+/// No step inside the statement checks it, so a step that drops the row or the column drops the refusal.
+let private readOut (columns: Output list) (rows: Rows) : Result<Cell list list, EvalError> =
+    rows.Rows
+    |> traverse (fun row ->
+        List.zip columns (Array.toList row)
+        |> traverse (fun (column, cell) ->
+            match column.Type, cell with
+            | IntType, Int64 v when isWide cell -> Error(OverflowError("sum overflowed int32: " + string v))
+            | IntType, Int64 v -> Ok(Int(int v))
+            | _, c -> Ok c))
+
 let rec private run
     (tables: Map<string, Table>)
     (parameters: Parameter list)
@@ -237,6 +292,7 @@ let rec private run
                   Rows = [ for i in 0 .. Table.rowCount t - 1 -> cells |> List.map (fun c -> c[i]) |> List.toArray ] }
     | Relation.Where(input, predicate) ->
         go input
+        |> Result.map widen
         |> Result.bind (fun rows ->
             let e = toExpr parameters predicate
 
@@ -256,6 +312,7 @@ let rec private run
                 |> List.map (fun row -> at |> List.map (fun i -> row[i]) |> List.toArray) })
     | Relation.Derive(input, columns) ->
         go input
+        |> Result.map widen
         |> Result.bind (fun rows ->
             let exprs = columns |> List.map (fun (s, _) -> toExpr parameters s)
 
@@ -312,6 +369,7 @@ let rec private run
                   Rows = rows }))
     | Relation.Aggregate(input, keys, aggregates, nonEmpty) ->
         go input
+        |> Result.map widen
         |> Result.bind (fun rows ->
             let keyAt = keys |> List.map (fun (a, _) -> index rows.Schema a)
 
@@ -346,7 +404,11 @@ let rec private run
                     if wrong.CountsNulls && fn = Count then
                         Ok(Int(List.length cells))
                     else
-                        DataFrame.aggregateCells fn rows.Schema[i].Type cells)
+                        match fn, DataFrame.aggregateCells fn rows.Schema[i].Type cells with
+                        // An int sum past 32 bits is totalled wide, as every engine's statement totals
+                        // it, and refused only where a result cell is read (`readOut`, DECISIONS.md D47).
+                        | Sum, Error(OverflowError _) when rows.Schema[i].Type = IntType -> Ok(Int64(wideSum cells))
+                        | _, answer -> answer)
                 |> Result.map (fun cells -> keyCells @ cells |> List.toArray))
             |> Result.map (fun out ->
                 { Schema =
@@ -355,6 +417,7 @@ let rec private run
                   Rows = out }))
     | Relation.Ordered(input, keys, limit, offset) ->
         go input
+        |> Result.map widen
         |> Result.map (fun rows ->
             let count (ordinal: int) =
                 match (List.item ordinal parameters).Value with
@@ -398,6 +461,7 @@ let rec private run
     // way from the reference, so a window whose order is not total answers differently here.
     | Relation.Window(input, fn, reads, partition, order, o) ->
         go input
+        |> Result.map widen
         |> Result.bind (fun rows ->
             let spec: WindowSpec =
                 { PartitionBy = partition
@@ -416,7 +480,7 @@ let rec private run
 let executeAs (wrong: Wrong) : PlacementLaws.Executor =
     fun statement tables ->
         run tables statement.Parameters wrong statement.Form
-        |> Result.map (fun rows -> rows.Rows |> List.map List.ofArray)
+        |> Result.bind (readOut statement.Columns)
 
 /// The reference engine.
 let execute: PlacementLaws.Executor = executeAs right

@@ -246,6 +246,18 @@ type CreateStatement =
         Form: CreateForm
     }
 
+/// An int sum a statement totals in 64 bits and reads back as an int (DECISIONS.md D47): the result column
+/// it reaches, in the pipeline's names, and the planned step of the grouping that totals it. A cell of it past
+/// 32 bits is refused where the result is read, as the reference refuses the sum, so the refusal holds only
+/// when every row of the result is read.
+type PendingSum =
+    {
+        /// The result column the sum reaches.
+        Column: string
+        /// The planned step of the grouping that totals it, from 1.
+        Step: int
+    }
+
 /// A statement: the text a dialect rendered, its parameters in marker order, the result schema in
 /// the pipeline's names (read positionally), and the form the text was rendered from.
 type Statement =
@@ -267,6 +279,9 @@ type Statement =
         /// statement asks for one row more, so a result longer than this was cut (DECISIONS.md D36).
         /// `None` when nothing is left after the split, or no cap was admitted.
         RowCap: int option
+        /// An int sum the statement's result carries (DECISIONS.md D47): a result cut at `RowCap` is then
+        /// refused, since a row left unread may hold the sum past 32 bits. `None` when it carries none.
+        PendingSum: PendingSum option
     }
 
 /// Reading a relation and a statement.

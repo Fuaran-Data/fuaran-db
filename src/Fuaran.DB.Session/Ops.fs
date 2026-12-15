@@ -81,6 +81,10 @@ type StatementRecord =
         /// statement asked for one row more, so a `Returned` count above it says the rows were cut
         /// (DECISIONS.md D36). Written only when present.
         RowCap: int option
+        /// The int sum the statement's result carries (`Statement.PendingSum`, DECISIONS.md D47): a cut
+        /// result is then refused, live and in replay. Written only when present, so a record of a statement
+        /// that carries none, and every record written before, reads as it was written.
+        PendingSum: Fuaran.DB.Provider.PendingSum option
     }
 
 /// What a `Withheld` op withholds.

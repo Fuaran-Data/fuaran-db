@@ -183,6 +183,18 @@ let withInMemoryDb (f: DuckDBConnection -> 'a) : 'a =
     conn.Open()
     f conn
 
+/// A law executor over in-process DuckDB: each statement runs after its tables are seeded. A table with no
+/// columns has no DDL; the law sample's empty ledger is never read here.
+let private lawExecutor (host: Host) : PlacementLaws.Executor =
+    fun statement tables ->
+        match host.Seed(tables |> Map.filter (fun _ t -> not (List.isEmpty t.Schema))) with
+        | Error e -> Error(EvalError.TypeError("seed: " + e))
+        | Ok() ->
+            match host.Execute statement with
+            | Ok rows -> Ok rows
+            | Error(HostFailure.Refused e) -> Error e
+            | Error(HostFailure.Failed detail) -> Error(EvalError.TypeError detail)
+
 /// The DuckDB engine version reported by `SELECT version()`.
 let engineVersion (conn: DuckDBConnection) : string =
     use cmd = new DuckDBCommand("SELECT version()", conn)
@@ -626,18 +638,7 @@ let tests =
                 testCase "the quotient law holds against in-process DuckDB, every mode at every scale it admits (D41)"
                 <| fun _ ->
                     withInMemoryDb (fun conn ->
-                        let host = duckDbHost conn
-
-                        let execute: PlacementLaws.Executor =
-                            fun statement tables ->
-                                // A table with no columns has no DDL; the sample's empty ledger is never read here.
-                                match host.Seed(tables |> Map.filter (fun _ t -> not (List.isEmpty t.Schema))) with
-                                | Error e -> Error(EvalError.TypeError("seed: " + e))
-                                | Ok() ->
-                                    match host.Execute statement with
-                                    | Ok rows -> Ok rows
-                                    | Error(HostFailure.Refused e) -> Error e
-                                    | Error(HostFailure.Failed detail) -> Error(EvalError.TypeError detail)
+                        let execute = lawExecutor (duckDbHost conn)
 
                         // Seven templates under each of the thirty-five roundings, once.
                         let results = PlacementLaws.quotientLaws DuckDb.dialect execute 19041 245
@@ -652,6 +653,24 @@ let tests =
                         Expect.isEmpty
                             (results |> List.filter (fun r -> not r.Passed))
                             "every quotient answers as the reference's")
+
+                testCase "the int sum laws hold against in-process DuckDB, capped and not (D47)"
+                <| fun _ ->
+                    withInMemoryDb (fun conn ->
+                        // Eighteen templates, ten times over.
+                        let results =
+                            PlacementLaws.intSumLaws DuckDb.dialect (lawExecutor (duckDbHost conn)) 19047 180
+
+                        for r in results do
+                            printfn
+                                "the int sum laws (duckdb, in process): [%s] %s%s"
+                                (if r.Passed then "held" else "FAILED")
+                                r.Law
+                                (r.Counterexample |> Option.map (fun c -> " -- " + c) |> Option.defaultValue "")
+
+                        Expect.isEmpty
+                            (results |> List.filter (fun r -> not r.Passed))
+                            "every int sum answers as the reference's")
 
                 testCase "every quotient fixture lowers whole through DuckDB but the two it refuses by name (D41)"
                 <| fun _ ->
@@ -901,6 +920,10 @@ let tests =
                                             agreed
                                             pinned
                                             unexpected
+
+                                        Kit.describe report
+                                        |> List.filter (fun line -> line.Contains "UNEXPECTEDLY")
+                                        |> List.iter (printfn "conformance (duckdb CSV views): %s")
 
                                         Expect.equal unexpected 0 "zero unexpected differences over CSV views"
 

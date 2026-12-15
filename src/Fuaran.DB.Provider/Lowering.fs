@@ -20,6 +20,10 @@ type internal Col =
         /// The model column it came from, as `(table id, column id)`, followed through renames and
         /// grouping keys; `None` for an aggregate.
         Origin: (string * string) option
+        /// The planned step of the grouping whose int sum this column holds, totalled in 64 bits and
+        /// refused past 32 bits only where it is read (DECISIONS.md D47), followed through renames, keys,
+        /// joins and windows; `None` for any other column.
+        Pending: int option
     }
 
 /// The statement so far.
@@ -83,7 +87,8 @@ module internal Lowering =
                 { Output =
                     { Alias = mint (next + i)
                       Field = c.Field }
-                  Origin = Some(table.Id, node.Id) })
+                  Origin = Some(table.Id, node.Id)
+                  Pending = None })
 
         Relation.Scan(spec.Physical, columns |> List.map (fun (p, c) -> p, c.Output)),
         columns |> List.map snd,
@@ -698,7 +703,8 @@ module internal Lowering =
 
             let derived =
                 { Output = { Alias = ""; Field = field }
-                  Origin = None }
+                  Origin = None
+                  Pending = None }
 
             let computed =
                 (b.Columns |> List.map (fun c -> Scalar.Column c.Output.Alias, c))
@@ -850,7 +856,8 @@ module internal Lowering =
 
                     let derived =
                         { Output = { Alias = ""; Field = field }
-                          Origin = None }
+                          Origin = None
+                          Pending = None }
 
                     let computed =
                         if baseCols |> List.exists (fun c -> c.Output.Name = name) then
@@ -903,7 +910,8 @@ module internal Lowering =
                             { Output =
                                 { Alias = mint (b.Next + i)
                                   Field = ColumnSpec.renameField out c.Output.Field }
-                              Origin = c.Origin })
+                              Origin = c.Origin
+                              Pending = c.Pending })
 
                     Ok
                         { b with
@@ -1161,11 +1169,18 @@ module internal Lowering =
                                   Next = next }
                                 planned
 
-                        match boundary with
-                        | Some r ->
+                        match boundary, built.Columns |> List.tryFind (fun c -> Option.isSome c.Pending) with
+                        | Some r, _ ->
                             refuse (sprintf "its step %d does not lower (%s)" (lowered + 1) (Refusal.describe r))
-
-                        | None ->
+                        // Its groups without a match leave the result unread (DECISIONS.md D47).
+                        | None, Some sum ->
+                            refuse (
+                                sprintf
+                                    "it carries the int sum '%s' (its step %d), refused past the int range only where read, and the join can keep a group's row from the result"
+                                    sum.Output.Name
+                                    sum.Pending.Value
+                            )
+                        | None, None ->
                             match groupedKeys planned with
                             | Error why -> refuse why
                             | Ok keys ->
@@ -1345,7 +1360,12 @@ module internal Lowering =
                             match DataFrame.aggregateUnit a.Fn source.Output.Field.Unit None with
                             | Some u -> Field.withUnit u field
                             | None -> field }
-                      Origin = None })
+                      Origin = None
+                      // An int sum is totalled in 64 bits by every dialect and refused past 32 where read.
+                      Pending =
+                        match a.Fn, source.Output.Type with
+                        | Sum, IntType -> Some step
+                        | _ -> None })
 
             Ok
                 { b with
@@ -1595,7 +1615,13 @@ module internal Lowering =
                                     spec.OrderBy |> List.map (fun (k, dir) -> (col k).Alias, dir),
                                     output
                                 )
-                            Columns = b.Columns @ [ { Output = output; Origin = None } ]
+                            Columns =
+                                b.Columns
+                                @ [ { Output = output
+                                      Origin = None
+                                      // A value of a marked column carried to another row is the sum's.
+                                      Pending =
+                                        readsCol |> Option.bind (fun _ -> (tryCol spec.Of b.Columns).Value.Pending) } ]
                             Next = b.Next + 1 }
 
     /// A scalar slot's value, or why it has none.
@@ -1642,6 +1668,54 @@ module internal Lowering =
                                 Relation = Relation.Ordered(b.Relation, resolved, at, at + 1)
                                 Params = b.Params @ [ Int(max 0 n), IntType; Int(max 0 offset), IntType ] })))
 
+    /// Where a step over a relation carrying an int sum (`Col.Pending`, DECISIONS.md D47) stays out of the
+    /// statement: the sum is refused past 32 bits only where a cell of it is read, so a step lowers after it
+    /// only when every group's row still reaches the result with the sum in it. A window and a distinct keep
+    /// every row and every column; a projection that keeps the sum, a derive that neither reads nor replaces
+    /// it, a grouping on it and a left join to a table keep every group's total. A filter, a page, a join
+    /// that drops rows, a projection or a grouping that leaves the sum out, a derive that reads or replaces it
+    /// run locally, over every group's total, as does a join to a grouped operand that carries one (checked
+    /// in `operandJoin`). A step that never lowers (a limit no sort orders among them) keeps its own refusal;
+    /// the row ceiling then reads every group's row (`FoldSplit.enforceMaxRows`).
+    let private pendingStop (step: int) (b: Built) (t: Transform) : Refusal option =
+        let marked = b.Columns |> List.filter (fun c -> Option.isSome c.Pending)
+
+        let stop (c: Col) =
+            Some(Refusal.IntSumPending(step, c.Output.Name, c.Pending.Value))
+
+        let firstMissing (kept: string list) =
+            marked
+            |> List.tryFind (fun c -> not (List.contains c.Output.Name kept))
+            |> Option.bind stop
+
+        match marked with
+        | [] -> None
+        | first :: _ ->
+            match t with
+            | Filter _
+            | Sort _ -> stop first
+            | Join(_, _, Left) -> None
+            | Join _ -> stop first
+            | Project pairs -> firstMissing (pairs |> List.map fst)
+            | Derive(name, e) ->
+                marked
+                |> List.tryFind (fun c -> c.Output.Name = name || List.contains c.Output.Name (Reads.ofExpr e))
+                |> Option.bind stop
+            | GroupBy(keys, _) -> firstMissing keys
+            | Window _
+            | Distinct
+            | Limit _
+            | Pivot _
+            | Unpivot _
+            | Union _
+            | Intersect _
+            | Except _
+            | Define _
+            | Fit _
+            | Predict _
+            | KMeans _
+            | Bootstrap _ -> None
+
     /// Lower the planned steps onto the source's scan, one at a time, until one refuses. Answers the
     /// statement built, how many planned steps it carries, and the refusal that stopped it. A join that
     /// names one of `operands` (each with its planned pipeline) joins that grouped operand (DECISIONS.md
@@ -1683,10 +1757,11 @@ module internal Lowering =
             | [] -> b, lowered, None
 
             | t :: rest ->
-                match t with
-                | Filter p -> next (filter d step b p) rest
-                | Project pairs -> next (project step b pairs) rest
-                | Join(source, on, kind) ->
+                match pendingStop step b t, t with
+                | Some refusal, _ -> b, lowered, Some refusal
+                | None, Filter p -> next (filter d step b p) rest
+                | None, Project pairs -> next (project step b pairs) rest
+                | None, Join(source, on, kind) ->
                     let operand =
                         match source with
                         | Ref name -> operands |> List.tryFind (fun (o, _) -> o.Name = name)
@@ -1695,8 +1770,8 @@ module internal Lowering =
                     match operand with
                     | Some o -> next (operandJoin d model (walk d model env []) step b o (on, kind)) rest
                     | None -> next (join d model step b (source, on, kind)) rest
-                | GroupBy(keys, aggs) -> next (groupBy d step b (keys, aggs)) rest
-                | Sort keys ->
+                | None, GroupBy(keys, aggs) -> next (groupBy d step b (keys, aggs)) rest
+                | None, Sort keys ->
                     match rest with
                     | Limit(n, offset) :: after ->
                         match page d env step b (keys, n, offset) with
@@ -1706,24 +1781,24 @@ module internal Lowering =
                             | [] -> b', lowered + 2, None
                             | _ -> b', lowered + 2, Some(Refusal.AfterOrder(step + 2))
                     | _ -> b, lowered, Some(Refusal.UnpairedSort step)
-                | Limit _ -> b, lowered, Some(Refusal.UnorderedLimit step)
-                | Pivot _ -> b, lowered, Some(Refusal.PivotNeverLowers step)
-                | Derive(name, e) -> next (derive d step b (name, e)) rest
-                | Window spec -> next (window d model step b spec) rest
-                | Unpivot _ -> b, lowered, Some(Refusal.VerbNotLowered(step, "unpivot"))
-                | Distinct -> next (distinct d step b) rest
-                | Union _ -> b, lowered, Some(Refusal.VerbNotLowered(step, "union"))
-                | Intersect _ -> b, lowered, Some(Refusal.VerbNotLowered(step, "intersect"))
-                | Except _ -> b, lowered, Some(Refusal.VerbNotLowered(step, "except"))
+                | None, Limit _ -> b, lowered, Some(Refusal.UnorderedLimit step)
+                | None, Pivot _ -> b, lowered, Some(Refusal.PivotNeverLowers step)
+                | None, Derive(name, e) -> next (derive d step b (name, e)) rest
+                | None, Window spec -> next (window d model step b spec) rest
+                | None, Unpivot _ -> b, lowered, Some(Refusal.VerbNotLowered(step, "unpivot"))
+                | None, Distinct -> next (distinct d step b) rest
+                | None, Union _ -> b, lowered, Some(Refusal.VerbNotLowered(step, "union"))
+                | None, Intersect _ -> b, lowered, Some(Refusal.VerbNotLowered(step, "intersect"))
+                | None, Except _ -> b, lowered, Some(Refusal.VerbNotLowered(step, "except"))
                 // The planner drops every definition when it expands the pipeline; one that remains
                 // belongs to a pipeline whose definitions the reference refuses.
-                | Define _ -> b, lowered, Some(Refusal.VerbNotLowered(step, "define"))
-                | Fit _ -> b, lowered, Some(Refusal.VerbNotLowered(step, "fit"))
-                | Predict _ -> b, lowered, Some(Refusal.VerbNotLowered(step, "predict"))
+                | None, Define _ -> b, lowered, Some(Refusal.VerbNotLowered(step, "define"))
+                | None, Fit _ -> b, lowered, Some(Refusal.VerbNotLowered(step, "fit"))
+                | None, Predict _ -> b, lowered, Some(Refusal.VerbNotLowered(step, "predict"))
                 // No dialect lowers a seeded step (DECISIONS.md D23): each places the boundary by name,
                 // never dropped, and runs in the reference evaluator over the statement's rows.
-                | KMeans _ -> b, lowered, Some(Refusal.VerbNotLowered(step, "kmeans"))
-                | Bootstrap _ -> b, lowered, Some(Refusal.VerbNotLowered(step, "bootstrap"))
+                | None, KMeans _ -> b, lowered, Some(Refusal.VerbNotLowered(step, "kmeans"))
+                | None, Bootstrap _ -> b, lowered, Some(Refusal.VerbNotLowered(step, "bootstrap"))
 
         go 1 start planned
 

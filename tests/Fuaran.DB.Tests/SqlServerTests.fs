@@ -739,7 +739,10 @@ let tests =
                   match v with
                   | PlacementLaws.CutVerdict.Agreed -> "agreed"
                   | PlacementLaws.CutVerdict.Trimmed -> "trimmed"
-                  | PlacementLaws.CutVerdict.Refused r -> sprintf "refused at %d (%s)" r.Step r.Verb
+                  | PlacementLaws.CutVerdict.Refused r ->
+                      match r.Sum with
+                      | Some sum -> sprintf "refused at %d (%s, the int sum %s)" r.Step r.Verb sum.Column
+                      | None -> sprintf "refused at %d (%s)" r.Step r.Verb
                   | PlacementLaws.CutVerdict.Broken why -> "BROKEN: " + why
 
               Expect.equal
@@ -751,7 +754,12 @@ let tests =
                     "capped-row-by-row", "trimmed"
                     "capped-short", "refused at 2 (limit)"
                     "capped-within", "agreed"
-                    "capped-page", "agreed" ]
+                    "capped-page", "agreed"
+                    // An int sum the statement carries reads every group's row, or is refused (D47).
+                    "capped-intsum-derive", "refused at 1 (groupBy, the int sum total)"
+                    "capped-intsum-limit", "refused at 1 (groupBy, the int sum total)"
+                    "capped-intsum-within", "agreed"
+                    "capped-intsum-over-cap", "refused at 3 (groupBy, the int sum total)" ]
                   "each capped read, as the reference engine returns its rows"
 
           testCase "the capped reads hold the cut law over the in-memory interpreter, through the SQL Server dialect"

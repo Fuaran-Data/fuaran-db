@@ -195,7 +195,36 @@ module Fixtures =
                             "CK_ANCHOR"
                             [ column "c:a:key" "key" "AN_KEY" Int64Type
                               column "c:a:label" "label" "AN_LABEL" StringType
-                              column "c:a:n" "n" "AN_N" IntType ]) ] }
+                              column "c:a:n" "n" "AN_N" IntType ])
+                    // The int sums' tables (DECISIONS.md D47): groups whose int sum passes 32 bits beside
+                    // groups whose sum does not, and a table a declared relation reaches from a group key.
+                    table
+                        "t:tallies"
+                        "tallies"
+                        "CK_TALLY"
+                        [ column "c:t:id" "id" "TL_ID" IntType
+                          column "c:t:g" "g" "TL_GROUP" IntType
+                          column "c:t:v" "v" "TL_VALUE" IntType ]
+                    table
+                        "t:swings"
+                        "swings"
+                        "CK_SWING"
+                        [ column "c:w2:id" "id" "SW_ID" IntType
+                          column "c:w2:g" "g" "SW_GROUP" IntType
+                          column "c:w2:v" "v" "SW_VALUE" IntType ]
+                    table
+                        "t:spans"
+                        "spans"
+                        "CK_SPAN"
+                        [ column "c:sp:id" "id" "SP_ID" IntType
+                          column "c:sp:g" "g" "SP_GROUP" IntType
+                          column "c:sp:v" "v" "SP_VALUE" IntType ]
+                    table
+                        "t:bands"
+                        "bands"
+                        "CK_BAND"
+                        [ column "c:b:id" "id" "BD_ID" IntType
+                          column "c:b:label" "label" "BD_LABEL" StringType ] ] }
               { Id = "j:order-customer"
                 Kind =
                   NodeKind.Join
@@ -212,6 +241,15 @@ module Fixtures =
                         Left = "t:wide"
                         Right = "t:anchors"
                         On = [ "c:i:ref", "c:a:key" ] }
+                Children = [] }
+              // A relation from a group key of the int sums' table (DECISIONS.md D47).
+              { Id = "j:tally-band"
+                Kind =
+                  NodeKind.Join
+                      { Name = "tally-band"
+                        Left = "t:tallies"
+                        Right = "t:bands"
+                        On = [ "c:t:g", "c:b:id" ] }
                 Children = [] }
               { Id = "l:conformance"
                 Kind =
@@ -586,6 +624,37 @@ module Fixtures =
                   [ Int64 System.Int64.MaxValue; Str "largest"; Int 4 ]
                   [ Int64 System.Int64.MinValue; Str "smallest"; Int 5 ] ]
 
+        let byGroup (rows: (int * int * int) list) =
+            tableOf
+                [ "id", IntType; "g", IntType; "v", IntType ]
+                (rows |> List.map (fun (id, g, v) -> [ Int id; Int g; Int v ]))
+
+        // Group 1 sums to 2,500,000,000, past int32; groups 2, 3 and 4 stay small.
+        let tallies =
+            byGroup [ 1, 1, 1500000000; 2, 1, 1000000000; 3, 2, 5; 4, 3, 7; 5, 4, 9; 6, 2, 1 ]
+
+        // Group 1 sums to -2,500,000,000, below int32; groups 2 and 3 to 2,000,000,000 and 500,000,000, so
+        // the three sums total 0 and the greatest is in range. One group only passes 32 bits, so every engine
+        // names the same sum, whatever order its groups arrive in.
+        let swings =
+            byGroup
+                [ 1, 1, -1500000000
+                  2, 1, -1000000000
+                  3, 2, 1500000000
+                  4, 2, 500000000
+                  5, 3, 500000000 ]
+
+        // Six small groups, then group 9, past int32, in the last two rows: more groups than the capped
+        // ceiling, the one a statement cut at it leaves out.
+        let spans =
+            byGroup ([ for k in 1..6 -> k, k, k ] @ [ 7, 9, 1500000000; 8, 9, 1000000000 ])
+
+        // No band for group 1, so a join that keeps only matched groups drops the group past int32.
+        let bands =
+            tableOf
+                [ "id", IntType; "label", StringType ]
+                [ [ Int 2; Str "two" ]; [ Int 3; Str "three" ]; [ Int 4; Str "four" ] ]
+
         Map.ofList
             [ "orders", orders
               "customers", customers
@@ -596,7 +665,11 @@ module Fixtures =
               "ratios", ratios
               "calendar", calendar
               "wide", wide
-              "anchors", anchors ]
+              "anchors", anchors
+              "tallies", tallies
+              "swings", swings
+              "spans", spans
+              "bands", bands ]
 
     /// The seed as an executor reads it: keyed and named by physical identifier.
     let physical: Map<string, Table> = PlacementLaws.physicalTables model tables
@@ -1680,6 +1753,152 @@ module Fixtures =
                       Of = "key"
                       As = "rn" } ] ]
 
+    /// An int sum past 32 bits, whatever step follows it (DECISIONS.md D47). Each pipeline groups a table
+    /// in which one group's int sum passes 32 bits, then runs a step after the grouping; the reference
+    /// refuses at the grouping, so every one expects the refusal. Each has its control (`-control`): the
+    /// same steps over the same table with the group past 32 bits filtered out before the grouping, which
+    /// answers.
+    let intSums: Fixture list =
+        let total = GroupBy([ "g" ], [ agg "total" Sum "v" ])
+
+        // The fixture groups `source` and runs `after`; its control filters by `spared` first. `pipeline`
+        // closes the steps as the fixture reads them.
+        let pair
+            (id: string)
+            (description: string)
+            (source: string)
+            (spared: ColExpr)
+            (after: Transform list)
+            (pipeline: Transform list -> Fixture)
+            =
+            [ { pipeline (total :: after) with
+                  Id = id
+                  Description = description
+                  Source = source }
+              { pipeline (Filter spared :: total :: after) with
+                  Id = id + "-control"
+                  Description = description + "; the control, every sum inside int32"
+                  Source = source } ]
+
+        let read (after: Transform list) = fixture "" "" "" after
+
+        let tallied id description after =
+            pair id description "tallies" (Binary(Ne, Col "g", int 1)) after read
+
+        let paged (after: Transform list) =
+            { fixture "" "" "" [] with
+                Pipeline = after }
+
+        let perGroup =
+            operand "tally_sums" "tallies" [ GroupBy([ "g" ], [ agg "total" Sum "v" ]) ]
+
+        let perGroupSpared =
+            operand
+                "tally_sums"
+                "tallies"
+                [ Filter(Binary(Ne, Col "g", int 1))
+                  GroupBy([ "g" ], [ agg "total" Sum "v" ]) ]
+
+        let fromBands (id: string) (description: string) (kind: JoinKind) =
+            let joined o suffix =
+                { fixture
+                      (id + suffix)
+                      (description
+                       + (if suffix = "" then
+                              ""
+                          else
+                              "; the control, every sum inside int32"))
+                      "bands"
+                      [ Join(Ref "tally_sums", [ "id", "g" ], kind) ] with
+                    Operands = [ o ] }
+
+            [ joined perGroup ""; joined perGroupSpared "-control" ]
+
+        let window =
+            Window
+                { PartitionBy = [ "total" ]
+                  OrderBy = [ "g", Asc ]
+                  Fn = RowNumber
+                  Of = "g"
+                  As = "r" }
+
+        tallied
+            "intsum-filter-sum"
+            "a filter on the sum drops the group past int32"
+            [ Filter(Binary(Lt, Col "total", int 100)) ]
+        @ tallied
+            "intsum-filter-key"
+            "a filter on the key drops the group past int32"
+            [ Filter(Binary(Ne, Col "g", int 1)) ]
+        @ pair
+            "intsum-page"
+            "a sorted page leaves the group past int32 out"
+            "tallies"
+            (Binary(Ne, Col "g", int 1))
+            [ Sort [ Slot.Lit "g", Desc ]; Limit(Slot.Lit 1, Slot.Lit 0) ]
+            paged
+        @ tallied
+            "intsum-keyless-count"
+            "a filter on the sum drops the group past int32, then a keyless count"
+            [ Filter(Binary(Lt, Col "total", int 100)); GroupBy([], [ agg "n" Count "g" ]) ]
+        @ tallied "intsum-project" "a projection leaves the sum out" [ Project [ "g", "g" ] ]
+        @ tallied
+            "intsum-derive-project"
+            "a derive reads the sum, and a projection keeps the derived column and not the sum"
+            [ Derive("large", Binary(Gt, Col "total", int 100))
+              Project [ "g", "g"; "large", "large" ] ]
+        @ tallied
+            "intsum-join-inner"
+            "an inner join drops the group past int32, which no band matches"
+            [ Join(Ref "bands", [ "g", "id" ], Inner) ]
+        @ tallied
+            "intsum-join-semi"
+            "a semi join drops the group past int32, which no band matches"
+            [ Join(Ref "bands", [ "g", "id" ], Semi) ]
+        @ fromBands "intsum-operand-inner" "bands inner-joined to a grouped operand whose int sum passes int32" Inner
+        @ fromBands "intsum-operand-left" "bands left-joined to a grouped operand whose int sum passes int32" Left
+        @ fromBands
+            "intsum-operand-semi"
+            "bands semi-joined to a grouped operand whose int sum passes int32: no operand column is kept"
+            Semi
+        @ fromBands
+            "intsum-operand-anti"
+            "bands anti-joined to a grouped operand whose int sum passes int32: no operand column is kept"
+            Anti
+        @ tallied
+            "intsum-min"
+            "a second grouping takes the least sum, which hides a sum past int32"
+            [ GroupBy([], [ agg "m" Min "total" ]) ]
+        @ tallied
+            "intsum-count"
+            "a second grouping counts the sums and reads none of them"
+            [ GroupBy([], [ agg "n" Count "total" ]) ]
+        @ pair
+            "intsum-max-negative"
+            "a second grouping takes the greatest sum, which hides a sum below -2^31"
+            "swings"
+            (Binary(Ne, Col "g", int 1))
+            [ GroupBy([], [ agg "m" Max "total" ]) ]
+            read
+        @ pair
+            "intsum-sum-cancels"
+            "a second grouping totals the sums, and a sum below -2^31 cancels against the rest"
+            "swings"
+            (Binary(Eq, Col "g", int 3))
+            [ GroupBy([], [ agg "s" Sum "total" ]) ]
+            read
+        // Steps that keep every row and every sum: each lowers, and the refusal survives it.
+        @ tallied
+            "intsum-regroup"
+            "a second grouping keyed on the sum keeps every sum"
+            [ GroupBy([ "total" ], [ agg "n" Count "g" ]) ]
+        @ tallied
+            "intsum-distinct"
+            "a distinct over the sums keeps every sum"
+            [ Project [ "total", "total" ]; Distinct ]
+        @ tallied "intsum-window" "a window partitioned by the sum keeps every row and the sum" [ window ]
+        @ tallied "intsum-keyed" "a keyed int sum as the last step" []
+
     /// Every fixture of the kit.
     let all: Fixture list =
         subset
@@ -1695,6 +1914,7 @@ module Fixtures =
         @ calendar
         @ distincts
         @ int64s
+        @ intSums
 
     // ---- reads above a row cap (DECISIONS.md D36) ----
 
@@ -1733,6 +1953,12 @@ module Fixtures =
                   As = "run" }
 
         let lowerChannel = fn Lower [ Col "channel" ]
+
+        let spans (id: string) (description: string) (pipeline: Transform list) =
+            { read id description pipeline with
+                Source = "spans" }
+
+        let perGroup = GroupBy([ "g" ], [ agg "total" Sum "v" ])
 
         [ read
               "capped-sort-window"
@@ -1776,4 +2002,24 @@ module Fixtures =
           read
               "capped-page"
               "a page that lowers whole: nothing left, nothing cut"
-              (page (Slot.Lit "id") Asc (Slot.Lit 2) (Slot.Lit 0)) ]
+              (page (Slot.Lit "id") Asc (Slot.Lit 2) (Slot.Lit 0))
+          // An int sum past 32 bits in a group a cut statement leaves out (DECISIONS.md D47): the reference
+          // refuses at the grouping, so the read is refused, by the reference's refusal or by name.
+          spans
+              "capped-intsum-derive"
+              "a grouping with an int sum past int32, a derive that stays local and a closing limit: the cut leaves the group out"
+              [ perGroup
+                Derive("half", Binary(Div, Col "total", int 2))
+                Limit(Slot.Lit 2, Slot.Lit 0) ]
+          spans
+              "capped-intsum-limit"
+              "a grouping with an int sum past int32 and a closing limit alone: the limit leaves the group out"
+              [ perGroup; Limit(Slot.Lit 2, Slot.Lit 0) ]
+          spans
+              "capped-intsum-within"
+              "the control: the groups inside int32 and within the cap, answered"
+              [ Filter(Binary(Le, Col "g", int 2)); perGroup; Limit(Slot.Lit 2, Slot.Lit 0) ]
+          spans
+              "capped-intsum-over-cap"
+              "the control: every sum inside int32, more groups than the cap"
+              [ Filter(Binary(Lt, Col "g", int 9)); perGroup; Limit(Slot.Lit 2, Slot.Lit 0) ] ]

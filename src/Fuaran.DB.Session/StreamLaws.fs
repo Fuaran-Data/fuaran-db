@@ -37,7 +37,8 @@ module StreamLaws =
           Columns = [ Field.create "a" IntType ]
           TimeoutSeconds = Some 30
           CaptureKey = if keyed then Some(SessionHash.digest "s" + "#k") else None
-          RowCap = None }
+          RowCap = None
+          PendingSum = None }
 
     /// A pipeline joining the grouped operand `o` on `a`.
     let private joinsOperand: Transform list = [ Join(Ref "o", [ "a", "a" ], Left) ]

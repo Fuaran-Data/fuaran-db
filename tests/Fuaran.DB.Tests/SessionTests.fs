@@ -2618,7 +2618,8 @@ let private int64Stream () : string =
             TimeoutSeconds = Some 30
             // the capture key spells the 64-bit value by its own tag (Hashing, DECISIONS.md D46)
             CaptureKey = Some(SessionHash.captureKey hash values)
-            RowCap = None },
+            RowCap = None
+            PendingSum = None },
           "2026-12-15T09:00:01Z"
       )
       SessionOp.ValuesRecorded("q", values)
@@ -2674,7 +2675,8 @@ let corpusRejects () : (string * string * string * string option * string) list 
                     Columns = [ Field.create "email" StringType ]
                     TimeoutSeconds = Some 30
                     CaptureKey = None
-                    RowCap = None },
+                    RowCap = None
+                    PendingSum = None },
                   "t"
               )
               SessionOp.ValuesRecorded("q", [ "@p0", Str "x" ]) ]
@@ -2850,6 +2852,70 @@ let rowCapTests =
               let ran = SessionWire.encodeOp (SessionOp.Ran("q", uncapped, "t"))
               Expect.isFalse (ran.Contains "rowCap") "absent when there is no cap"
               Expect.equal (SessionWire.decodeOp ran |> ok "decode") (SessionOp.Ran("q", uncapped, "t")) "reads back"
+
+          testCase "an int sum over a cut result is refused live and in replay, the record naming the sum (D47)"
+          <| fun _ ->
+              let now = clock ()
+              let resolve name = Error(EvalError.UnresolvedSource name)
+
+              // Three customers' totals under a ceiling of two: the limit of one would be filled, but a
+              // group left unread could hold its total past 32 bits.
+              let pipeline =
+                  [ GroupBy(
+                        [ "customer_id" ],
+                        [ { Name = "total"
+                            Fn = Sum
+                            Of = "amount"
+                            Weight = None } ]
+                    )
+                    Limit(Slot.Lit 1, Slot.Lit 0) ]
+
+              let s1, _ =
+                  Session.start
+                      actor
+                      cappedModel
+                      ReferenceDialect.dialect
+                      "1.0"
+                      "session-sum"
+                      "a-secret-the-host-keeps"
+                      (now ())
+                  |> ok "start"
+                  |> Session.request "q" analyst "orders" pipeline (now ())
+                  |> ok "request"
+
+              let s2, _ = s1 |> Session.lower "q" Bindings.none (now ()) |> ok "lower"
+
+              let s3, answered =
+                  s2
+                  |> Session.run "q" (engine cappedModel (ref 0)) now resolve Bindings.none
+                  |> ok "run"
+
+              let sum: PendingSum = { Column = "total"; Step = 1 }
+
+              match answered with
+              | Error(RunFailure.RowCapReached r) -> Expect.equal r.Sum (Some sum) "the cut names the sum"
+              | other -> failtestf "q: %A" other
+
+              let recorded = fst s3.State.Requests.["q"].Statement.Value
+              Expect.equal recorded.PendingSum (Some sum) "the record carries the sum"
+
+              let wire = Export.wire s3.Records
+              Expect.stringContains wire "\"pendingSum\":{\"column\":\"total\",\"step\":1}" "on the wire"
+
+              let _, state = SessionWire.read (Some s3.Head) wire |> ok "read"
+
+              match Session.replay state "q" with
+              | ReplayVerdict.Refused code -> Expect.equal code RowCapReached.code "refused again"
+              | other -> failtestf "replay: %A" other
+
+              let ran = SessionWire.encodeOp (SessionOp.Ran("q", recorded, "t"))
+              Expect.equal (SessionWire.decodeOp ran |> ok "decode") (SessionOp.Ran("q", recorded, "t")) "reads back"
+
+              // a record written before the sum was recorded replays as it was recorded
+              let older =
+                  SessionWire.encodeOp (SessionOp.Ran("q", { recorded with PendingSum = None }, "t"))
+
+              Expect.isFalse (older.Contains "pendingSum") "absent when there is no sum"
 
           testCase "a bundle states the trim, verifies by replay, and a bundle that hides it does not"
           <| fun _ ->
