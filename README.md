@@ -96,6 +96,12 @@ A distinct lowers as a grouping on every column, with no aggregate, where each c
 the reference's token does ([`DECISIONS.md`](DECISIONS.md) D45): never a float, on any dialect, and on SQL Server
 never a string, which it compares under the column's collation. A distinct refused names the column and the reason
 (`distinctNotLowered`) and runs locally, as every distinct did before.
+A 64-bit integer column (`int64`) is declared, read and written on every dialect ([`DECISIONS.md`](DECISIONS.md) D46):
+the engine's `BIGINT` / `bigint` reads as one, whole. Reads, null tests, sort, page and grouping keys, a distinct, a
+declared join on two `int64` keys, `Min`, `Max`, `Count` and `CountDistinct` lower. Arithmetic, `Sum`, `Mean`, a
+comparison with a float and a window reading one stay local, each by name (`int64NotLowered`, or the dialect's
+refusal), and so, until the reference's planner counts them total, do a comparison over one and a cast to one. An int
+key never joins an `int64` key: the reference matches no row across the two types.
 A table outside the engine's default schema is read by stating it: the host that builds the dialect states each
 such table's schema and name, and the provider names it in two parts wherever a statement names a table, each quoted
 by the dialect (`SchemaTables.state`, [`STABILITY.md`](STABILITY.md) 0.6.1). Nothing infers a schema by splitting a

@@ -33,6 +33,7 @@ read it, to `PostgreSql.decodeCell`. It needs PostgreSQL 11 or later, for `start
 | `timestamp` (microseconds) | `timestamp(6) without time zone` | `timestamp(4)` to `(6)`, `timestamp`, `timestamp without time zone` |
 | `timestamp` (nanoseconds) | refused | |
 | `decimal` | `numeric` | `numeric`, `decimal` |
+| `int64` | `bigint` | `bigint`, `int8` |
 
 The exact decimal is an unconstrained `numeric`, which holds the reference's value exactly. A value outside
 the .NET decimal's range is refused by `parameterValue` by name. A timestamp keeps the fractional digits
@@ -43,7 +44,6 @@ digits (a bare `timestamp` is the engine's default of six). A timestamp value tr
 unit: `parameterValue` binds a `DateTime` exact to the cell's fraction, and `decodeCell` writes the
 engine's value at the column's unit, refusing by name one finer than the unit rather than truncating it.
 The following read as no column type:
-- `bigint`, which outgrows int32.
 - `timestamp with time zone`, which carries an offset.
 - `character`, which compares with its padding ignored.
 - `money`, which formats by the session's locale.
@@ -102,6 +102,16 @@ A date binds as a `DateOnly`, and a timestamp as a `DateTime` of unspecified kin
   `min` over an integer, a `numeric` or a date. Order keys are written `NULLS LAST`. A string partition key lowers:
   read under `C`, strings partition by their bytes. The live leg runs the kit's `window-*` fixtures when armed; it is
   Pending at this decision, so these rest on PostgreSQL's documented window semantics and the reference-engine run.
+
+### The 64-bit integer (DECISIONS.md D46)
+
+An `int64` column is `bigint`, bound as the driver's own 64-bit integer and decoded whole. Over one, PostgreSQL lowers
+reads, null tests, sort, page and grouping keys, a distinct, a declared join on two `int64` keys, `Min`,
+`Max`, `Count` and `CountDistinct` (an int), and window partition and order keys. It refuses by name a
+window that reads one (`Lag`, `Lead`, `CumulSum`, `RollingSum`, `CumulMax`, `CumulMin`,
+`RollingMean`): not measured. Arithmetic, `Sum`, `Mean`, a comparison with a float, functions, `Coalesce`,
+`Case` and `InList` over one stay local whatever the dialect (`int64NotLowered`), and so, by the planner's
+totality verdict, do a comparison over one and a cast to one. The kit's `int64-*` fixtures run on the armed PostgreSQL leg.
 
 ## Every refusal it declares
 

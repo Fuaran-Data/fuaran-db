@@ -31,10 +31,11 @@ as its driver read it, to `SqlServer.decodeCell`.
 | `timestamp` (microseconds) | `datetime2(6)` | `datetime2(4)` to `(6)` |
 | `timestamp` (nanoseconds) | refused | `datetime2(7)`, `datetime2` |
 | `decimal` | `decimal(38, 10)` | `decimal`, `numeric`, `money`, `smallmoney` |
+| `int64` | `bigint` | `bigint` |
 
 The exact decimal is `decimal(38, 10)`: a value with more than ten digits after the point is rounded by
 the engine when it is stored, and a value outside the .NET decimal's range is refused by
-`parameterValue` by name. `bigint`, `datetimeoffset`, binary and spatial types read as no column type.
+`parameterValue` by name. `datetimeoffset`, binary and spatial types read as no column type.
 A timestamp keeps the fractional digits its unit states. `datetime2` holds at most seven (100 ns), so a
 nanosecond timestamp is refused by name (`typeRefusal`): `createTable` answers `Error` naming the column,
 and a nanosecond parameter is a refused construct. A reported timestamp keeps the unit its precision
@@ -106,6 +107,16 @@ spelled differently and nothing is pinned. Each case has a fixture, and each agr
 | A grouped operand's count after a left join | `count-operand-after-left-join` | null for the unmatched row, skipped by a count over it |
 | Rows beside values | `count-rows-and-values` | a count of a derived constant is the rows |
 | A distinct count past a null | `count-distinct-null` | the null skipped |
+
+### The 64-bit integer (DECISIONS.md D46)
+
+An `int64` column is `bigint`, bound as the driver's own 64-bit integer and decoded whole. Over one, SQL Server lowers
+reads, null tests, sort, page and grouping keys, a distinct, a declared join on two `int64` keys, `Min`,
+`Max`, `Count` and `CountDistinct` (an int), and window partition and order keys. It refuses by name a
+window that reads one (`Lag`, `Lead`, `CumulSum`, `RollingSum`, `CumulMax`, `CumulMin`,
+`RollingMean`): not measured. Arithmetic, `Sum`, `Mean`, a comparison with a float, functions, `Coalesce`,
+`Case` and `InList` over one stay local whatever the dialect (`int64NotLowered`), and so, by the planner's
+totality verdict, do a comparison over one and a cast to one. The kit's `int64-*` fixtures run on the armed SQL Server leg.
 
 ## Every refusal it declares
 

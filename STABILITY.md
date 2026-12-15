@@ -132,6 +132,30 @@ The slot also carries a distinct lowered as a grouping on every column (Phase 10
   `capped-distinct-local`; `conformance/` is re-emitted with them. `capped-distinct` keeps its id and pipeline and
   now agrees.
 
+The slot also carries the 64-bit integer column (Phase 109, DECISIONS.md D46):
+
+- **Breaking — `Fuaran.Core` moves to `0.48.0` and `Fuaran.Compute` to `0.53.0`, whose `ColumnType` gains
+  `Int64Type` and whose `Cell` gains `Int64` (Phase 109, DECISIONS.md D46).** A case added to a closed union is
+  breaking by the rule, though it arrives through the dependency: every exhaustive match a consumer writes over
+  `ColumnType` or `Cell` decides the new case, and a dialect written outside this repository must decide it in
+  `mapType`, `columnType`, `parameterValue`, `decodeCell`, `refuses` and `render`.
+- **Breaking — `Refusal` gains `Int64NotLowered of step: int * form: string * reason: string`, last, tag
+  `int64NotLowered` (Phase 109, DECISIONS.md D46).** A node over a 64-bit integer the provider keeps local names
+  its form (an operator, a function or an aggregate) and why. The remedy is `EvaluateInMemory`.
+- **Behavioural — a 64-bit integer reads and lowers where it is shown to agree (Phase 109, DECISIONS.md D46).**
+  Each dialect maps its 64-bit integer (`BIGINT`, `bigint`) to `Int64Type` and back. A column an engine reports
+  as one now reads as an `int64` where it read as no column, so a model seeded from it gains the column. Reads,
+  null tests, sort, page and grouping keys, a distinct, a declared join on two `int64` keys, `Min`, `Max`, `Count`
+  and `CountDistinct` lower; a count is an int, as before. Arithmetic, `Sum`, `Mean`, a comparison with a float,
+  functions and, on each engine dialect, a window reading one stay local, each by name. Nothing a consumer reads
+  today changes type.
+- **Wire — additive (Phase 109).** The session record gains the cell tag `int64`, its digits as canonical text,
+  and the model wire the column type `int64`. A record or a model that holds neither reads and writes the same
+  bytes. New vectors: `ops/13-add.json`, `session/streams/int64.jsonl` and two session rejects.
+- **Corpus (Phase 109).** The kit gains the tables `wide` and `anchors` and `Fixtures.int64s`, twenty-one fixtures
+  (`int64-*`). The write kit gains `ticks`, keyed by an `int64`, and two fixtures. `conformance/` is re-emitted
+  with them.
+
 - **Breaking — `Fuaran.Compute` moves to `0.52.0`, whose `ScalarFn` gains `DateTrunc` (Phase 99, DECISIONS.md
   D42).** A case added to a closed union is breaking by the rule, though it arrives through the dependency: every
   exhaustive match a consumer writes over `ScalarFn` decides the new case, and a dialect written outside this

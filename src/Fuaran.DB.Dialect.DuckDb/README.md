@@ -32,6 +32,7 @@ read it, to `DuckDb.decodeCell`.
 | `timestamp` (microseconds) | `TIMESTAMP` | `timestamp`, `timestamp without time zone`, `datetime` |
 | `timestamp` (nanoseconds) | refused | `timestamp_ns` (reported, refused by `typeRefusal`) |
 | `decimal` | `DECIMAL(38, 10)` | `decimal`, `numeric` |
+| `int64` | `BIGINT` | `bigint`, `int8`, `long` |
 
 The exact decimal is `DECIMAL(38, 10)` (bare `DECIMAL` in DuckDB defaults to `DECIMAL(18, 3)`). A value
 outside the exact .NET `decimal` range is refused by `parameterValue` by name without rounding or
@@ -42,7 +43,7 @@ overflowing precision.
 A timestamp keeps the unit its precision states (`TIMESTAMP_S`, `TIMESTAMP_MS`, `TIMESTAMP`). Because
 DuckDB's standard `TIMESTAMP` keeps six fractional digits (1 microsecond) and .NET `DateTime` keeps 100 ns
 ticks, a nanosecond timestamp is refused by name (`typeRefusal`). The following read as no column type:
-- `BIGINT` / `HUGEINT`, which outgrow int32.
+- `HUGEINT`, which outgrows 64 bits, and the unsigned integers.
 - `TIMESTAMPTZ` / `TIMESTAMP WITH TIME ZONE`, which carries an offset.
 - `BLOB`, `UUID`, nested types and every other type.
 
@@ -87,6 +88,16 @@ server infrastructure.
   the reference's starts from zero; a decimal total over the row and the two before it; and a running `max` or `min`
   over an integer, a decimal or a date. Order keys are written `NULLS LAST`. Each runs in process against its kit
   fixture (`window-*`).
+
+### The 64-bit integer (DECISIONS.md D46)
+
+An `int64` column is `BIGINT`, bound as the driver's own 64-bit integer and decoded whole. Over one, DuckDB lowers
+reads, null tests, sort, page and grouping keys, a distinct, a declared join on two `int64` keys, `Min`,
+`Max`, `Count` and `CountDistinct` (an int), and window partition and order keys. It refuses by name a
+window that reads one (`Lag`, `Lead`, `CumulSum`, `RollingSum`, `CumulMax`, `CumulMin`,
+`RollingMean`): not measured. Arithmetic, `Sum`, `Mean`, a comparison with a float, functions, `Coalesce`,
+`Case` and `InList` over one stay local whatever the dialect (`int64NotLowered`), and so, by the planner's
+totality verdict, do a comparison over one and a cast to one. The kit's `int64-*` fixtures run in process on every run.
 
 ## Every refusal it declares
 

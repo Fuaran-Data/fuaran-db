@@ -1,5 +1,107 @@
 # Fuaran.DB — decisions (newest first)
 
+## 2026-12-15 — D46: a 64-bit integer column is declared, read and lowered where it is shown to agree (Phase 109)
+
+Core `0.48.0` adds the 64-bit integer to the column model: `ColumnType.Int64Type` (tag `int64`), `Cell.Int64` and
+its vector. Compute `0.53.0` reads it. This entry raises both pins and states, per dialect, what reads and what lowers
+over the type. Breaking in the `0.9.0` draft slot, through the dependency and in this package. `ColumnType` and
+`Cell` are closed unions that each gained a case, so every exhaustive match a consumer writes over them breaks.
+`Refusal` gains `Int64NotLowered of step * form * reason`. `Construct` is unchanged.
+
+1. **What the reference computes.** Read from Compute `0.53.0`:
+   - *Comparison:* an int64 compares exactly with an int64, an int or a decimal. Against a float it is a
+     `TypeError`: nothing reads an int64 as a float without being asked.
+   - *Equality:* in a join key, a grouping key, a set verb and a distinct, an int64 equals only an int64 of the
+     same value. An int64 key against an int key matches no row.
+   - *Arithmetic:* `Add`, `Sub`, `Mul` and `Mod` are exact and refused past 64 bits. `Div` is refused.
+   - *Aggregates:* `Sum` is exact. It refuses with `sum overflowed int64: <exact total>` where a running total
+     leaves the range, in row order. `Count` and `CountDistinct` answer an int. `Mean` reads each value at its
+     nearest double.
+   - *Windows:* `CumulSum` and `RollingSum` are exact, with their own overflow refusal.
+   - *Casts:* from an int to an int64 is exact.
+2. **The type map.**
+
+   | Dialect | Engine type ↔ `Int64Type` | Left unmapped |
+   |---|---|---|
+   | DuckDB | `BIGINT` (`INT8`, `LONG`) | `HUGEINT`, which outgrows 64 bits; the unsigned integers |
+   | PostgreSQL | `bigint` (`int8`) | |
+   | SQL Server | `bigint` (8 bytes in a key) | |
+
+   `decodeCell` answers an int64 for the engine's 64-bit integer, whole. An int column still narrows the engine's
+   bigint (an int `Sum`) and refuses past 32 bits, as before. A parameter of the type binds as the driver's own
+   64-bit integer, typed as the engine's bigint.
+3. **What lowers, on every dialect.**
+   - Reads, `IsNull`, sort and page keys, and grouping keys.
+   - A distinct (D45: an integer compares as the token does).
+   - A declared join on two int64 keys.
+   - `Min` and `Max`, which answer an int64. `Count` and `CountDistinct`, which answer an int.
+   - Window partition and order keys.
+
+   A comparison over an int64 (with an int, an int64 or a decimal) and a cast of an int to one stay local:
+   Compute `0.53.0`'s planner does not yet count either total (`Plan.isTotal`), so the provider's totality check
+   refuses them as `mayRefuse`. Each dialect already admits the parameter and the cast from an int, and each
+   fixture's rows agree. A planner that counts them total lowers them with no change here.
+4. **What stays local, and why.** Each refusal is named, and none is a bare `VerbNotLowered`.
+   - `Int64NotLowered`, whatever the dialect:
+     - `Add`, `Sub`, `Mul` and `Mod`: "the reference answers int64 arithmetic exactly and refuses a result outside
+       the int64 range in its own words, where an engine raises its own error or answers a wider number".
+     - `Div`: the reference refuses it; `Cast(float, …)` or `Quotient` states the reading.
+     - A comparison with a float or another type: the reference refuses it.
+     - A scalar function, `Coalesce`, `Case` and `InList` over an int64: not measured.
+     - `Sum`: the reference refuses where a running total leaves the range in row order, even where the whole
+       total is back inside it. The fixture `int64-sum-running-total-local` holds the largest value, then 1, then
+       the smallest, whose total is 0. A statement's rows carry no order, so no engine is shown to keep that rule.
+     - `Mean`: each value is read at its nearest double and summed in the reference's own order.
+   - On each engine dialect, a window reading an int64 (`Lag`, `Lead`, `CumulSum`, `RollingSum`, `CumulMax`,
+     `CumulMin`, `RollingMean`), refused by name: "not measured". The reference dialect lowers it.
+   - A cast from an int64, or to one from anything but an int: `ConstructExcluded Cast`, as before. An exact
+     rounding of one, and `Median`, `StdDev`, `First` and `Last`, stay excluded as before.
+5. **Keys of two types.** An int key against an int64 key matches no row in the reference, so it must never lower
+   as a join that matches.
+   - The model rules refuse a relation declared on the two (`DB-JOIN-KEY-TYPE`).
+   - The policy refuses an undeclared join (`FDB-PIPE-UNRELATED-JOIN`).
+   - A host that skips the rules meets the provider's refusal, `Untyped "join keys … are of two types"`, which
+     stays. A test pins it on every dialect, beside the reference's empty answer.
+
+   The route is `Cast(int64, …)` of the int key. The reference matches it. Every dialect admits the cast, but the
+   derived key traces to no model column, so the policy refuses the join (`FDB-PIPE-UNRESOLVED-JOIN-KEY`): the
+   route does not lower. The route that lowers is a model change: declare the column an int64 at its source.
+6. **Nothing changes type under a consumer.** No int64 widens to a float in silence. An int column, an int `Sum`,
+   `Count` and `CountDistinct` read as they did. A column an engine reports as a bigint now reads as an int64
+   where it read as no column. `Drift` names an int declared over a reported bigint, and the reverse, as a retyped
+   column (`Schema.diff`). The model rules admit an int64 wherever they admit an int: as a key, a join key, a
+   measure and a fingerprint's change column.
+7. **The append.** A key or a serial position may be an int64 (D34 item 3, amended). The kit gains `ticks`, keyed
+   by one, with an admitted append at both extremes and past 2^53, and a null key refused.
+8. **The wires.** The session record gives the int64 cell its own tag, `{"$type":"int64","v":"<digits>"}`. The
+   digits are canonical text: no sign before a positive value, no leading zero, inside the range. The capture key
+   spells the value `l:<digits>`. The model wire carries the type by its tag, `int64`. New vectors:
+   - `wire-fixtures/ops/13-add.json`, an int64 column;
+   - `session/streams/int64.jsonl`, a recorded value past 2^53 and rows at both extremes beside a null;
+   - two rejects, a signed digit string and one past the range.
+
+   The session vectors that moved only in `providerVersion` were left as they were.
+9. **The evidence.**
+   - The kit gains `wide` and `anchors` and 21 fixtures, re-emitted under `conformance/`. The values are past
+     32 bits and past 2^53, of both signs, with both extremes and a null.
+   - DuckDB runs the fixtures in process. PostgreSQL and SQL Server run them on their armed legs.
+   - The differential fuzzer's orders carry an int64 column with the same values, and every third variant adds a
+     step over it.
+   - The placement sample's orders carry one, drawn from no state, so every other drawn case is as before.
+   - The request-text law reads a bound int64 past the 32-bit range as text it must not find.
+10. **The two reopen clauses.**
+    - *D36 (1), when Core gains a 64-bit integer:* answered, unchanged. The sentinel and the cap stay an int
+      parameter. `MaxRows` and a pipeline's `Limit` are ints, so neither passes `Int32.MaxValue`, and the
+      conservative read at `Int32.MaxValue` stands.
+    - *D34 (3), when Core gains a 64-bit integer:* answered by the amendment to its item 3.
+
+    `proofs/proofs-kit.json` stays at `0.47.1`: the proof kit is pinned apart from the library's pins, and this
+    phase leaves it.
+
+*Reopen* (3) when the planner counts a comparison over an int64 total: the comparisons then lower, and each needs a
+fixture on every engine leg; (4) when a fixture shows an engine agree with the reference on a construct this item
+keeps local.
+
 ## 2026-12-14 — D45: a distinct lowers as a grouping on every column, where each column compares as the token does (Phase 107)
 
 D4 left `Distinct` unlowered: the reference's identity is the canonical token, which SQL's does not share, and it was
@@ -790,7 +892,9 @@ open across a boundary. Breaking, so `<Version>` advances to `0.9.0`.
    Phase 101 reads by it.
 3. **No new column type.** Core's closed `ColumnType` carries what the write needs: a serial position is an `int`
    (to 2^31 - 1), or a `decimal`, which is exact and wider; stored text is a `string`. A native 64-bit integer is
-   Core's to add, not this domain's.
+   Core's to add, not this domain's. *Amended 2026-12-15 (D46):* Core `0.48.0` added it, so a key or a serial
+   position may now be an `int64`, bound as the engine's 64-bit integer and read back whole. The check is
+   unchanged: it reads each column's type from the model.
 4. **The check, before any statement exists** (`Append.admit`, codes `DB-WRITE-*`). A writer is its own value,
    `Writer { Principal; Writable }`, naming the classifications it may write: a read grant is not a write grant,
    and a writer that names none writes nothing (`DB-WRITE-NONE`, checked first). In order, the check refuses: a
