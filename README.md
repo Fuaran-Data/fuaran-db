@@ -41,7 +41,7 @@ Pre-release, on the `0.x` line. 0.1.0, 0.2.0, 0.3.0, 0.4.0, 0.5.0, 0.6.0, 0.6.1,
 `Fuaran.DB.Session`) are tagged and on nuget.org, pushed from their `v*` tags by
 [`publish-packages.yml`](.github/workflows/publish-packages.yml) (`Fuaran.DB.Dialect.DuckDb` joined as the seventh package in `0.8.0`); the standing version is the one
 [`STABILITY.md`](STABILITY.md) heads, marked DRAFT while it is an untagged draft slot. Every dependency restores from nuget.org, at `Fuaran.Core.*` 0.48.0 and
-`Fuaran.Compute.*` 0.53.0.
+`Fuaran.Compute.*` 0.54.0 (whose mathematics restores at 0.55.0).
 
 `Fuaran.DB` holds the dataset model: its node kinds and op vocabulary, the model rules, the
 check of a pipeline against a model (which follows each join key through renames, joins and the groupings that

@@ -103,8 +103,17 @@ public feed, names one contract and is never repacked: a change after that point
 
 ### 0.10.1 — DRAFT
 
-Draft slot opened ahead of tagged `v0.10.0`, for the cut law held to what DECISIONS.md D36.3 says. No public member is
-added or removed, no wire moves, and no read is answered differently.
+Draft slot opened ahead of tagged `v0.10.0`, for the cut law held to what DECISIONS.md D36.3 says, and for the
+`Fuaran.Compute` 0.54.0 line (DECISIONS.md D48). No public member is added or removed, no wire moves, and no read is
+answered differently.
+
+- **Dependency — built on `Fuaran.Core.*` 0.48.0 and `Fuaran.Compute.*` 0.54.0 (Phase 120, DECISIONS.md D48).**
+  `Fuaran.Compute.DataFrame` and `Fuaran.Compute.PipelineQuery` move from 0.53.0; Core does not move. Neither moves a
+  public surface, and the surface guard reports each of the seven packages here unchanged against `v0.10.0`. The
+  mathematics `DataFrame` 0.54.0 depends on (`Fuaran.Compute.Distributions`, `.Regression`, `.Elementary`, `.Solvers`,
+  `.LinearAlgebra`) now restores at 0.55.0, from a repository of its own. A consumer that pins `Fuaran.Compute.*` itself
+  raises that pin to 0.54.0 (a pin below it is a downgrade the restore reports, NU1605), and one that pins any of the
+  five mathematics ids raises it to 0.55.0. One that pins neither does nothing.
 
 - **Behavioural — `PlacementLaws.cutVerdict`, and so `PlacementLaws.cutLaws`, accept a trim that missed a row the
   reference refuses (DECISIONS.md D36.3, D36.4).** The trim is held to the rows the reference does not refuse: as many as

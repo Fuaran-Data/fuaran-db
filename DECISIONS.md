@@ -1,5 +1,31 @@
 # Fuaran.DB — decisions (newest first)
 
+## 2026-12-20 — D48: the Compute line is 0.54.0, and its mathematics is taken at the line DataFrame names (Phase 120)
+
+Every package here pinned `Fuaran.Compute.DataFrame` and `Fuaran.Compute.PipelineQuery` at 0.53.0. A consumer that
+moved its own `DataFrame` pin to 0.54.0 then restored `PipelineQuery` 0.53.0 beside it: two versions of packages one
+repository releases together. No public surface moves, so the `0.10.1` draft slot carries it.
+
+1. **The line is `Fuaran.Compute.*` 0.54.0 on `Fuaran.Core.*` 0.48.0.** Read at the decision from nuget.org and from the
+   producer's tag: Compute's `v0.54.0` pins Core 0.48.0, so the Core line does not move. Its release record says
+   `DataFrame` and `PipelineQuery` move no public surface, and the raise compiled with no error and no warning. The
+   surface guard, over each of the seven packages packed at the raise against the same package at `v0.10.0` from
+   nuget.org, reports every surface unchanged, so the slot's class stays a patch and the conformance corpus is not
+   re-emitted.
+2. **The raise brings a second producing repository into the graph.** At 0.54.0 the pinned mathematics left the
+   Compute repository: `DataFrame` 0.54.0 names `Fuaran.Compute.Distributions` and `Fuaran.Compute.Regression` at
+   0.55.0, published from a repository of their own, and they bring `Fuaran.Compute.Elementary`, `.Solvers` and
+   `.LinearAlgebra` at 0.55.0. At 0.53.0 all five came from the Compute repository at 0.53.0. The assets file of every
+   project in the solution holds one version per producing repository: Core 0.48.0, Compute 0.54.0, the mathematics
+   0.55.0 (`Fuaran.DB.Tests.Released` holds the released `0.6.0` graph, one version per family, as it was built).
+3. **The mathematics is not pinned here.** No project references it; it arrives at the version `DataFrame` names. A
+   version property with `PackageVersion` items for the five ids pins nothing a restore reads unless transitive
+   pinning is on, and transitive pinning was measured: packed at the raise, it adds from 6 (`Fuaran.DB`) to 16 (each
+   dialect and the conformance kit) dependencies to every package's nuspec, every transitively pinned Core, Compute
+   and FSharp.Core id among them. That widens what a consumer resolves for nothing the graph needs. One property per
+   producing repository (D14.1) stays the rule for the repositories this one references; a repository reached only
+   through another's package is held to one version by that package, and the assets listing shows it is.
+
 ## 2026-12-15 — D47: an int sum past 32 bits is refused whatever step follows it (Phase 111)
 
 The reference totals an int `Sum` in 64 bits and refuses it at the grouping, `sum overflowed int32: <total>`, when a
