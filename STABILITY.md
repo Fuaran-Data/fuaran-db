@@ -1,7 +1,7 @@
 # Fuaran.DB — API stability
 
 **Status:** pre-release, on the `0.x` line. The package version is single-sourced from `<Version>` in
-`Directory.Build.props` (which `pack.ps1` reads). 0.1.0, 0.2.0, 0.3.0, 0.4.0, 0.5.0, 0.6.0, 0.6.1, 0.7.0, 0.8.0, 0.9.0, 0.10.0 and 0.10.1 are tagged and published on nuget.org, so each
+`Directory.Build.props` (which `pack.ps1` reads). 0.1.0, 0.2.0, 0.3.0, 0.4.0, 0.5.0, 0.6.0, 0.6.1, 0.7.0, 0.8.0, 0.9.0, 0.10.0, 0.10.1 and 0.10.2 are tagged and published on nuget.org, so each
 names one contract and is never repacked. A version headed DRAFT below, when there is one, is untagged and pinned by
 no public consumer: it is a **draft slot**, which an additive change rides and a change of a higher class
 advances.
@@ -102,10 +102,10 @@ public feed, names one contract and is never repacked: a change after that point
 
 ## Versions
 
-### 0.10.2 (DRAFT)
+### 0.10.2
 
 Opened ahead of tagged `v0.10.1`, for a narrowed scan that costs in proportion to its rows on SQL Server (Phase 121,
-DECISIONS.md D49). No public member is removed, no wire moves, and no read is answered differently.
+DECISIONS.md D49). No public member is removed, no wire moves, and no read is answered differently. Tagged `v0.10.2` and published on nuget.org.
 
 - **Behavioural — `SqlServer.dialect` no longer narrows a grouped operand's scan (DECISIONS.md D49).** Where a
   statement is a chain of common table expressions, the scan of a grouped operand was narrowed by the keys of the
