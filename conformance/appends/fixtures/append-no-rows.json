@@ -1,1 +1,1 @@
-{"description":"an append of no row","id":"append-no-rows","kit":"0.10.1","refused":"DB-WRITE-NO-ROWS","request":{"columns":["stream","version","kind","payload"],"rows":[],"table":"events"},"writer":{"principal":"ledger-writer","writable":["public","restricted"]}}
+{"description":"an append of no row","id":"append-no-rows","kit":"0.10.2","refused":"DB-WRITE-NO-ROWS","request":{"columns":["stream","version","kind","payload"],"rows":[],"table":"events"},"writer":{"principal":"ledger-writer","writable":["public","restricted"]}}

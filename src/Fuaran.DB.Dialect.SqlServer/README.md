@@ -92,6 +92,16 @@ own select grouped on the join's keys, spelled by the renderer as any other righ
 the left side's. Nothing in the dialect changes for it: every construct inside the operand is asked about
 exactly as it is in the pipeline.
 
+The operand's scan is read as written (`DECISIONS.md` D49). Where the statement is a chain of common table
+expressions, the other dialects narrow that scan to the keys of the relation it joins, a
+`WHERE EXISTS (SELECT 1 FROM <left> WHERE …)` before the grouping (`DECISIONS.md` D28); this dialect withholds it
+(`Narrowing.withheld`). SQL Server expands a common table expression at each reference, so the narrowing re-read the
+joined relation once for each row it tested, under a plan compiled for the rows of the first parameters it saw, and
+the page reads grew faster than the rows. Read as written, a day's rows joined to three grouped operands read
+pages in proportion to the rows on one cached plan, measured from the server's own page counts by the armed leg. The
+engine seeks an operand by the join's key on its own where an index leads with it. The rows are the same either way:
+`operand-left-filtered` in the kit holds that.
+
 ### `Count` against the reference
 
 `COUNT(x)` counts the present values of `x` and answers `int`, which is the reference's `Count`; nothing is

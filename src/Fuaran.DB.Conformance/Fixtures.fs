@@ -1163,7 +1163,16 @@ module Fixtures =
                   [ operand
                         "customer_attributes"
                         "customers"
-                        [ GroupBy([ "id" ], [ agg "tier" Max "tier"; agg "name" Max "name" ]) ] ] } ]
+                        [ GroupBy([ "id" ], [ agg "tier" Max "tier"; agg "name" Max "name" ]) ] ] }
+          // A dialect narrows the operand's scan by the filtered customers' keys, or reads it as written
+          // (DECISIONS.md D28, D49): the rows are the same either way.
+          { fixture
+                "operand-left-filtered"
+                "customers past the first, left-joined to their orders grouped on the customer key"
+                "customers"
+                [ Filter(gt (Col "id") (int 1))
+                  Join(Ref "orders_per_customer", [ "id", "cust" ], Left) ] with
+              Operands = [ perCustomer ] } ]
 
     /// `Count` against the reference on every null shape (DECISIONS.md D16): a group whose values are all
     /// null, a mixed group, no input at all with and without keys, nulls in a grouping key, the rows

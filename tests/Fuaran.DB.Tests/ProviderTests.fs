@@ -2470,7 +2470,18 @@ let tests =
               match Policy.admitWith semiModel subject [ opA; opB ] (Ref "facts") pipeline with
               | Error r -> failtestf "admit: %s" (Policy.describe r)
               | Ok admitted ->
+                  // SQL Server withholds the narrowing (DECISIONS.md D49): each operand reads its table as
+                  // written, and the filtered outer source is named once, by the join that reads it.
                   match FoldSplit.lower admitted SqlServer.dialect Bindings.none with
+                  | Error r -> failtestf "lower: %s" (Refusal.describe r)
+                  | Ok l ->
+                      Expect.isFalse (l.Statement.Text.Contains "EXISTS") "no operand's scan is narrowed"
+
+                      Expect.isNone
+                          (PlacementLaws.requestTextIn SqlServer.dialect semiModel l.Statement)
+                          "single-occurrence parameters and no request text"
+
+                  match FoldSplit.lower admitted PostgreSql.dialect Bindings.none with
                   | Error r -> failtestf "lower: %s" (Refusal.describe r)
                   | Ok l ->
                       let sql = l.Statement.Text
@@ -2479,7 +2490,7 @@ let tests =
                       let existsMatches =
                           System.Text.RegularExpressions.Regex.Matches(
                               sql,
-                              @"WHERE EXISTS \(SELECT 1 FROM \[t\d+\] WHERE "
+                              "WHERE EXISTS \\(SELECT 1 FROM \"t\\d+\" WHERE "
                           )
 
                       Expect.equal
@@ -2498,7 +2509,7 @@ let tests =
                       // Both operands must share the SAME outer filtered CTE (O(K), not nested O(2^K)).
                       let targets =
                           [ for m in existsMatches ->
-                                System.Text.RegularExpressions.Regex.Match(m.Value, @"\[t\d+\]").Value ]
+                                System.Text.RegularExpressions.Regex.Match(m.Value, "\"t\\d+\"").Value ]
 
                       Expect.equal
                           (targets |> List.distinct |> List.length)
@@ -2506,7 +2517,7 @@ let tests =
                           (sprintf "both grouped operands must semi-join against the same outer CTE, got %A" targets)
 
                       Expect.isNone
-                          (PlacementLaws.requestTextIn SqlServer.dialect semiModel l.Statement)
+                          (PlacementLaws.requestTextIn PostgreSql.dialect semiModel l.Statement)
                           "single-occurrence parameters and no request text"
 
           testCase
@@ -2679,10 +2690,16 @@ let tests =
                                   Expect.isNone l.Split.Boundary "all steps lower"
                                   Expect.stringStarts l.Statement.Text "WITH " "CTE emitted"
 
-                                  Expect.stringContains
-                                      l.Statement.Text
-                                      "WHERE EXISTS (SELECT 1 FROM "
-                                      "semi-join pushed into grouped operand"
+                                  // Narrowed where the dialect narrows, and only there (DECISIONS.md D49): one
+                                  // `EXISTS` for the narrowing, and one for a semi or anti join itself.
+                                  Expect.equal
+                                      (Regex.Matches(l.Statement.Text, "EXISTS \\(SELECT 1 FROM ").Count)
+                                      ((if Narrowing.narrows dialect then 1 else 0)
+                                       + (if kind = Semi || kind = Anti then 1 else 0))
+                                      (sprintf
+                                          "%s %A: the grouped operand's scan is narrowed as the dialect says"
+                                          dialect.Name
+                                          kind)
 
                                   Expect.isNone
                                       (PlacementLaws.requestTextIn dialect m l.Statement)
@@ -2741,7 +2758,7 @@ let tests =
                       [ Pick.Left "c1", col "c1" "entity_id" IntType; Pick.Right "c5", sumOut ]
                   )
 
-              let partialSql = Render.text SqlServer.dialect [] partialJoin
+              let partialSql = Render.text PostgreSql.dialect [] partialJoin
               Expect.isFalse (partialSql.Contains("WHERE EXISTS")) "uncovered partial-key grouping stays untouched"
 
               // 2. Keyless aggregate: GROUP BY () -> must NOT push semi-join.
@@ -2756,7 +2773,7 @@ let tests =
                       [ Pick.Left "c1", col "c1" "entity_id" IntType; Pick.Right "c5", sumOut ]
                   )
 
-              let keylessSql = Render.text SqlServer.dialect [] keylessJoin
+              let keylessSql = Render.text PostgreSql.dialect [] keylessJoin
               Expect.isFalse (keylessSql.Contains("WHERE EXISTS")) "keyless aggregate stays untouched"
 
               // 3. Derived grouping key: key computed via Derive (not traceable to Scan) -> must NOT push semi-join.
@@ -2781,7 +2798,7 @@ let tests =
                       [ Pick.Left "c1", col "c1" "entity_id" IntType; Pick.Right "c5", sumOut ]
                   )
 
-              let derivedSql = Render.text SqlServer.dialect [ IntType ] derivedJoin
+              let derivedSql = Render.text PostgreSql.dialect [ IntType ] derivedJoin
               Expect.isFalse (derivedSql.Contains("WHERE EXISTS")) "derived grouping key stays untouched"
 
               // 4. RIGHT JOIN and FULL OUTER JOIN over covered grouping -> must NOT push semi-join (would drop unmatched right groups).
@@ -2798,7 +2815,7 @@ let tests =
                           [ Pick.Left "c1", col "c1" "entity_id" IntType; Pick.Right "c5", sumOut ]
                       )
 
-                  let outerSql = Render.text SqlServer.dialect [] outerJoin
+                  let outerSql = Render.text PostgreSql.dialect [] outerJoin
 
                   Expect.isFalse
                       (outerSql.Contains("WHERE EXISTS"))
@@ -2821,14 +2838,81 @@ let tests =
                       [ Pick.Left "c1", col "c1" "entity_id" IntType; Pick.Right "c5", sumOut ]
                   )
 
-              let compositeSql = Render.text SqlServer.dialect [] compositeJoin
+              let compositeSql = Render.text PostgreSql.dialect [] compositeJoin
 
               Expect.stringContains
                   compositeSql
-                  "WHERE EXISTS (SELECT 1 FROM [t1] WHERE "
+                  "WHERE EXISTS (SELECT 1 FROM \"t1\" WHERE "
                   "composite covered keys push semi-join"
 
-              Expect.stringContains compositeSql " AND " "composite semi-join compares both keys" ]
+              Expect.stringContains compositeSql " AND " "composite semi-join compares both keys"
+
+          // The text of a narrowed scan on each dialect (Phase 121, DECISIONS.md D49): PostgreSQL and DuckDB
+          // narrow a grouped operand's scan by the joined relation's keys; SQL Server reads it as written.
+          testCase "a grouped operand's scan is narrowed on PostgreSQL and DuckDB and read as written on SQL Server"
+          <| fun _ ->
+              let col alias name ty =
+                  { Alias = alias
+                    Field = Field.create name ty }
+
+              let day =
+                  Relation.Where(
+                      Relation.Scan(
+                          "FACTS",
+                          [ "ENTITY_ID", col "c1" "entity_id" IntType; "DAY", col "c2" "day" DateType ]
+                      ),
+                      Scalar.Operator(Eq, Scalar.Column "c2", Scalar.Parameter 0)
+                  )
+
+              let total = col "c5" "total" FloatType
+
+              let grouped =
+                  Relation.Aggregate(
+                      Relation.Scan(
+                          "EVENTS",
+                          [ "ENTITY_ID", col "c3" "entity_id" IntType; "VAL", col "c4" "val" FloatType ]
+                      ),
+                      [ "c3", col "c3" "entity_id" IntType ],
+                      [ Sum, "c4", total ],
+                      false
+                  )
+
+              let form =
+                  Relation.Join(
+                      day,
+                      grouped,
+                      Left,
+                      [ "c1", "c3" ],
+                      [ Pick.Left "c1", col "c1" "entity_id" IntType; Pick.Right "c5", total ]
+                  )
+
+              // Any dialect may withhold it; PostgreSQL withheld spells what SQL Server's text says.
+              let withheld = Narrowing.withheld PostgreSql.dialect
+
+              let narrowed =
+                  "WITH 't1' AS (SELECT 'ENTITY_ID' AS 'c1', 'DAY' AS 'c2' FROM 'FACTS'), 't2' AS (SELECT 'c1', 'c2' FROM 't1' WHERE ('c2' = $1)), 't3' AS (SELECT 'ENTITY_ID' AS 'c3', 'VAL' AS 'c4' FROM 'EVENTS'), 't4' AS (SELECT 'c3', 'c4' FROM 't3' WHERE EXISTS (SELECT 1 FROM 't2' WHERE 't2'.'c1' = 't3'.'c3')), 't5' AS (SELECT 'c3' AS 'c3', sum('c4') AS 'c5' FROM 't4' GROUP BY 'c3') SELECT 't2'.'c1' AS 'c1', 't5'.'c5' AS 'c5' FROM 't2' LEFT JOIN 't5' ON 't2'.'c1' = 't5'.'c3'"
+                      .Replace("'", "\"")
+
+              let pins =
+                  [ SqlServer.dialect,
+                    "WITH [t1] AS (SELECT [ENTITY_ID] AS [c1], [DAY] AS [c2] FROM [FACTS]), [t2] AS (SELECT [c1], [c2] FROM [t1] WHERE ([c2] = @p0)), [t3] AS (SELECT [ENTITY_ID] AS [c3], [VAL] AS [c4] FROM [EVENTS]), [t4] AS (SELECT [c3] AS [c3], SUM([c4]) AS [c5] FROM [t3] GROUP BY [c3]) SELECT [t2].[c1] AS [c1], [t4].[c5] AS [c5] FROM [t2] LEFT JOIN [t4] ON [t2].[c1] = [t4].[c3]"
+                    PostgreSql.dialect, narrowed
+                    DuckDb.dialect, narrowed
+                    withheld,
+                    "WITH 't1' AS (SELECT 'ENTITY_ID' AS 'c1', 'DAY' AS 'c2' FROM 'FACTS'), 't2' AS (SELECT 'c1', 'c2' FROM 't1' WHERE ('c2' = $1)), 't3' AS (SELECT 'ENTITY_ID' AS 'c3', 'VAL' AS 'c4' FROM 'EVENTS'), 't4' AS (SELECT 'c3' AS 'c3', sum('c4') AS 'c5' FROM 't3' GROUP BY 'c3') SELECT 't2'.'c1' AS 'c1', 't4'.'c5' AS 'c5' FROM 't2' LEFT JOIN 't4' ON 't2'.'c1' = 't4'.'c3'"
+                        .Replace("'", "\"") ]
+
+              for d, expected in pins do
+                  Expect.equal (Render.text d [ DateType ] form) expected d.Name
+
+              Expect.isFalse (Narrowing.narrows SqlServer.dialect) "SQL Server withholds the narrowing"
+              Expect.isTrue (Narrowing.narrows PostgreSql.dialect) "PostgreSQL narrows"
+              Expect.isTrue (Narrowing.narrows DuckDb.dialect) "DuckDB narrows"
+              Expect.isFalse (Narrowing.narrows withheld) "withheld on any dialect"
+              Expect.isFalse (Narrowing.narrows (Narrowing.withheld withheld)) "withholding twice is withholding once"
+
+              for c in [ Construct.Join Semi; Construct.EmptyList; Construct.Aggregate Sum ] do
+                  Expect.equal (withheld.Refuses c) (PostgreSql.dialect.Refuses c) "its refusals are the dialect's" ]
 
 // ---- the one write (Phase 100, DECISIONS.md D34) ----
 

@@ -26,11 +26,12 @@ public feed, names one contract and is never repacked: a change after that point
   `Drift`, `ModelWire`, `AiTools` and `Append`.
 - **The public F# surface of `Fuaran.DB.Provider`**: `Construct`, `Scalar`, `Output`, `Pick`,
   `Relation`, `Parameter`, `Statement`, `Dialect`, `Refusal`, `Bindings`, `SplitReport`, `Lowered`,
-  `PlacementCase`, `TableProbe`, `Probe`, `ProbeRefusal`, `SchemaTable`, `SchemaQuoting`, `ValueTypeMap`, the write's
+  `PlacementCase`, `TableProbe`, `Probe`, `ProbeRefusal`, `SchemaTable`, `SchemaQuoting`, `ValueTypeMap`,
+  `UnnarrowedRefusals`, the write's
   `AppendForm`, `WriteStatement` and `WriteRefusal`, the read's `Answer`, `Unanswered`, `RowCapReached` and
   `PlacementLaws.CutVerdict`, and the functions of
   `Relation`, `Statement`, `Render`, `Refusal`, `Bindings`, `FoldSplit`, `PlacementLaws`, `Probe`, `SchemaTables`, `ParameterTypes`,
-  `Write`, `WriteRefusal` and `RowCapReached`. Every package in the repository is cut at the one version.
+  `Narrowing`, `Write`, `WriteRefusal` and `RowCapReached`. Every package in the repository is cut at the one version.
 - **The public F# surface of `Fuaran.DB.Session`**: `ResultDigest`, `SessionHeader`, `StatementRecord`,
   `WithheldPart`, `OperandRecord`, `SessionOp`, `SchemaEntry`, `Guard`, `Verdict`, `Split`, `Recorded`, `Outcome`,
   `RequestRecord`, `SessionState`, `SessionRejection`, `StatementIdentity`, `SessionReadFault`, `Execute`,
@@ -100,6 +101,25 @@ public feed, names one contract and is never repacked: a change after that point
   to the text a form renders to is classed with the form's own changes.
 
 ## Versions
+
+### 0.10.2 (DRAFT)
+
+Opened ahead of tagged `v0.10.1`, for a narrowed scan that costs in proportion to its rows on SQL Server (Phase 121,
+DECISIONS.md D49). No public member is removed, no wire moves, and no read is answered differently.
+
+- **Behavioural — `SqlServer.dialect` no longer narrows a grouped operand's scan (DECISIONS.md D49).** Where a
+  statement is a chain of common table expressions, the scan of a grouped operand was narrowed by the keys of the
+  relation it joins, `WHERE EXISTS (SELECT 1 FROM <left> WHERE …)` before its grouping (D28). On SQL Server that scan is
+  now read as written: the statement drops one common table expression per grouped operand, and its text, so its cached
+  plan, differs from `0.10.1`'s. A host that pins statement text on SQL Server re-pins it. The PostgreSQL, DuckDB and
+  reference dialects render the text they rendered.
+- **Additive — `Fuaran.DB.Provider` gains `UnnarrowedRefusals` and the `Narrowing` module (`narrows`, `withheld`)**,
+  following the D25 `SchemaQuoting` pattern on `Dialect.Refuses`, with no new field on `Dialect`. A host dialect may
+  withhold the narrowing with `Narrowing.withheld`; its refusals are unchanged. The surface guard reports the six other
+  packed packages here unchanged against `v0.10.1`.
+- **Corpus.** Conformance fixtures under `conformance/` are re-emitted at kit `0.10.2`: the `kit` stamp moves, and
+  `operand-left-filtered` is added, a filtered left join to a grouped operand, so the narrowed and the unnarrowed
+  reads are held to the same rows.
 
 ### 0.10.1
 

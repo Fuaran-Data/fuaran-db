@@ -1,5 +1,68 @@
 # Fuaran.DB — decisions (newest first)
 
+## 2026-12-20 — D49: SQL Server reads a grouped operand's scan as written, and the narrowing stays on the other dialects (Phase 121)
+
+D28 narrowed the scan of a grouped operand by the keys of the relation it joins: in a chain of common table
+expressions, `WHERE EXISTS (SELECT 1 FROM <left> WHERE …)` before the operand's grouping, with every chained operand
+naming the one filtered left expression. On SQL Server a narrowed read's page reads grew faster than its rows. This
+decision withholds the narrowing on that dialect and keeps it everywhere else. The page reads below are the server's
+own counts (`SET STATISTICS IO`), summed over every table a statement reads; none is a clock.
+
+1. **The premises.**
+   - *Where the narrowing is emitted.* Held: one site, the `Scan` arm of `Render.text` in `Dialect.fs`, reached through
+     `trySemiJoinScanPairs` when the statement renders as a chain. The other `EXISTS` there is a semi or anti join's
+     own spelling, which is the join and not a narrowing. `Lowering.fs` emits none.
+   - *What makes one expression referenced more than once.* Sharpened: the narrowing alone. The filtered left
+     expression is named once by the join and once by each chained operand's `EXISTS`, so `K` operands name it `K + 1`
+     times. A join whose two sides scan one table renders two subtrees and two expressions; the table is read twice,
+     and no expression is shared. SQL Server expands an expression at each reference, so each `EXISTS` re-seeks the
+     filtered rows for every operand row it tests: at ten times the rows, under the plan compiled for the first, the
+     left table was scanned once per tested row.
+   - *That it reproduces.* Held. A synthetic warehouse: a fact table clustered on its day, an event table clustered
+     on its entity, three events per fact, two hundred days of history; the read joins one day's facts to three grouped
+     operands over the events. Compiled at 1,200 rows and run at 12,000 on the same cached plan, the present text read
+     2,959,081 then 291,941,250 pages: ninety-nine times the pages for ten times the rows. With one operand, or with no
+     index leading on the entity, it did not reproduce: the reads grew with the rows.
+
+2. **The candidates, each measured on that read at 1,200 and 12,000 rows.**
+   - *Read as written* (chosen): 11,611 then 115,371 pages on one plan, ten times the pages for ten times the rows,
+     and the fewest pages of every candidate at the smaller day as well. The engine seeks each operand by the join's
+     key, through its own index, without being told. With no index leading on the key, the narrowed and the
+     unnarrowed reads scanned alike, so in no measured shape did the narrowing read fewer pages on this engine.
+   - *Recompile on every run* (`OPTION (RECOMPILE)`): 2,959,075 pages at the smaller day, on a plan compiled for its
+     own rows that still re-read the left expression per tested row, and 6,813 at the larger, where the engine chose
+     to hash. Rejected: which plan it compiles is the engine's guess on each run, the smaller day still reads
+     two hundred and fifty times the pages of reading as written, and it spends a compile per statement.
+   - *A hash join* (`OPTION (HASH JOIN)`): refused by the engine, error 8622, no plan for the hinted statement. Forced
+     on a simplified read, it scanned the whole operand whatever the day's rows. Rejected.
+   - *Distinct keys* (`SELECT DISTINCT` under the `EXISTS`): 79,455 then 1,597,932 pages, twenty times the pages for
+     ten times the rows. Rejected: it does not bound the growth, and it reads nearly seven times the pages of reading
+     as written at the smaller day.
+   - *`IN` over the keys* in place of `EXISTS`: the same plan and the same reads as the present text. Rejected.
+   - *Computing the keys once* (a temporary table or a table variable): not one statement, and a read here is one
+     statement, one plan and one round trip. Rejected without a measurement.
+
+3. **The form: `Narrowing.withheld`, a property of the dialect, no new field on it.** `UnnarrowedRefusals` is the
+   dialect's own `Refuses`, carried inside a subclass of the function type, as D25 carries schema quoting on
+   `QuoteIdentifier` and D28 carries the value type map on `MapType`; `Narrowing.narrows` reads it, and `Render.text`
+   narrows only where it holds. Every refusal reads as it did. `SqlServer.dialect` withholds; PostgreSQL, DuckDB and
+   the reference dialect narrow as before, and their text is unchanged byte for byte. On those engines an expression
+   referenced more than once is computed once, so the hazard measured here is not theirs, and this decision moves
+   nothing it did not measure. The statement on SQL Server still renders as a chain where it did; it drops one
+   expression per grouped operand, and the scan the operand groups is the table as written.
+
+4. **Its proof.** The armed SQL Server leg seeds the warehouse above, clears the procedure cache, runs the read at the
+   smaller day then at the larger, asserts from `sys.dm_exec_query_stats` that the second run reused the first's plan,
+   and holds the page reads to at most twelve times for ten times the rows; against the D28 text it fails. Text pins
+   in `ProviderTests.fs` hold each dialect's statement for a narrowed scan; the Phase 94 differential runs every join
+   kind and both floors through the SQL Server, PostgreSQL and reference dialects against the reference, so the unnarrowed reads answer the same rows; and
+   the kit gains `operand-left-filtered`, run by every certification leg. The PostgreSQL live leg is not armed where
+   this was written and runs in CI; its text does not change.
+
+5. **Versioning.** Additive: `UnnarrowedRefusals` and `Narrowing` are new, and nothing is removed. The SQL Server text
+   changes, so its cached plans do: `0.10.2` is opened ahead of tagged `v0.10.1`, and `STABILITY.md` records the
+   behaviour.
+
 ## 2026-12-20 — D48: the Compute line is 0.54.0, and its mathematics is taken at the line DataFrame names (Phase 120)
 
 Every package here pinned `Fuaran.Compute.DataFrame` and `Fuaran.Compute.PipelineQuery` at 0.53.0. A consumer that
@@ -1200,6 +1263,8 @@ Two SQL Server execution-plan hazards remained in lowered T-SQL on large warehou
   `nvarchar(N)` columns.
 
 Three rulings; D4.4, D8, D16 and D27 are amended in place. All public additions are additive in the `0.7.0` draft slot.
+Ruling 1 is withheld on SQL Server by D49 (Phase 121): measured there, a narrowed read's page reads grew faster than
+its rows.
 
 1. **Sound target-key CTE semi-join pushdown for grouped operands (`Render.text` in `Dialect.fs`).**
    - *Soundness theorem.* Let $L$ be the outer (left) relation with equi-join key columns $l_1, \dots, l_m$, and let

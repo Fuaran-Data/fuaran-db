@@ -604,7 +604,9 @@ module DuckDb =
     /// refuses a null key before any statement exists, so on such a table it is the key violation.
     let keyConflictCodes = [ "Constraint" ]
 
-    /// The dialect.
+    /// The dialect. A grouped operand's scan is narrowed by the keys of the relation it joins (DECISIONS.md
+    /// D28): D49 withheld the narrowing on SQL Server alone, by a measurement on that engine, and the text
+    /// rendered here is unchanged by it.
     let dialect: Dialect =
         { Name = "duckdb"
           QuoteIdentifier = quote

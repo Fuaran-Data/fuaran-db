@@ -631,7 +631,9 @@ module SqlServer =
     /// unique index): the numbers SQL Server reports a key violation by.
     let keyConflictCodes = [ "2627"; "2601" ]
 
-    /// The dialect.
+    /// The dialect. A grouped operand's scan is not narrowed by the keys of the relation it joins
+    /// (`Narrowing.withheld`, DECISIONS.md D49): the engine re-reads that relation for each row it tests
+    /// under a plan compiled for fewer rows, and it seeks an operand by the join's key without being told.
     let dialect: Dialect =
         { Name = "sqlserver"
           QuoteIdentifier = quote
@@ -659,6 +661,7 @@ module SqlServer =
           RenderCreate = renderCreate
           KeyConflictCodes = keyConflictCodes }
         |> ParameterTypes.withValue parameterType
+        |> Narrowing.withheld
 
     // ---- what a host needs to bind and to read ----
 

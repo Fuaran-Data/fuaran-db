@@ -560,7 +560,9 @@ module PostgreSql =
     /// SQLSTATE `23505`, `unique_violation`: the code PostgreSQL reports a primary key violation by.
     let keyConflictCodes = [ "23505" ]
 
-    /// The dialect.
+    /// The dialect. A grouped operand's scan is narrowed by the keys of the relation it joins (DECISIONS.md
+    /// D28): D49 withheld the narrowing on SQL Server alone, by a measurement on that engine, and the text
+    /// rendered here is unchanged by it.
     let dialect: Dialect =
         { Name = "postgresql"
           QuoteIdentifier = quote

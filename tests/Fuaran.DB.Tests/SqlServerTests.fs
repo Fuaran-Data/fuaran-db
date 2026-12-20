@@ -450,6 +450,202 @@ let timestampRoundTrip (connectionString: string) =
                 (Ok(Timestamp read))
                 (sprintf "%s reads %s back" engineType bound))
 
+// ---- the page reads of one day's rows joined to grouped operands (Phase 121, DECISIONS.md D49) ----
+
+/// The driving rows of the small day; the large day holds ten times as many.
+let pageReadRows = 1200
+
+/// The page-read leg's model: a table of facts read one day at a time, and a table of events grouped
+/// per entity, declared joinable on the entity.
+let pageReadModel: ModelNode =
+    let column id name physical ty classification =
+        { Id = id
+          Kind = NodeKind.Column(ColumnSpec.create name physical ty classification)
+          Children = [] }
+
+    { Id = "m:pages"
+      Kind =
+        NodeKind.Model
+            { Name = "pages"
+              Classifications = [ "public"; "agg" ]
+              Recordable = [ "public" ] }
+      Children =
+        [ { Id = "s:pages"
+            Kind = NodeKind.Source { Name = "pages"; Fingerprint = None }
+            Children =
+              [ { Id = "t:facts"
+                  Kind = NodeKind.Table { Name = "facts"; Physical = "FACTS" }
+                  Children =
+                    [ column "c:facts.id" "fact_id" "FACT_ID" IntType "public"
+                      column "c:facts.ent" "entity_id" "ENTITY_ID" IntType "public"
+                      column "c:facts.day" "day" "DAY" DateType "public" ] }
+                { Id = "t:events"
+                  Kind = NodeKind.Table { Name = "events"; Physical = "EVENTS" }
+                  Children =
+                    [ column "c:events.ent" "entity_id" "ENTITY_ID" IntType "public"
+                      column "c:events.val" "val" "VAL" FloatType "agg" ] } ] }
+          { Id = "j:facts-events"
+            Kind =
+              NodeKind.Join
+                  { Name = "facts_events"
+                    Left = "t:facts"
+                    Right = "t:events"
+                    On = [ "c:facts.ent", "c:events.ent" ] }
+            Children = [] }
+          { Id = "l:pages"
+            Kind =
+              NodeKind.Limit
+                  { Name = "pages"
+                    MaxRows = 20 * pageReadRows
+                    MaxJoins = Some 4
+                    MaxGroupKeys = Some 4
+                    MinGroupSize = Some 1
+                    TimeoutSeconds = Some 600 }
+            Children = [] } ] }
+
+/// One day's facts, left-joined to three operands over the events, each grouped on the entity: the shape
+/// whose operands' scans the provider may narrow by the facts' keys (DECISIONS.md D28, D49).
+let pageReadStatement (dialect: Dialect) : Statement =
+    let operand name fn =
+        { Name = name
+          Table = "events"
+          Pipeline =
+            [ GroupBy(
+                  [ "entity_id" ],
+                  [ { Name = name + "_val"
+                      Fn = fn
+                      Of = "val"
+                      Weight = None } ]
+              ) ] }
+
+    let operands =
+        [ operand "ev_sum" Sum; operand "ev_count" Count; operand "ev_max" Max ]
+
+    let pipeline =
+        [ Filter(Binary(Eq, Col "day", Lit(Date "2026-01-01"))) ]
+        @ (operands
+           |> List.map (fun o -> Join(Ref o.Name, [ "entity_id", "entity_id" ], Left)))
+        @ [ Sort [ Slot.Lit "fact_id", Asc ]
+            Limit(Slot.Lit(20 * pageReadRows), Slot.Lit 0) ]
+
+    let subject: Subject =
+        { Principal = "analyst"
+          Attributes = Map.empty
+          Grants =
+            [ { Classification = "public"
+                Level = GrantLevel.RowLevel }
+              { Classification = "agg"
+                Level = GrantLevel.Aggregate } ] }
+
+    match Policy.admitWith pageReadModel subject operands (Ref "facts") pipeline with
+    | Error r -> failtestf "admit: %s" (Policy.describe r)
+    | Ok admitted ->
+        match FoldSplit.lower admitted dialect Bindings.none with
+        | Error r -> failtestf "lower: %s" (Refusal.describe r)
+        | Ok l ->
+            Expect.isNone l.Split.Boundary "every step lowers"
+            l.Statement
+
+/// The seed of the page-read leg, in the database the caller made: the small day's facts, ten times as many
+/// on the large day, and a longer history on earlier days, each fact's entity holding three events. Each
+/// table is clustered on the key it is read by: the facts on their day, the events on their entity.
+let seedPageReads (conn: SqlConnection) =
+    let small = pageReadRows
+    let large = 11 * pageReadRows
+    let history = 200000
+
+    nonQuery
+        conn
+        "CREATE TABLE [FACTS] ([FACT_ID] int NOT NULL, [ENTITY_ID] int NULL, [DAY] date NOT NULL, CONSTRAINT [PK_FACTS] PRIMARY KEY CLUSTERED ([DAY], [FACT_ID]))"
+
+    nonQuery
+        conn
+        "CREATE TABLE [EVENTS] ([ENTITY_ID] int NOT NULL, [DAY] date NOT NULL, [SEQ] int NOT NULL, [VAL] float NULL, CONSTRAINT [PK_EVENTS] PRIMARY KEY CLUSTERED ([ENTITY_ID], [DAY], [SEQ]))"
+
+    nonQuery
+        conn
+        (sprintf
+            "WITH [n] AS (SELECT TOP (%d) ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) AS [i] FROM sys.all_objects AS [a] CROSS JOIN sys.all_objects AS [b] CROSS JOIN sys.all_objects AS [c]) INSERT INTO [FACTS] ([FACT_ID], [ENTITY_ID], [DAY]) SELECT [i], ([i] * 7919) %% 10000019, CASE WHEN [i] <= %d THEN '2026-01-01' WHEN [i] <= %d THEN '2026-01-02' ELSE DATEADD(day, -1 - ([i] %% 200), '2026-01-01') END FROM [n]"
+            (large + history)
+            small
+            large)
+
+    nonQuery
+        conn
+        "INSERT INTO [EVENTS] ([ENTITY_ID], [DAY], [SEQ], [VAL]) SELECT [f].[ENTITY_ID], [f].[DAY], [s].[s], [s].[s] * 0.5 FROM [FACTS] AS [f] CROSS JOIN (VALUES (1), (2), (3)) AS [s] ([s])"
+
+    nonQuery conn "UPDATE STATISTICS [FACTS] WITH FULLSCAN; UPDATE STATISTICS [EVENTS] WITH FULLSCAN"
+
+/// The rows `statement` answers with its date parameter bound to `day`, and the logical page reads the
+/// engine reports for it (`SET STATISTICS IO`), work tables included.
+let pageReadsAt (conn: SqlConnection) (statement: Statement) (day: Cell) : int * int64 =
+    let reads = ref 0L
+
+    let handler =
+        SqlInfoMessageEventHandler(fun _ e ->
+            for m in Regex.Matches(e.Message, @"logical reads (\d+)") do
+                reads.Value <- reads.Value + int64 m.Groups[1].Value)
+
+    conn.InfoMessage.AddHandler handler
+    nonQuery conn "SET STATISTICS IO ON"
+
+    try
+        use cmd = new SqlCommand(statement.Text, conn)
+        cmd.CommandTimeout <- 600
+
+        for p in statement.Parameters do
+            addParameter cmd p.Marker p.Type (if p.Type = DateType then day else p.Value)
+
+        let mutable rows = 0
+
+        use reader = cmd.ExecuteReader()
+
+        while reader.Read() do
+            rows <- rows + 1
+
+        // The engine reports the reads after the rows: reading past the last result takes them.
+        while reader.NextResult() do
+            ()
+
+        reader.Close()
+        rows, reads.Value
+    finally
+        nonQuery conn "SET STATISTICS IO OFF"
+        conn.InfoMessage.RemoveHandler handler
+
+/// How many times the engine ran its cached plan of `text`, and how many times it compiled it, for each
+/// cached entry of it.
+let planUses (conn: SqlConnection) (text: string) : (int64 * int64) list =
+    use cmd =
+        new SqlCommand(
+            "SELECT [qs].[execution_count], [qs].[plan_generation_num] FROM sys.dm_exec_query_stats AS [qs] CROSS APPLY sys.dm_exec_sql_text([qs].[sql_handle]) AS [st] WHERE CHARINDEX(@text, [st].[text]) > 0",
+            conn
+        )
+
+    cmd.Parameters.Add(SqlParameter("@text", SqlDbType.NVarChar, -1, Value = text))
+    |> ignore
+
+    use r = cmd.ExecuteReader()
+
+    [ while r.Read() do
+          yield r.GetInt64 0, r.GetInt64 1 ]
+
+/// The page-read leg (Phase 121): in a database made for it, the statement runs over the small day, so the
+/// engine compiles its plan for that day's rows, then over the large day on the plan it cached. Answers each
+/// run's rows and page reads, and the cached plan's uses.
+let pageReadLeg (connectionString: string) =
+    withDatabase "fuaran_db_pages_" connectionString (fun conn ->
+        seedPageReads conn
+        let statement = pageReadStatement SqlServer.dialect
+        nonQuery conn "ALTER DATABASE SCOPED CONFIGURATION CLEAR PROCEDURE_CACHE"
+        let small = pageReadsAt conn statement (Date "2026-01-01")
+        let large = pageReadsAt conn statement (Date "2026-01-02")
+        statement, small, large, planUses conn statement.Text)
+
+/// The most the page reads over ten times the driving rows may be, as a multiple of those over the rows: a
+/// cost in proportion to the rows read is ten, and the excess is the engine's fixed cost of a read.
+let pageReadBound = 12.0
+
 [<Tests>]
 let tests =
     testList
@@ -1216,7 +1412,7 @@ let tests =
                              |> List.iter (printfn "schema leg (sqlserver): %s"))
 
                      testCase
-                         "Phase 94: live SQL Server parity for pushed semi-joins, MinGroupSize floors, and bounded nvarchar execution plan"
+                         "Phase 94: live SQL Server parity for grouped operands, MinGroupSize floors, and bounded nvarchar execution plan"
                      <| fun _ ->
                          withDatabase "fuaran_db_p94_" connectionString (fun conn ->
                              let makeModel (floor: int) : ModelNode =
@@ -1536,7 +1732,8 @@ let tests =
                                  "nvarchar(4000)"
                                  "plan declares bounded nvarchar(4000) parameter"
 
-                             // Also verify SHOWPLAN_XML on the pushed semi-join grouped operand query shows a Semi Join.
+                             // The grouped operand's query compiles, its scan read as written: SQL Server withholds the
+                             // narrowing (DECISIONS.md D49).
                              let semiPlanPipeline =
                                  [ Filter(Binary(Eq, Col "day", Lit(Date "2026-06-02")))
                                    Join(Ref "ev_agg", [ "entity_id", "entity_id" ], Left)
@@ -1554,12 +1751,44 @@ let tests =
                                              l.Statement.Text
                                              (l.Statement.Parameters |> List.map (fun p -> p.Marker, p.Type, p.Value))
 
-                                     Expect.isNonEmpty semiPlan "SHOWPLAN_XML returned a semi-join plan"
+                                     Expect.isNonEmpty semiPlan "SHOWPLAN_XML returned the grouped operand's plan"
 
-                                     Expect.stringContains
-                                         semiPlan
-                                         "Semi Join"
-                                         "SQL Server compiles pushed EXISTS into a physical Semi Join")
+                                     Expect.isFalse
+                                         (l.Statement.Text.Contains "EXISTS")
+                                         "the grouped operand's scan is not narrowed")
+
+                     // One day's rows joined to grouped operands, with the plan compiled for a day of a tenth
+                     // of the rows (Phase 121, DECISIONS.md D49): the page reads grow with the rows.
+                     testCase
+                         "the page reads of a day's rows joined to grouped operands grow with the rows, on a plan compiled for a tenth of them"
+                     <| fun _ ->
+                         let statement, (smallRows, smallReads), (largeRows, largeReads), uses =
+                             pageReadLeg connectionString
+
+                         let ratio = float largeReads / float smallReads
+
+                         printfn
+                             "page reads (sqlserver, engine): %d rows read %d pages; %d rows read %d pages on the same plan (x%.1f, bound x%.1f)"
+                             smallRows
+                             smallReads
+                             largeRows
+                             largeReads
+                             ratio
+                             pageReadBound
+
+                         Expect.equal smallRows pageReadRows "the small day answers its rows"
+                         Expect.equal largeRows (10 * pageReadRows) "the large day answers its rows"
+                         Expect.equal uses [ 2L, 1L ] "one plan, compiled once and run for both days"
+                         Expect.isGreaterThan smallReads 0L "the engine reported the small day's reads"
+
+                         Expect.isLessThanOrEqual
+                             ratio
+                             pageReadBound
+                             (sprintf
+                                 "ten times the rows read %d pages against %d, over the bound:\n%s"
+                                 largeReads
+                                 smallReads
+                                 statement.Text)
 
                      // The falsifier: a dialect that reads a bit as a condition is caught by the engine.
                      testCase "the kit goes red over the engine for a dialect that reads a bit as a condition"

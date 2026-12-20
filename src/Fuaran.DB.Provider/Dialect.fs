@@ -191,6 +191,43 @@ module ParameterTypes =
         | :? ValueTypeMap as v -> v.MapParameter ty value
         | _ -> d.MapType ty
 
+/// A dialect's refusals, carrying that its engine is handed a grouped operand's scan unnarrowed (DECISIONS.md
+/// D49). It IS the dialect's `Refuses`: called, it answers as the dialect's own refusals do. The provider reads
+/// it only where it would narrow the scan of a grouped operand by the keys of the relation the operand joins
+/// (`Narrowing.narrows`), so it adds no member to the `Dialect` record. Built by `Narrowing.withheld`.
+[<Sealed>]
+type UnnarrowedRefusals internal (refuses: Construct -> string option) =
+    inherit FSharpFunc<Construct, string option>()
+
+    /// The dialect's own refusals.
+    member _.Refuses: Construct -> string option = refuses
+
+    override _.Invoke(c: Construct) : string option = refuses c
+
+/// Whether a grouped operand's scan is narrowed through a dialect (DECISIONS.md D28, D49). The provider
+/// narrows the scan of an operand grouped on its join keys to the rows whose keys the joined relation holds,
+/// written as an `EXISTS` against that relation's named step; a dialect whose engine re-reads that step for
+/// each row it tests, under a plan compiled for fewer rows, withholds it, and the operand's scan reads its
+/// table as written. The rows a statement answers are the same either way.
+[<RequireQualifiedAccess>]
+module Narrowing =
+
+    /// Whether the provider narrows a grouped operand's scan through `d`: true unless `withheld` built it.
+    let narrows (d: Dialect) : bool =
+        match box d.Refuses with
+        | :? UnnarrowedRefusals -> false
+        | _ -> true
+
+    /// `d`, its grouped operands' scans never narrowed. Its refusals and every other member are unchanged.
+    let withheld (d: Dialect) : Dialect =
+        if narrows d then
+            // F# does not read a subclass of `FSharpFunc` as its function type statically; the value IS one
+            // at run time, so the unbox cannot fail.
+            { d with
+                Refuses = unbox<Construct -> string option> (box (UnnarrowedRefusals d.Refuses)) }
+        else
+            d
+
 /// What a dialect reads off a window construct (DECISIONS.md D39): its operands, as the provider passes
 /// them to `RenderFunction`, and the frame the reference computes the function over.
 [<RequireQualifiedAccess>]
@@ -546,7 +583,12 @@ module Render =
                 None
             | Relation.Join(left, right, kind, on, columns) ->
                 let lsrc, la = from None left
-                let pushed = if useCte then trySemiJoinScanPairs kind on right else None
+
+                let pushed =
+                    if useCte && Narrowing.narrows d then
+                        trySemiJoinScanPairs kind on right
+                    else
+                        None
 
                 let rightScope =
                     pushed |> Option.map (fun scanPairs -> resolveSemiSource la scanPairs)
