@@ -36,7 +36,7 @@ No package here opens a connection: the host supplies the executor.
 
 ## Status
 
-Pre-release, on the `0.x` line. 0.1.0, 0.2.0, 0.3.0, 0.4.0, 0.5.0, 0.6.0, 0.6.1, 0.7.0, 0.8.0, 0.9.0 and 0.10.0 of the six core packages (`Fuaran.DB`, `Fuaran.DB.Provider`,
+Pre-release, on the `0.x` line. 0.1.0, 0.2.0, 0.3.0, 0.4.0, 0.5.0, 0.6.0, 0.6.1, 0.7.0, 0.8.0, 0.9.0, 0.10.0 and 0.10.1 of the six core packages (`Fuaran.DB`, `Fuaran.DB.Provider`,
 `Fuaran.DB.Dialect.SqlServer`, `Fuaran.DB.Dialect.PostgreSql`, `Fuaran.DB.Conformance` and
 `Fuaran.DB.Session`) are tagged and on nuget.org, pushed from their `v*` tags by
 [`publish-packages.yml`](.github/workflows/publish-packages.yml) (`Fuaran.DB.Dialect.DuckDb` joined as the seventh package in `0.8.0`); the standing version is the one
