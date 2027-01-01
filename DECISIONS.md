@@ -1,5 +1,62 @@
 # Fuaran.DB — decisions (newest first)
 
+## 2027-01-01 — D50: Core is 0.49.2 and Compute 0.55.1, and the two downsampling steps are refused by name until the policy has a rule for each (Phase 139)
+
+Every package here pinned `Fuaran.Core` 0.48.0 and `Fuaran.Compute` 0.54.0. A host that keeps one version of each package
+family could not take a package built on a later Core without moving these. Compute 0.55.x adds two steps to its closed
+`Transform`, `Lttb` and `EnvelopeBin`, and `DownsampleError` to its closed `EvalError`, so the raise stops at every
+exhaustive match: twenty-one of them, in `Fuaran.DB`, the provider and the session.
+
+1. **The lines are `Fuaran.Core.*` 0.49.2 and `Fuaran.Compute.*` 0.55.1, exactly.** Compute 0.55.1 is built on Core 0.49.2,
+   so one Core resolves. Its `DataFrame` takes the mathematics at 0.57.1. Later Compute lines exist and are not taken: a
+   host's other packages name this one.
+
+2. **Neither step is admitted, and the refusal names it.** Each step keeps rows of its input whole, choosing them by an
+   ordering column, a value column and an optional withheld flag. No rule here says what that is to the policy, so a
+   default would be a guess about what a subject may learn. `PipelineCheck` refuses the first such step before it walks a
+   column, in the pipeline or inside a grouped operand, and every entry of the policy, the projection, template
+   registration and the session reaches that check. Behind it, the policy's own walk answers the same refusal at either
+   step and states no lineage, and the provider places the boundary there, so no dialect writes one.
+
+3. **The refusal is a new case, `PipelineRefusal.StepNotAdmitted`.** Considered:
+   - *`PipelineRefusal.OpenWalk`*, which exists: rejected. It says the walk lost the closed set of columns, which these
+     steps do not do, and its remedy tells a caller to project the columns it needs, which would not help.
+   - *`PolicyRefusal.NonSafeAggregate`*, which exists: rejected. It governs ad hoc reads of restricted columns only, so a
+     row-level read, a registered template and a model check with no subject would have no refusal.
+   - *A new case on `PolicyRefusal`*: rejected. The pipeline check and the projection hold no subject and answer
+     `PipelineRefusal`; the policy carries that already.
+   - *A new case on `PipelineRefusal`* (chosen): one typed refusal, with the step's place and its wire name, that every entry
+     carries. It is the case, by the same name and shape, that `0.5.0` used for the two seeded steps (D22) and `0.6.0`
+     dropped when D23 ruled on them. It is one more arm for a consumer, in a release that is breaking already.
+
+4. **What admitting either step would need.** A ruling on each of these, as D23 gave for the seeded steps:
+   - *Grants.* The ordering, value and withheld columns decide which rows are returned, so each is read row by row; whether
+     a column held only in aggregate or as a key may be any of the three.
+   - *The group floor.* A bin of few rows returns those rows; whether the floor bounds a bin, and by which count.
+   - *Row policies and limits.* A policy's rows are dropped before the step; whether its target count satisfies the closing
+     `Limit`, and how a row cap meets a step that reads every row before it chooses.
+   - *Lineage.* Whether the rows kept carry their columns' lineage unchanged, the choice itself being a fact about the
+     value column.
+   - *Lowering.* Neither has a statement that answers the reference's rows; each would run locally, over a whole read.
+
+5. **`evalErrorCode` answers `DownsampleError` as `DB-SESSION-EVAL-DOWNSAMPLEERROR`,** in the form of its neighbours: the
+   prefix and the evaluator's own kind in capitals. A test holds all nineteen to that rule.
+
+6. **`Round` follows the reference.** Compute 0.55.0 corrected the evaluator's rounding: it reads the fraction exactly and
+   compares it with one half, where it added the half first and rounded the sum. `PostgreSql.dialect` and
+   `DuckDb.dialect` spelled the old formula, `sign(x) * floor(abs(x) + 0.5)`, as the reference's own; after the raise a
+   lowered `Round` answered 1 at `0.49999999999999994` and the reference 0, measured on DuckDB in process. Both now spell
+   `sign(x) * (floor(abs(x)) + CASE WHEN abs(x) - floor(abs(x)) >= 0.5 THEN 1 ELSE 0 END)`, which agrees with the reference at
+   every value the test holds, zeros, halves and the odd whole numbers past 2^52 included. Pinning the difference was
+   rejected: it is a wrong answer with a right spelling to hand. SQL Server's `ROUND(x, 0)` is its own spelling and is not
+   changed; it is not measured at these values, and neither is PostgreSQL's, whose text alone is pinned here.
+
+7. **Versioning.** Breaking, so the minor advances: `0.11.0` is opened ahead of tagged `v0.10.2`. D24's rule holds (a
+   raised union in this public surface is a break), and the surface guard, over each of the seven packages packed at the
+   raise against the same package at `v0.10.2` from nuget.org, reports `Fuaran.DB`'s new union case as breaking and the
+   other six unchanged. The conformance corpus moves its kit stamp and nothing else. The wire corpus is unmoved: its
+   session vectors keep the version that wrote each, and every one still reads.
+
 ## 2026-12-20 — D49: SQL Server reads a grouped operand's scan as written, and the narrowing stays on the other dialects (Phase 121)
 
 D28 narrowed the scan of a grouped operand by the keys of the relation it joins: in a chain of common table

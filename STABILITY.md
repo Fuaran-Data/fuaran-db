@@ -102,6 +102,35 @@ public feed, names one contract and is never repacked: a change after that point
 
 ## Versions
 
+### 0.11.0 (DRAFT)
+
+Opened ahead of tagged `v0.10.2`, for the `Fuaran.Core` 0.49.2 and `Fuaran.Compute` 0.55.1 lines (Phase 139, DECISIONS.md
+D50). A host that keeps one version of each package family needs this release to take those lines.
+
+- **Dependency — built on `Fuaran.Core.*` 0.49.2 and `Fuaran.Compute.*` 0.55.1.** They move from 0.48.0 and 0.54.0. The
+  mathematics `Fuaran.Compute.DataFrame` 0.55.1 depends on (`Fuaran.Compute.Distributions`, `.Regression` and what they
+  bring in) now restores at 0.57.1. **What a consumer raises:** its own `Fuaran.Core.*` pins to 0.49.2, its `Fuaran.Compute.*`
+  pins to 0.55.1, and a pin on any of the mathematics ids to 0.57.1; a pin below one of them is a downgrade the restore
+  reports (NU1605). One that pins none of them does nothing for the restore.
+- **Breaking — the compute core's closed unions gain cases, and this surface carries both.** `Transform` gains `Lttb` and
+  `EnvelopeBin`, and `EvalError` gains `DownsampleError`. An exhaustive match over either gains an arm.
+- **Breaking — `PipelineRefusal` gains `StepNotAdmitted of step: int * kind: string`**, code `FDB-PIPE-STEP-NOT-ADMITTED`,
+  as its last case. An exhaustive match over it gains an arm. No other public member of the seven packages moves, and no
+  member is removed.
+- **How the two steps are answered.** Neither is admitted. A pipeline carrying an `lttb` or an `envelopeBin` step is refused
+  by the step's name and place before any of its columns is read, whoever asks; one inside a grouped operand is refused by
+  the operand's name as well. `PipelineCheck` answers `PipelineRefusal.StepNotAdmitted`; the policy, a projected model and a
+  session's request answer it under `DB-PIPELINE`; and a template carrying one does not register. No statement is written
+  for either, and no lineage is stated. A host that wants one runs it over the rows a read answers.
+- **How the new error is answered.** `Session.evalErrorCode` answers `EvalError.DownsampleError` as
+  `DB-SESSION-EVAL-DOWNSAMPLEERROR`.
+- **Behavioural — `Round` reads the fraction exactly.** The evaluator now compares a float's exact fraction with one half,
+  so `0.49999999999999994` rounds to 0, where it rounded to 1, and an odd whole number between 2^52 and 2^53 rounds to
+  itself, where it rounded to the next one. `PostgreSql.dialect` and `DuckDb.dialect` spell the same rule. A statement that
+  rounds has new text on both, so a host that pins statement text re-pins it. SQL Server's text does not move.
+- **Corpus.** Conformance fixtures under `conformance/` are re-emitted at kit `0.11.0`; only the `kit` stamp moves. The wire
+  corpus under `wire-fixtures/` does not move.
+
 ### 0.10.2
 
 Opened ahead of tagged `v0.10.1`, for a narrowed scan that costs in proportion to its rows on SQL Server (Phase 121,
