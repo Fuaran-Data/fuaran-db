@@ -369,28 +369,11 @@ module FoldSplit =
     let suffix (report: SplitReport) : Transform list =
         report.Plan.Planned |> List.skip report.Lowered
 
-    /// A planned step's verb, as `describe` names it.
+    /// A planned step's verb, as `describe` names it: the evaluator's own name for it, and a derive's column.
     let private verb (t: Transform) : string =
         match t with
-        | Filter _ -> "filter"
-        | Project _ -> "project"
         | Derive(name, _) -> sprintf "derive '%s'" name
-        | Join _ -> "join"
-        | GroupBy _ -> "groupBy"
-        | Sort _ -> "sort"
-        | Limit _ -> "limit"
-        | Pivot _ -> "pivot"
-        | Unpivot _ -> "unpivot"
-        | Window _ -> "window"
-        | Distinct -> "distinct"
-        | Union _ -> "union"
-        | Intersect _ -> "intersect"
-        | Except _ -> "except"
-        | Define _ -> "define"
-        | Fit _ -> "fit"
-        | Predict _ -> "predict"
-        | KMeans _ -> "kmeans"
-        | Bootstrap _ -> "bootstrap"
+        | other -> Transform.verbName other
 
     /// The split as sentences: what the planner rewrote, which steps lower, each derive and each grouped
     /// operand that lowered, where the boundary fell and why, and the local suffix it leaves.

@@ -328,27 +328,11 @@ module ValueLookup =
                 |> Result.map (fun admitted -> lookup, admitted)
                 |> Result.mapError LookupRefusal.Policy))
 
+    /// A step's verb as a refusal's sentence names it: the evaluator's own name for it, a grouping in words.
     let private verb (t: Transform) : string =
         match t with
-        | Filter _ -> "filter"
-        | Project _ -> "project"
-        | Derive _ -> "derive"
-        | Join _ -> "join"
         | GroupBy _ -> "group by"
-        | Sort _ -> "sort"
-        | Limit _ -> "limit"
-        | Window _ -> "window"
-        | Pivot _ -> "pivot"
-        | Unpivot _ -> "unpivot"
-        | Distinct -> "distinct"
-        | Union _ -> "union"
-        | Intersect _ -> "intersect"
-        | Except _ -> "except"
-        | Define _ -> "define"
-        | Fit _ -> "fit"
-        | Predict _ -> "predict"
-        | KMeans _ -> "kmeans"
-        | Bootstrap _ -> "bootstrap"
+        | other -> Transform.verbName other
 
     /// Whether a lowering of the lookup may be run: only when the statement carries all of it, so the
     /// steps left to the reference (`suffix`, the lowering's local suffix) are none. A statement is
