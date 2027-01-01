@@ -222,6 +222,8 @@ module internal PolicyGrants =
         // group's count. Every column either reads, its keys included, is used row by row, as a fit's.
         | KMeans _ -> names (Expose "a clustering's input") (Reads.ofStep step |> Result.defaultValue [])
         | Bootstrap _ -> names (Expose "a resampling's input") (Reads.ofStep step |> Result.defaultValue [])
+        | Lttb _
+        | EnvelopeBin _ -> Error(notAdmitted at step)
 
     /// How far `grants` reach a classification: row by row when any grant over it says so; as a key when
     /// one does and none says more; in aggregate when one does and none says more; and not at all when
@@ -356,7 +358,9 @@ module internal PolicyGrants =
                             | Fit _
                             | Predict _
                             | KMeans _
-                            | Bootstrap _ -> Ok floors
+                            | Bootstrap _
+                            | Lttb _
+                            | EnvelopeBin _ -> Ok floors
 
                         nextFloors
                         |> Result.bind (fun floors ->

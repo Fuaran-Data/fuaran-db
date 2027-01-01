@@ -2465,6 +2465,63 @@ let tests =
               | Error r -> failtestf "RowLevel ad hoc pipeline refused: %s" (Policy.describe r)
 
           testCase
+              "a downsampling step is refused by name at every admission entry, whoever asks and whatever it reads (D50)"
+          <| fun _ ->
+              // staff_id is public, salary personal and dept internal: `hr` reads all of them row by row
+              for kind, step in PipelineTests.stepsNotAdmitted "staff_id" "salary" None do
+                  let expected = PolicyRefusal.Pipeline(PipelineRefusal.StepNotAdmitted(1, kind))
+                  let pipeline = [ step; page 5 ]
+
+                  for who, subject in [ "hr", hr; "analyst", analyst; "keyholder", keyholder ] do
+                      let r = refused subject pipeline
+                      Expect.equal r expected (sprintf "%s: admit, as %s" kind who)
+                      Expect.equal (Policy.code r) "DB-PIPELINE" (kind + ": the code")
+                      Expect.stringContains (Policy.describe r) (sprintf "'%s'" kind) (kind + ": the sentence")
+
+                      Expect.equal
+                          (Policy.remedyPayload r).Action
+                          (RemedyAction.RewritePipeline(sprintf "remove the '%s' step" kind))
+                          (kind + ": the remedy")
+
+                  Expect.equal
+                      (Policy.admitWithMode AdmitMode.RegisteredTemplate model hr [] (Ref "staff") pipeline
+                       |> Result.map _.Pipeline)
+                      (Error expected)
+                      (kind + ": as a registered template")
+
+                  // no lineage is answered for it: the columns read by it, and of it, are the refusal
+                  Expect.equal (Policy.columns model hr (Ref "staff") pipeline) (Error expected) (kind + ": columns")
+
+                  // a requester holding only the projection of the model learns the same, before it sends it
+                  Expect.equal
+                      (ModelProjection.admits (ModelProjection.project model hr.Grants) (Ref "staff") pipeline
+                       |> Result.mapError ModelProjection.code)
+                      (Error "DB-PIPELINE")
+                      (kind + ": against the projected model")
+
+                  // inside a grouped operand, by the operand's name
+                  let sampled =
+                      { payroll with
+                          Name = "sampled"
+                          Pipeline = step :: payroll.Pipeline }
+
+                  Expect.equal
+                      (Policy.admitWithMode
+                          AdmitMode.RegisteredTemplate
+                          model
+                          hr
+                          [ sampled ]
+                          (Ref "depts")
+                          [ Join(Ref "sampled", onDept, Inner); page 5 ]
+                       |> Result.map _.Pipeline)
+                      (Error(
+                          PolicyRefusal.Pipeline(
+                              PipelineRefusal.Operand("sampled", PipelineRefusal.StepNotAdmitted(1, kind))
+                          )
+                      ))
+                      (kind + ": in an operand")
+
+          testCase
               "Phase 73 (D29): Tier 1 TemplateRegistry binds Fuaran.Compute.PipelineQuery, validates at registration, substitutes params, and executes"
           <| fun _ ->
               let modelSchemas = Model.schemas model
@@ -2867,6 +2924,20 @@ let registrationBoundTests =
               | Error(TemplateRegistrationError.ExpressionTooLarge(2, b)) -> Expect.equal b nodesCrossed "the ceiling"
               | Error e -> failtestf "expected a refusal at the join, got %s" (registrationSaid e)
               | Ok _ -> failtest "registered"
+
+          testCase "a template carrying a downsampling step does not register, and the refusal names the step (D50)"
+          <| fun _ ->
+              for kind, step in PipelineTests.stepsNotAdmitted "staff_id" "salary" None do
+                  match
+                      TemplateRegistry.empty model
+                      |> TemplateRegistry.register (
+                          templateOf ("sampled-" + kind) [ step; Project [ "staff_id", "staff_id" ] ]
+                      )
+                  with
+                  | Error(TemplateRegistrationError.ModelCheck(PipelineRefusal.StepNotAdmitted(1, k))) ->
+                      Expect.equal k kind "the template's step, by name"
+                  | Error e -> failtestf "%s: refused another way: %s" kind (registrationSaid e)
+                  | Ok _ -> failtestf "%s: registered" kind
 
           testCase "a template within the bounds registers as before"
           <| fun _ ->

@@ -279,7 +279,9 @@ module internal PolicyAdmit =
                     | Fit _
                     | Predict _
                     | KMeans _
-                    | Bootstrap _ ->
+                    | Bootstrap _
+                    | Lttb _
+                    | EnvelopeBin _ ->
                         fail
                             stepNum
                             "step is outside the closed SafeAggregate normal form for ad hoc queries over Aggregate or Keyed columns"))

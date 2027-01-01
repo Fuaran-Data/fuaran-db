@@ -1105,7 +1105,9 @@ module internal Lowering =
                 | Fit _
                 | Predict _
                 | KMeans _
-                | Bootstrap _ -> Error "a step after its last grouping can change how many rows a key holds"
+                | Bootstrap _
+                | Lttb _
+                | EnvelopeBin _ -> Error "a step after its last grouping can change how many rows a key holds"
 
         back (List.rev planned) []
         |> Result.bind (fun (keys, after) ->
@@ -1714,7 +1716,9 @@ module internal Lowering =
             | Fit _
             | Predict _
             | KMeans _
-            | Bootstrap _ -> None
+            | Bootstrap _
+            | Lttb _
+            | EnvelopeBin _ -> None
 
     /// Lower the planned steps onto the source's scan, one at a time, until one refuses. Answers the
     /// statement built, how many planned steps it carries, and the refusal that stopped it. A join that
@@ -1799,6 +1803,9 @@ module internal Lowering =
                 // never dropped, and runs in the reference evaluator over the statement's rows.
                 | None, KMeans _ -> b, lowered, Some(Refusal.VerbNotLowered(step, "kmeans"))
                 | None, Bootstrap _ -> b, lowered, Some(Refusal.VerbNotLowered(step, "bootstrap"))
+                // Nor a downsampling (D50), which no admitted pipeline carries.
+                | None, Lttb _ -> b, lowered, Some(Refusal.VerbNotLowered(step, "lttb"))
+                | None, EnvelopeBin _ -> b, lowered, Some(Refusal.VerbNotLowered(step, "envelopeBin"))
 
         go 1 start planned
 

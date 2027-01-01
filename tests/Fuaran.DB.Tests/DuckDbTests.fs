@@ -488,6 +488,52 @@ let tests =
                           (reference |> Result.mapError string)
                           (sprintf "the week of %A" day))
 
+          testCase "DuckDB rounds as the reference does, at the values an added half would move (D50)"
+          <| fun _ ->
+              let dec (text: string) = Cell.decimal text |> Option.get
+
+              let floats =
+                  [ 0.49999999999999994
+                    0.5
+                    1.5
+                    2.5
+                    2.4999999999999996
+                    0.2
+                    0.0
+                    4503599627370495.5
+                    4503599627370497.0
+                    9007199254740991.0 ]
+
+              let cases =
+                  [ for x in floats do
+                        FloatType, Float x
+                        FloatType, Float -x
+                    for text in [ "0.5"; "-0.5"; "2.4999"; "-2.5"; "17"; "0" ] do
+                        DecimalType, dec text
+                    FloatType, Null ]
+
+              withInMemoryDb (fun conn ->
+                  for ty, x in cases do
+                      let reference =
+                          DataFrame.evalExprInRow Map.empty [ Field.create "x" ty ] [ x ] (ApplyFn(Round, [ Col "x" ]))
+
+                      let operand = sprintf "CAST($1 AS %s)" (DuckDb.mapType ty)
+
+                      use cmd =
+                          new DuckDBCommand(
+                              "SELECT CAST("
+                              + DuckDb.dialect.RenderFunction (Construct.Function Round) [ operand ]
+                              + sprintf " AS %s)" (DuckDb.mapType ty),
+                              conn
+                          )
+
+                      addParameter cmd x
+
+                      Expect.equal
+                          (DuckDb.decodeCell ty (cmd.ExecuteScalar()) |> Result.mapError string)
+                          (reference |> Result.mapError string)
+                          (sprintf "%A" x))
+
           testCase "every refusal the dialect declares is named, and a kit fixture reaches each at lowering"
           <| fun _ ->
               let reached =

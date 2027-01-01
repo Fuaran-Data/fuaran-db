@@ -193,9 +193,12 @@ module Recording =
                         | PredictModel.Training s -> PredictModel.Training(redactSource count s)
                         | PredictModel.Coefficients s -> PredictModel.Coefficients(redactSource count s) }
         // A clustering's features are redacted like a fit's terms; its count and seed stay, as a fit's
-        // control slots do. A resampling carries no expression: its aggregates name columns only.
+        // control slots do. A resampling carries no expression: its aggregates name columns only. Nor does
+        // a downsampling, whose target stays as a `Limit`'s count does: its refused request is recorded.
         | KMeans spec -> KMeans(KMeansSpec.mapExprs (redactHeld count) spec)
         | Bootstrap _
+        | Lttb _
+        | EnvelopeBin _
         | Project _
         | GroupBy _
         | Window _

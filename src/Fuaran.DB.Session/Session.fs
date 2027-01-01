@@ -211,6 +211,7 @@ module Session =
         | EvalError.FitError _ -> "DB-SESSION-EVAL-FITERROR"
         | EvalError.KMeansError _ -> "DB-SESSION-EVAL-KMEANSERROR"
         | EvalError.BootstrapError _ -> "DB-SESSION-EVAL-BOOTSTRAPERROR"
+        | EvalError.DownsampleError _ -> "DB-SESSION-EVAL-DOWNSAMPLEERROR"
 
     let private unrecordableOf (s: Session) (request: string) : string list =
         match Map.tryFind request s.state.Requests with

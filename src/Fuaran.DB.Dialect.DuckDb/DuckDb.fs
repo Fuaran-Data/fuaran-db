@@ -450,8 +450,12 @@ module DuckDb =
         | Construct.Function f ->
             match f with
             | Abs -> call "abs" args
-            // The reference rounds as sign(x) * floor(|x| + 0.5), in the operand's own arithmetic.
-            | Round -> "(sign(" + one args + ") * floor(abs(" + one args + ") + 0.5))"
+            // The reference rounds a tie away from zero, reading the fraction exactly (DECISIONS.md D50):
+            // a half added first would round the sum, and so answer 1 at 0.49999999999999994.
+            | Round ->
+                let x = one args
+
+                $"(sign({x}) * (floor(abs({x})) + CASE WHEN abs({x}) - floor(abs({x})) >= 0.5 THEN 1 ELSE 0 END))"
             | Floor -> call "floor" args
             | Ceil -> call "ceil" args
             // The reference trims its pinned ASCII set, not every space-like character.

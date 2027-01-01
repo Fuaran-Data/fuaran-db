@@ -1537,6 +1537,56 @@ let tests =
                               let said = FoldSplit.describe lowered.Split |> String.concat "\n"
                               Expect.stringContains said verb (sprintf "%s: explain names the step" label)
 
+          testCase "no dialect lowers a downsampling step, and no admitted pipeline carries one to a dialect (D50)"
+          <| fun _ ->
+              for kind, step in PipelineTests.stepsNotAdmitted "order_day" "spend" (Some "staff_gift") do
+                  let pipeline = [ Filter present; step; Limit(Slot.Lit 100, Slot.Lit 0) ]
+
+                  // the only way to a statement is an admitted pipeline, and the policy admits none of these
+                  match Sample.Staged.admit Sample.Staged.rowLevel pipeline with
+                  | Error(PolicyRefusal.Pipeline(PipelineRefusal.StepNotAdmitted(2, k))) ->
+                      Expect.equal k kind "refused before a dialect is asked"
+                  | Error r -> failtestf "%s: refused another way: %s" kind (Policy.describe r)
+                  | Ok _ -> failtestf "%s: admitted" kind
+
+                  // and past the policy, by the internal entry, the provider places the boundary at the step
+                  for dialect in [ d; SqlServer.dialect; PostgreSql.dialect; DuckDb.dialect ] do
+                      let lower steps =
+                          match
+                              FoldSplit.lowerUnchecked
+                                  Sample.Staged.model
+                                  dialect
+                                  []
+                                  (Ref "order_headers")
+                                  steps
+                                  Bindings.none
+                                  None
+                          with
+                          | Ok lowered -> lowered
+                          | Error r -> failtestf "%s through %s: %s" kind dialect.Name (Refusal.describe r)
+
+                      let lowered = lower pipeline
+
+                      Expect.equal
+                          lowered.Split.Boundary
+                          (Some(Refusal.VerbNotLowered(2, kind)))
+                          (sprintf "%s through %s: the boundary, by name" kind dialect.Name)
+
+                      Expect.equal
+                          lowered.Suffix
+                          [ step; Limit(Slot.Lit 100, Slot.Lit 0) ]
+                          (sprintf "%s through %s: nothing of it in the statement" kind dialect.Name)
+
+                      Expect.equal
+                          lowered.Statement.Text
+                          (lower [ Filter present ]).Statement.Text
+                          (sprintf "%s through %s: the statement is the prefix's alone" kind dialect.Name)
+
+                      Expect.stringContains
+                          (FoldSplit.describe lowered.Split |> String.concat "\n")
+                          kind
+                          (kind + ": explain names the step")
+
           testCase "the same seed answers the same bytes twice, in every dialect, as the reference does (D23)"
           <| fun _ ->
               let execute (s: Statement) =

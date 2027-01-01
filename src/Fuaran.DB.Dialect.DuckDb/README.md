@@ -58,7 +58,8 @@ server infrastructure.
 
 ## What it lowers
 
-- **Functions:** `Abs`, `Round` (`sign(x) * floor(abs(x) + 0.5)`), `Floor`, `Ceil`, `Trim` (over the pinned
+- **Functions:** `Abs`, `Round` (the sign of `x` times `floor(abs(x))`, and one more where the fraction is a
+  half or over, as the reference rounds), `Floor`, `Ceil`, `Trim` (over the pinned
   ASCII whitespace set `chr(32) || chr(9) || chr(13) || chr(10)`), `Sqrt` (returning `NULL` for negative
   arguments), and `Replace` (literal and case-sensitive).
 - **Operators:** `+`, `-`, `*` (with static 38-digit decimal product overflow refusal), the comparisons,

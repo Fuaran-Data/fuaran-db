@@ -47,6 +47,9 @@ module internal PolicyLimits =
         // A clustering's assignments are its input rows; its centres are at most `k` rows per group, and
         // the evaluator refuses a group with fewer rows than `k`; its summary is a row per group.
         | KMeans _ -> false
+        // A downsampling keeps some of its input rows (DECISIONS.md D50).
+        | Lttb _
+        | EnvelopeBin _ -> false
         // A coefficient table holds a row per group and term, which can outnumber the rows read.
         | Fit spec ->
             match spec.Output with
@@ -100,7 +103,9 @@ module internal PolicyLimits =
         | Union _
         | Intersect _
         | Except _
-        | Define _ -> 0
+        | Define _
+        | Lttb _
+        | EnvelopeBin _ -> 0
 
     let isJoin (step: Transform) : bool =
         match step with
@@ -123,9 +128,11 @@ module internal PolicyLimits =
         | Except _
         | Define _
         | Fit _
-        // Each reads only the rows reaching it (DECISIONS.md D23).
+        // Each reads only the rows reaching it (DECISIONS.md D23, D50).
         | KMeans _
-        | Bootstrap _ -> false
+        | Bootstrap _
+        | Lttb _
+        | EnvelopeBin _ -> false
 
     let cost
         (model: ModelNode)

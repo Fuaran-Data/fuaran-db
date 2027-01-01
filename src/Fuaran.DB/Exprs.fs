@@ -215,7 +215,9 @@ module Reads =
         | Union _
         | Intersect _
         | Except _
-        | Bootstrap _ -> []
+        | Bootstrap _
+        | Lttb _
+        | EnvelopeBin _ -> []
 
     /// The first step of `pipeline`, counted from 1, that carries an expression past `ExprBounds`, and the
     /// ceiling it crossed; `None` when every expression of every step is within them. Each expression is
@@ -287,6 +289,9 @@ module Reads =
         // cluster column and every aggregate's input (DECISIONS.md D23).
         | KMeans spec -> Ok(spec.GroupBy @ (KMeansSpec.exprs spec |> List.collect ofExpr))
         | Bootstrap spec -> Ok(spec.GroupBy @ Option.toList spec.Cluster @ (spec.Aggregates |> List.map _.Of))
+        // A downsampling reads its ordering and value columns and the withheld flag (DECISIONS.md D50).
+        | Lttb spec -> Ok(spec.X :: spec.Y :: Option.toList spec.Withheld)
+        | EnvelopeBin spec -> Ok(spec.X :: spec.Y :: Option.toList spec.Withheld)
 
     /// What a prediction reads from its MODEL's source: from training rows, what a fit of its spec
     /// reads; from a coefficient table, the keys, `term` and `estimate` (no other column is read).
@@ -322,5 +327,7 @@ module Reads =
         | Limit _
         | KMeans _
         | Bootstrap _
+        | Lttb _
+        | EnvelopeBin _
         | Define _
         | Fit _ -> None

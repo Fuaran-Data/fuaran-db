@@ -44,6 +44,10 @@ type PipelineRefusal =
     /// path (DECISIONS.md D43). It is answered before the pipeline's first expression is read, so a pipeline
     /// carrying one is refused whole; a grouped operand's expression is placed at the step that joins it.
     | ExpressionTooLarge of step: int * bound: ExprBound
+    /// A step of a kind this release does not admit, named by its wire tag (`lttb`, `envelopeBin`): no rule
+    /// of the policy decides what it may read or return yet, so a pipeline carrying one is refused before its
+    /// columns or their lineage are walked, and nothing of it is lowered (DECISIONS.md D50).
+    | StepNotAdmitted of step: int * kind: string
 
 /// A grouped operand (DECISIONS.md D16): a named sub-pipeline over one modelled table, which a `Join`
 /// brings in as its right side by naming it, `Join(Ref name, on, kind)`. The transform algebra's
@@ -123,7 +127,10 @@ module Operand =
             | Pivot _
             | Unpivot _
             | Fit _
-            | Predict _ -> Map.empty
+            | Predict _
+            // Refused before it is walked (DECISIONS.md D50): nothing is vouched for through it.
+            | Lttb _
+            | EnvelopeBin _ -> Map.empty
 
         pipeline |> List.fold step (columns |> List.map (fun c -> c, c) |> Map.ofList)
 
@@ -178,6 +185,8 @@ module PipelineCheck =
         | PipelineRefusal.UnitMismatch(s, at, l, r) ->
             sprintf "step %d: unit mismatch in %s: %s against %s; convert one side explicitly" s at l r
         | PipelineRefusal.ExpressionTooLarge(s, b) -> sprintf "step %d carries an expression %s" s (ExprBounds.past b)
+        | PipelineRefusal.StepNotAdmitted(s, kind) ->
+            sprintf "step %d is a '%s' step, which this release does not admit: no policy rule decides it yet" s kind
 
     /// Stable code identifying the pipeline refusal case.
     let rec code (r: PipelineRefusal) : string =
@@ -193,6 +202,7 @@ module PipelineCheck =
         | PipelineRefusal.OperandMisused _ -> "FDB-PIPE-OPERAND-MISUSED"
         | PipelineRefusal.UnresolvedJoinKey _ -> "FDB-PIPE-UNRESOLVED-JOIN-KEY"
         | PipelineRefusal.ExpressionTooLarge _ -> "FDB-PIPE-EXPR-BOUND"
+        | PipelineRefusal.StepNotAdmitted _ -> "FDB-PIPE-STEP-NOT-ADMITTED"
 
     /// Structured, machine-actionable remedy payload for a pipeline refusal.
     let rec remedy (r: PipelineRefusal) : RefusalRemedy =
@@ -244,6 +254,10 @@ module PipelineCheck =
                     s
                     ExprBounds.maxDepth
                     ExprBounds.maxNodes }
+        | PipelineRefusal.StepNotAdmitted(s, kind) ->
+            { Code = code r
+              Action = RemedyAction.RewritePipeline(sprintf "remove the '%s' step" kind)
+              Summary = sprintf "remove the '%s' step at step %d, and run it over the answer's rows instead" kind s }
 
     /// A declared relation as the column-name pairs a pipeline would write, oriented so the
     /// joined (right) table is `right`. `None` when the relation does not involve `right` and
@@ -392,6 +406,12 @@ module PipelineCheck =
             | Bootstrap spec ->
                 { Columns = keep spec.GroupBy l
                   Otherwise = sprintf "comes through the resampling at step %d, which keeps only its keys" step }
+            // Refused before it is walked (DECISIONS.md D50): no column resolves through it.
+            | Lttb _
+            | EnvelopeBin _ ->
+                { Columns = Map.empty
+                  Otherwise =
+                    sprintf "comes through the %s step at step %d, which is not admitted" (Transform.verbName t) step }
 
     type private Walk =
         {
@@ -532,6 +552,8 @@ module PipelineCheck =
         | KMeans spec ->
             spec.Features
             |> List.tryPick (fun (n, e) -> resolve ("kmeans feature '" + n + "'") e)
+        | Lttb _
+        | EnvelopeBin _ -> Some(PipelineRefusal.StepNotAdmitted(step, Transform.verbName t))
         // A resampling reads its aggregates' inputs by name, as a grouping does.
         | Bootstrap _
         | Project _
@@ -792,6 +814,53 @@ module PipelineCheck =
             | Some refusal -> Error refusal
             | None -> Ok()
 
+    /// Is this a step no rule of the policy decides yet (DECISIONS.md D50)? Closed over the evaluator's
+    /// `Transform`, so a step the evaluator gains later is admitted or refused here or this does not build.
+    let private notAdmitted (step: Transform) : bool =
+        match step with
+        | Lttb _
+        | EnvelopeBin _ -> true
+        | Filter _
+        | Project _
+        | Derive _
+        | GroupBy _
+        | Join _
+        | Window _
+        | Pivot _
+        | Unpivot _
+        | Sort _
+        | Distinct
+        | Limit _
+        | Union _
+        | Intersect _
+        | Except _
+        | Define _
+        | Fit _
+        | Predict _
+        | KMeans _
+        | Bootstrap _ -> false
+
+    /// The first step this release does not admit, of `pipeline` or of a grouped operand it brings in, as
+    /// its refusal: by the step's own place, and by the operand's name where it is inside one.
+    let private firstNotAdmitted (operands: Operand list) (pipeline: Transform list) : PipelineRefusal option =
+        let firstOf (steps: Transform list) =
+            steps
+            |> List.tryFindIndex notAdmitted
+            |> Option.map (fun i -> PipelineRefusal.StepNotAdmitted(i + 1, Transform.verbName steps[i]))
+
+        match firstOf pipeline with
+        | Some refusal -> Some refusal
+        | None ->
+            pipeline
+            |> List.tryPick (fun step ->
+                match Reads.operandOf step with
+                | Some(Ref name) ->
+                    Operand.tryFind name operands
+                    |> Option.bind (fun o ->
+                        firstOf o.Pipeline |> Option.map (fun r -> PipelineRefusal.Operand(o.Name, r)))
+                | Some(Embedded _)
+                | None -> None)
+
     let rec private walk
         (model: ModelNode)
         (operands: Operand list)
@@ -826,7 +895,8 @@ module PipelineCheck =
     /// Check `pipeline` over `source` against `model`, its joins bringing in `operands` by name
     /// (DECISIONS.md D16). `Ok` carries the walked output knowledge; `Error` the first refusal, in
     /// step order, except that an expression past `ExprBounds` anywhere in the pipeline or its operands is
-    /// refused first, as `ExpressionTooLarge`, before any expression is read (DECISIONS.md D43). Nothing is
+    /// refused first, as `ExpressionTooLarge`, before any expression is read (DECISIONS.md D43), and then a
+    /// step this release does not admit, as `StepNotAdmitted`, before any column is (D50). Nothing is
     /// lowered or evaluated.
     let checkWith
         (model: ModelNode)
@@ -836,10 +906,12 @@ module PipelineCheck =
         : Result<SchemaKnowledge, PipelineRefusal> =
         withinBounds operands pipeline
         |> Result.mapError PipelineRefusal.ExpressionTooLarge
-        |> Result.bind (fun () -> walk model operands source pipeline)
+        |> Result.bind (fun () ->
+            match firstNotAdmitted operands pipeline with
+            | Some refusal -> Error refusal
+            | None -> walk model operands source pipeline)
 
-    /// Check `pipeline` over `source` against `model`, with no grouped operand. `Ok` carries the walked
-    /// output knowledge; `Error` the first refusal, in step order. Nothing is lowered or evaluated.
+    /// Check `pipeline` over `source` against `model`, with no grouped operand: `checkWith` over none.
     let check
         (model: ModelNode)
         (source: DataSource)

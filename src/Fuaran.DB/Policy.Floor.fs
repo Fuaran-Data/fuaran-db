@@ -138,7 +138,9 @@ module internal PolicyFloor =
                         | Define _
                         | Fit _
                         | KMeans _
-                        | Bootstrap _ -> Ok [])
+                        | Bootstrap _
+                        | Lttb _
+                        | EnvelopeBin _ -> Ok [])
 
     // ---- the group floor ----
 

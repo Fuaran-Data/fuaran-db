@@ -55,8 +55,8 @@ A date binds as a `DateOnly`, and a timestamp as a `DateTime` of unspecified kin
 
 - **Functions:**
   - `Abs`.
-  - `Round`, spelled `sign(x) * floor(abs(x) + 0.5)`. That is the reference's own rounding, in the
-    operand's arithmetic, where `round` would round a double half to even.
+  - `Round`, spelled as the sign of `x` times `floor(abs(x))`, and one more where the fraction is a half or
+    over. That is the reference's own rounding, where `round` would round a double half to even.
   - `Floor` and `Ceil`.
   - `Trim`, over the reference's pinned set: space, tab, carriage return and line feed.
   - `Sqrt`, which answers null for a negative argument as the reference does, where `sqrt` would raise.

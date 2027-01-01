@@ -213,6 +213,17 @@ module internal PolicyLineage =
                 let stats (names: string list) = names |> List.map (fun n -> n, read)
                 read, keys, keys |> List.map (snd >> asKey) |> Set.unionMany, stats))
 
+    /// The refusal of a step no rule of the policy decides yet (DECISIONS.md D50). The pipeline check
+    /// refuses it before the policy walks anything; a walk that meets one all the same answers this, never
+    /// a use or a lineage.
+    let notAdmitted (at: PolicySite) (step: Transform) : PolicyRefusal =
+        let place =
+            match at with
+            | PolicySite.Step n -> n
+            | PolicySite.Result -> 0
+
+        PolicyRefusal.Pipeline(PipelineRefusal.StepNotAdmitted(place, Transform.verbName step))
+
     /// The lineage flowing out of one step.
     let advance
         (at: PolicySite)
@@ -439,6 +450,8 @@ module internal PolicyLineage =
                         )
                       Rest = None
                       Keys = grain })
+        | Lttb _
+        | EnvelopeBin _ -> Error(notAdmitted at step)
         | Bootstrap spec ->
             computed at flow step spec.GroupBy
             |> Result.map (fun (_, keys, grain, stats) ->

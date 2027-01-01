@@ -23,6 +23,18 @@ let private tooLarge (step: int) (bound: ExprBound) (what: string) (r: Result<Sc
     | Error other -> failtestf "%s: refused by another rule first: %s" what (PipelineCheck.describe other)
     | Ok _ -> failtestf "%s: the check passed" what
 
+/// The two steps the compute core holds and this release does not admit (DECISIONS.md D50), by their wire
+/// tags: each keeps rows of its input whole, choosing them by `x`, `y` and the withheld flag.
+let stepsNotAdmitted (x: string) (y: string) (withheld: string option) : (string * Transform) list =
+    [ "lttb",
+      Lttb
+          { LttbSpec.create x y 10 with
+              Withheld = withheld }
+      "envelopeBin",
+      EnvelopeBin
+          { EnvelopeBinSpec.create x y 10 with
+              Withheld = withheld } ]
+
 let private depthCrossed = ExprBound.Depth ExprBounds.maxDepth
 let private nodesCrossed = ExprBound.Nodes ExprBounds.maxNodes
 
@@ -134,6 +146,65 @@ let tests =
               match refused (check (Ref "orders") pipeline) with
               | PipelineRefusal.OpenWalk(2, _) -> ()
               | other -> failtestf "expected OpenWalk at step 2, got %A" other
+
+          testCase "a downsampling step is refused by name, before any column of the pipeline is read (D50)"
+          <| fun _ ->
+              for kind, step in stepsNotAdmitted "order_date" "revenue" None do
+                  Expect.equal
+                      (refused (check (Ref "orders") [ step ]))
+                      (PipelineRefusal.StepNotAdmitted(1, kind))
+                      (kind + ": alone, over columns the model holds")
+
+                  // a column the model does not hold, at the step before and in the step itself, is not the
+                  // refusal: the step is refused before the walk reads either
+                  Expect.equal
+                      (refused (check (Ref "orders") [ Filter(Binary(Gt, Col "discount", Lit(Int 0))); step; Distinct ]))
+                      (PipelineRefusal.StepNotAdmitted(2, kind))
+                      (kind + ": ahead of an unknown column at step 1")
+
+              for kind, step in stepsNotAdmitted "no_such_x" "no_such_y" (Some "no_such_flag") do
+                  Expect.equal
+                      (refused (check (Ref "orders") [ Distinct; step ]))
+                      (PipelineRefusal.StepNotAdmitted(2, kind))
+                      (kind + ": over columns the model does not hold")
+
+          testCase "a downsampling step inside a grouped operand is refused by name and by operand (D50)"
+          <| fun _ ->
+              for kind, step in stepsNotAdmitted "order_id" "line_revenue" None do
+                  let operand =
+                      { Name = "sampled"
+                        Table = "order_lines"
+                        Pipeline =
+                          [ step
+                            GroupBy(
+                                [ "order_id" ],
+                                [ { Name = "rev"
+                                    Fn = Sum
+                                    Of = "line_revenue"
+                                    Weight = None } ]
+                            ) ] }
+
+                  let joined = [ Join(Ref "sampled", [ "order_id", "order_id" ], Inner) ]
+
+                  match PipelineCheck.checkWith model [ operand ] (Ref "orders") joined with
+                  | Error(PipelineRefusal.Operand("sampled", PipelineRefusal.StepNotAdmitted(1, k))) ->
+                      Expect.equal k kind "the step, by name"
+                  | other -> failtestf "%s: %A" kind other
+
+          testCase "the refusal of a step not admitted names the step, its place, its code and a rewrite (D50)"
+          <| fun _ ->
+              for kind, _ in stepsNotAdmitted "x" "y" None do
+                  let r = PipelineRefusal.StepNotAdmitted(3, kind)
+                  Expect.equal (PipelineCheck.code r) "FDB-PIPE-STEP-NOT-ADMITTED" "the code"
+                  Expect.stringContains (PipelineCheck.describe r) (sprintf "step 3 is a '%s' step" kind) "the sentence"
+                  let remedy = PipelineCheck.remedy r
+                  Expect.equal remedy.Code "FDB-PIPE-STEP-NOT-ADMITTED" "the remedy's code"
+                  Expect.stringContains remedy.Summary kind "the remedy's sentence"
+
+                  Expect.equal
+                      remedy.Action
+                      (RemedyAction.RewritePipeline(sprintf "remove the '%s' step" kind))
+                      "the remedy's action"
 
           testCase "an embedded operand is refused"
           <| fun _ ->

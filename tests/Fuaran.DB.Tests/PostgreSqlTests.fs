@@ -527,11 +527,12 @@ let tests =
           <| fun _ ->
               Expect.stringContains
                   (text "filter-round")
-                  "(sign(\"c4\") * floor(abs(\"c4\") + 0.5))"
-                  "sign times the floor of the magnitude plus a half"
+                  "(sign(\"c4\") * (floor(abs(\"c4\")) + CASE WHEN abs(\"c4\") - floor(abs(\"c4\")) >= 0.5 THEN 1 ELSE 0 END))"
+                  "sign times the floor of the magnitude, and one more where the fraction is a half or over"
 
-              // The spelling's premise: the reference rounds a float as sign(x) * floor(|x| + 0.5) in
-              // float arithmetic, which is not .NET's own away-from-zero rounding at 0.49999999999999994.
+              // The spelling's premise: the reference reads a float's fraction exactly and compares it with
+              // one half (DECISIONS.md D50), where adding the half first rounds the sum, and so answers 1 at
+              // 0.49999999999999994 and the next whole number at an odd one past 2^52.
               for x in
                   [ 0.49999999999999994
                     2.4999999999999996
@@ -539,7 +540,9 @@ let tests =
                     2.5
                     -2.5
                     4503599627370497.0 ] do
-                  let spelled = float (sign x) * floor (abs x + 0.5)
+                  let magnitude = abs x
+                  let up = if magnitude - floor magnitude >= 0.5 then 1.0 else 0.0
+                  let spelled = float (sign x) * (floor magnitude + up)
 
                   Expect.equal
                       (DataFrame.evalExprInRow

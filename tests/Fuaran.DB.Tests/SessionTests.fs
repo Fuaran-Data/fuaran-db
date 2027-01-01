@@ -570,6 +570,52 @@ let tests =
                           "refused, nothing lowered"
                   | other -> failtestf "%s: %A" kind other
 
+          testCase
+              "a request carrying a downsampling step is recorded as received, then refused by name, and the record reads back (D50)"
+          <| fun _ ->
+              for kind, step in PipelineTests.stepsNotAdmitted "order_id" "amount" None do
+                  let now = clock ()
+
+                  let s0 =
+                      Session.start
+                          actor
+                          model
+                          ReferenceDialect.dialect
+                          "1.0"
+                          ("session-" + kind)
+                          "a-secret-the-host-keeps"
+                          (now ())
+                      |> ok "start"
+
+                  let s1, verdict =
+                      s0
+                      |> Session.request "q1" analyst "orders" [ step; Limit(Slot.Lit 100, Slot.Lit 0) ] (now ())
+                      |> ok "request"
+
+                  match verdict with
+                  | Error(PolicyRefusal.Pipeline(PipelineRefusal.StepNotAdmitted(1, k))) ->
+                      Expect.equal k kind "the step, by name"
+                  | other -> failtestf "%s: %A" kind other
+
+                  match opsOf s1 with
+                  | [ SessionOp.Opened _; SessionOp.Received("q1", "orders", [ received; _ ], _, [], _); refusal ] ->
+                      Expect.equal received step (sprintf "the %s step as received" kind)
+
+                      Expect.equal
+                          refusal
+                          (SessionOp.Refused("q1", analyst.Principal, "DB-PIPELINE"))
+                          "refused, nothing lowered"
+                  | other -> failtestf "%s: %A" kind other
+
+                  let wire = Export.wire s1.Records
+                  let records, _ = SessionWire.read (Some s1.Head) wire |> ok "the record reads back"
+                  Expect.equal (records |> List.map _.Op) (opsOf s1) (kind + ": the same acts, over the wire")
+
+                  // a step under a tag no build knows is a typed refusal of the reading, never an exception
+                  let unknown = wire.Replace(sprintf "\"%s\"" kind, "\"noSuchStep\"")
+                  Expect.notEqual unknown wire (kind + ": the probe changed the record")
+                  Expect.isError (SessionWire.read None unknown) (kind + ": an unknown step does not read")
+
           testCase "Core's stream, reducer and capture-replay laws hold at the session witness"
           <| fun _ ->
               let laws = StreamLaws.laws seed iterations
@@ -2044,7 +2090,7 @@ let tests =
               let split = foldedState.Requests["q1"].Split |> Option.get
               Expect.equal split.Redacted 1 "Lowered suffix records redacted InterpolateBound value"
 
-          testCase "Phase 76: Session.evalErrorCode matches all 18 EvalError cases exhaustively without reflection"
+          testCase "Phase 76: Session.evalErrorCode matches all 19 EvalError cases exhaustively without reflection"
           <| fun _ ->
               let cases: EvalError list =
                   [ EvalError.UnknownColumn("x", [ "a" ])
@@ -2064,7 +2110,8 @@ let tests =
                     EvalError.UnsupportedFit("gamma", "identity")
                     EvalError.FitError "no convergence"
                     EvalError.KMeansError "bad k"
-                    EvalError.BootstrapError "bad spec" ]
+                    EvalError.BootstrapError "bad spec"
+                    EvalError.DownsampleError "bad threshold" ]
 
               for err in cases do
                   let expected = "DB-SESSION-EVAL-" + (EvalError.kind err).ToUpperInvariant()
