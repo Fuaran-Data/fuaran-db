@@ -1,7 +1,7 @@
 # Fuaran.DB — API stability
 
 **Status:** pre-release, on the `0.x` line. The package version is single-sourced from `<Version>` in
-`Directory.Build.props` (which `pack.ps1` reads). 0.1.0, 0.2.0, 0.3.0, 0.4.0, 0.5.0, 0.6.0, 0.6.1, 0.7.0, 0.8.0, 0.9.0, 0.10.0, 0.10.1 and 0.10.2 are tagged and published on nuget.org, so each
+`Directory.Build.props` (which `pack.ps1` reads). 0.1.0, 0.2.0, 0.3.0, 0.4.0, 0.5.0, 0.6.0, 0.6.1, 0.7.0, 0.8.0, 0.9.0, 0.10.0, 0.10.1, 0.10.2 and 0.11.0 are tagged and published on nuget.org, so each
 names one contract and is never repacked. A version headed DRAFT below, when there is one, is untagged and pinned by
 no public consumer: it is a **draft slot**, which an additive change rides and a change of a higher class
 advances.
@@ -102,10 +102,11 @@ public feed, names one contract and is never repacked: a change after that point
 
 ## Versions
 
-### 0.11.0 (DRAFT)
+### 0.11.0
 
 Opened ahead of tagged `v0.10.2`, for the `Fuaran.Core` 0.49.2 and `Fuaran.Compute` 0.55.1 lines (Phase 139, DECISIONS.md
-D50). A host that keeps one version of each package family needs this release to take those lines.
+D50). A host that keeps one version of each package family needs this release to take those lines. Tagged `v0.11.0` and
+published on nuget.org.
 
 - **Dependency — built on `Fuaran.Core.*` 0.49.2 and `Fuaran.Compute.*` 0.55.1.** They move from 0.48.0 and 0.54.0. The
   mathematics `Fuaran.Compute.DataFrame` 0.55.1 depends on (`Fuaran.Compute.Distributions`, `.Regression` and what they
